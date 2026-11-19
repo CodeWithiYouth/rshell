@@ -205,6 +205,7 @@ struct SessionState {
     long long cwdHookStartLine = 0;
     int cwdHookPhase = 0;  // 1=关回显，2=安装钩子，3=恢复回显；各阶段由远端确认。
     bool cwdHookAcked = false;
+    bool remoteShellIsBash = false;  // 第一阶段 ACK 带回：交互 shell 是不是 bash
     ULONGLONG cwdHookStarted = 0;
     ULONGLONG cwdHookDeadline = 0;
     std::unique_ptr<Terminal> cwdHookSnapshot;
@@ -2507,6 +2508,7 @@ void stopCwdHook() {
     g_app.cwdHookStartLine = 0;
     g_app.cwdHookPhase = 0;
     g_app.cwdHookAcked = false;
+    g_app.remoteShellIsBash = false;
     g_app.cwdHookDeadline = 0;
     g_app.cwdHookPendingInput.clear();
     g_app.cwdHookHistoryTag.clear();
@@ -2518,13 +2520,22 @@ std::string cwdHookAckCommand(int phase) {
         std::to_string(phase) + "\\007'";
 }
 
+// 第一阶段顺便让远端 shell 自报是不是 bash（%s 为空 = 非 bash）。
+// ACK 变成 "<id>:1" 或 "<id>:1b"，后续据此决定要不要发 Bash 历史清理长命令。
+std::string cwdHookPhase1Command() {
+    return "stty -echo; printf '\\033]777;rshell-cwd;" + std::to_string(g_app.connectionId) +
+        ":1%s\\007' \"${BASH_VERSION:+b}\"";
+}
+
 std::string cwdHookInput(const std::string& command, int phase) {
     if (g_app.cwdHookHistoryTag.empty()) {
-        GUID guid{}; wchar_t text[40]{};
-        if (SUCCEEDED(CoCreateGuid(&guid)) && StringFromGUID2(guid, text, 40))
-            g_app.cwdHookHistoryTag = toUtf8(std::wstring(text + 1, 36));
-        else g_app.cwdHookHistoryTag = std::to_string(GetCurrentProcessId()) + "-" +
-            std::to_string(GetTickCount64()) + "-" + std::to_string(g_app.connectionId);
+        // 8 位十六进制足够区分一次注入；再长会让注入行逼近 ash 的 512 字节上限。
+        char text[16]{};
+        const unsigned value = static_cast<unsigned>(
+            (GetTickCount64() ^ (static_cast<unsigned long long>(GetCurrentProcessId()) << 16)) &
+            0xFFFFFFFFu);
+        std::snprintf(text, sizeof(text), "%08x", value);
+        g_app.cwdHookHistoryTag = text;
     }
     return buildCwdHookInput(command, g_app.cwdHookHistoryTag + "-" + std::to_string(phase));
 }
@@ -2542,21 +2553,36 @@ void finishCwdHook(bool timedOut = false) {
 }
 
 void abortCwdHook() {
-    if (g_app.shell->running()) g_app.shell->write(cwdHookInput("stty echo", 4) + "\r");
+    if (g_app.shell->running()) {
+        // 先 Ctrl+C 取消可能只收到一半的初始化行（OpenWrt ash 的行编辑上限是 512 字节），
+        // 再恢复回显；否则 shell 会停在 "> " 续行上，看起来像终端卡死。
+        g_app.shell->write(std::string(1, '\x03') + "stty echo\r");
+    }
     finishCwdHook(true);
 }
 
 void handleCwdHookAck(const std::string& ack) {
-    if (!g_app.cwdHookPhase || ack != std::to_string(g_app.connectionId) + ":" +
-        std::to_string(g_app.cwdHookPhase)) return;
+    if (!g_app.cwdHookPhase) return;
+    const std::string prefix = std::to_string(g_app.connectionId) + ":" +
+        std::to_string(g_app.cwdHookPhase);
+    if (ack.compare(0, prefix.size(), prefix) != 0) return;
+    const std::string suffix = ack.substr(prefix.size());
     if (g_app.cwdHookPhase == 1) {
+        // %s 由远端填 b（bash）或空（ash/zsh/其它）。
+        g_app.remoteShellIsBash = (suffix == "b");
         g_app.cwdHookAcked = true;
         setCwdTimer(kCwdHookTimer2, 40);
     } else if (g_app.cwdHookPhase == 2) {
         killCwdTimer(kCwdHookTimer3);
         g_app.cwdHookPhase = 3;
         g_app.cwdHookAcked = false;
-        g_app.shell->write(cwdHookInput(buildCwdHookRestoreEcho() + "; " + cwdHookAckCommand(3), 3) + "\r");
+        const std::string restore = buildCwdHookRestoreEcho() + "; " + cwdHookAckCommand(3);
+        if (g_app.remoteShellIsBash) {
+            g_app.shell->write(cwdHookInput(restore, 3) + "\r");
+        } else {
+            // 非 Bash 没有需要清理的 history，直接用短命令，避免超过 ash 的 512 字节上限。
+            g_app.shell->write(restore + "\r");
+        }
         setCwdTimer(kCwdHookTimer4, 40);
     } else {
         g_app.cwdHookAcked = true;
@@ -2573,8 +2599,13 @@ bool sendCwdHookScript() {
         static_cast<long long>(g_app.termData.scrollbackCount()) + g_app.termData.cursorRow();
     const int erase = std::clamp(static_cast<int>(nowLine - g_app.cwdHookStartLine), 1,
                                  std::max(1, g_app.termData.cursorRow()));
-    // 擦除序列和钩子本体都在 util.cpp 的 buildCwdHookScript 里，这里只补一个回车
-    return g_app.shell->write(cwdHookInput(buildCwdHookScript(erase) + "; " + cwdHookAckCommand(2), 2) + "\r");
+    const std::string hook = buildCwdHookScript(erase) + "; " + cwdHookAckCommand(2);
+    if (g_app.remoteShellIsBash) {
+        return g_app.shell->write(cwdHookInput(hook, 2) + "\r");
+    }
+    // 非 Bash（OpenWrt 的 BusyBox ash 等）没有需要清理的 Bash history，
+    // 而且行编辑上限只有 512 字节：只发钩子本身，不要套历史清理外壳。
+    return g_app.shell->write(" " + hook + "\r");
 }
 
 void disconnectSession() {
@@ -11585,7 +11616,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app.cwdHookPhase = 1;
                 g_app.cwdHookAcked = false;
                 g_app.holdTermPaint = true;
-                if (!g_app.shell->write(cwdHookInput("stty -echo; " + cwdHookAckCommand(1), 1) + "\r")) {
+                if (!g_app.shell->write(cwdHookInput(cwdHookPhase1Command(), 1) + "\r")) {
                     abortCwdHook(); return 0;
                 }
                 setCwdTimer(kCwdHookTimer2, 40);

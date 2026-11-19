@@ -1158,6 +1158,13 @@ void testTerminalAltScreenAndMisc() {
         CHECK(script.find("\\033]7;file://%s%s\\033\\\\") != std::string::npos);
         CHECK(script.find("\\\\033") == std::string::npos);  // 不该出现双层反斜杠
         CHECK_EQ(buildCwdHookScript(0).substr(0, 24), std::string("printf '\\033[1A\\r\\033[J'"));
+        // zsh 的数组追加语法必须藏在 eval 字符串里，否则 ash 解析到未执行分支也会报错
+        CHECK(script.find("eval 'precmd_functions+=(__rshell_cwd)'") != std::string::npos);
+        CHECK(script.find("then precmd_functions") == std::string::npos);
+        // 没有提示符钩子的 shell（ash/dash）用包装 cd 跟随目录
+        CHECK(script.find("else cd(){ command cd \"$@\"&&__rshell_cwd;}") != std::string::npos);
+        // OpenWrt ash 的整行上限 512 字节：钩子 + 确认帧要留出余量
+        CHECK(buildCwdHookScript(2).size() + 96 < 512);
         // 脚本里不能夹带真实的 CR / ESC 字节：那是发给远端 printf 的转义文本，
         // 混进真字节会把命令行拆开（bash 掉进 PS2 续行，屏幕上多一个 "> "）
         CHECK(script.find('\r') == std::string::npos);
@@ -1169,12 +1176,14 @@ void testTerminalAltScreenAndMisc() {
         const std::string input=buildCwdHookInput(restore,"test-unique-3");
         CHECK(input.front()==' ');
         CHECK(input.find(restore)!=std::string::npos);
-        CHECK(input.find("builtin history -d \"${__rshell_number%\\*}\"")!=std::string::npos);
+        CHECK(input.find("builtin history -d \"${n%\\*}\"")!=std::string::npos);
         CHECK(input.find("$HISTCMD")==std::string::npos);
         CHECK(input.find("unset -f __rshell_hist_test_unique_3")!=std::string::npos);
         CHECK(input.find(" # __rshell_init_test-unique-3")!=std::string::npos);
         CHECK(input.find("history -c")==std::string::npos);
         CHECK(input.find("HISTCONTROL=")==std::string::npos && input.find("HISTIGNORE=")==std::string::npos);
+        // OpenWrt BusyBox ash 的行编辑上限是 512 字节：第一阶段包裹后必须留出余量
+        CHECK(buildCwdHookInput(std::string(110, 'x'), "test-unique-1").size() < 512);
         bool invalid=false;
         try { buildCwdHookInput("stty echo","bad'; tag"); } catch(const Error&) { invalid=true; }
         CHECK(invalid);

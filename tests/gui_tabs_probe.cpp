@@ -3378,7 +3378,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--history-commands") {
         g_app.connectionId=31337;
         std::ofstream out(utf8ToPath(argv[2]),std::ios::binary);
-        out << cwdHookInput("stty -echo; "+cwdHookAckCommand(1),1) << '\n'
+        out << cwdHookInput(cwdHookPhase1Command(),1) << '\n'
             << cwdHookInput(buildCwdHookScript(2)+"; "+cwdHookAckCommand(2),2) << '\n'
             << cwdHookInput(buildCwdHookRestoreEcho()+"; "+cwdHookAckCommand(3),3) << '\n'
             << cwdHookInput("stty echo",4) << '\n';

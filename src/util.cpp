@@ -226,7 +226,11 @@ std::string buildCwdHookScript(int eraseLines) {
         "__rshell_cwd(){ printf '\\033]7;file://%s%s\\033\\\\' \"${HOSTNAME:-localhost}\" \"$PWD\"; }; "
         "if [ -n \"${BASH_VERSION-}\" ]; then "
         "PROMPT_COMMAND=\"__rshell_cwd${PROMPT_COMMAND:+; $PROMPT_COMMAND}\"; "
-        "elif [ -n \"${ZSH_VERSION-}\" ]; then precmd_functions+=(__rshell_cwd); fi; "
+        // 数组追加只有 zsh 认；ash 会连未执行的分支一起解析，直接写 +=(...) 会语法错误。
+        // 用 eval 把 zsh 专用语法藏进字符串里，ash 只看到一条普通命令。
+        "elif [ -n \"${ZSH_VERSION-}\" ]; then eval 'precmd_functions+=(__rshell_cwd)'; "
+        // ash/dash/ksh 没有提示符钩子，包装 cd 在每次切换目录后上报。
+        "else cd(){ command cd \"$@\"&&__rshell_cwd;}; fi; "
         "__rshell_cwd; printf '\\r\\033[2K'";
     return script;
 }
@@ -247,14 +251,16 @@ std::string buildCwdHookInput(const std::string& command, const std::string& his
     std::replace(function.begin(), function.end(), '-', '_');
     // Bash 4.4 执行期间的 HISTCMD 可能比实际历史编号多 1，不能用它定位。
     // 从同一条已匹配标记的历史输出取实际编号；临时变量限制在唯一函数内。
-    return " if [ -n \"${BASH_VERSION-}\" ]; then " + function +
-        "(){ local __rshell_line __rshell_number; "
-        "__rshell_line=\"$(HISTTIMEFORMAT= builtin history 1)\"; "
-        "case \"$__rshell_line\" in *'" + marker + "') "
-        "__rshell_line=\"${__rshell_line#\"${__rshell_line%%[0-9]*}\"}\"; "
-        "__rshell_number=\"${__rshell_line%%[[:space:]]*}\"; "
-        "builtin history -d \"${__rshell_number%\\*}\" 2>/dev/null || : ;; esac; }; " +
-        function + "; unset -f " + function + "; fi; " + command + marker;
+    // 这条初始化命令会在交互式 shell 里被回显/执行，必须控制长度：
+    // OpenWrt 的 BusyBox ash 行编辑上限是 512 字节（FEATURE_EDITING_MAX_LEN=512），
+    // 超长会被截断并留下一个 "> " 续行提示符。这里用短变量名/紧凑写法，
+    // 让包裹后的第一阶段也稳定低于 512。
+    return " if [ -n \"${BASH_VERSION-}\" ];then " + function +
+        "(){ local l n;l=\"$(HISTTIMEFORMAT= builtin history 1)\";"
+        "case \"$l\" in *'" + marker + "')"
+        "l=\"${l#\"${l%%[0-9]*}\"}\";n=\"${l%%[[:space:]]*}\";"
+        "builtin history -d \"${n%\\*}\" 2>/dev/null||:;;esac;};" +
+        function + ";unset -f " + function + ";fi; " + command + marker;
 }
 
 bool isAbsoluteRemotePath(const std::string& p) { return !p.empty() && p[0] == '/'; }

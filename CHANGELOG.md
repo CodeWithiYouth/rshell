@@ -2,6 +2,12 @@
 
 本文件记录 rshell 每个版本的变化。发布流程会自动把对应版本的段落写进 GitHub Release 说明。
 
+## 未发布
+
+### 修复
+
+- 修复 OpenWrt / BusyBox ash 下目录跟随初始化失败：ash 会解析未执行的 zsh 分支，`precmd_functions+=(...)` 直接报语法错误；同时 OpenWrt 的 ash 行编辑上限只有 512 字节，长初始化命令会被截断，终端停在 `> ` 续行。现在初始化命令按 shell 分流：非 Bash 不再套 Bash 历史清理外壳，zsh 数组语法用 `eval` 包裹，ash/dash 通过包装 `cd` 在切换目录后上报；超时中止时先发送 Ctrl+C 再恢复回显。
+
 ## v1.3.6 — 2026-11-19
 
 ### 改进

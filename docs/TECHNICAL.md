@@ -93,6 +93,47 @@ Windows 下默认 `/MT` 静态链接 MSVC 运行库：单文件分发，目标�
 `dumpbin /dependents build\modern\rshell-gui.exe` 复核，确认没有多出
 `libcrypto-*.dll` 依赖。
 
+## 共享层
+
+同一件事在四五个文件里各写一遍，是这类界面代码最常见的错误来源：改一处配色、一处字体兜底、
+一处内存归属，就会漏掉另外几处。所以下面这些只留一份实现。**原则是「共享机制，策略留在本地」**：
+怎么量文字、怎么投递、怎么擦内存集中起来；用什么字号、什么颜色、折几行仍归各个界面自己。
+
+| 模块 | 职责 | 编进哪些目标 |
+| --- | --- | --- |
+| `util` | 路径与 UTF-8/宽字符转换、`BinaryFile` 文件读写、`readFileLines`、`writeFileAtomic`、定长字符集查找、时间戳、`PromptHooks` | core（CLI 与 GUI 共用） |
+| `console_io` | 控制台读写：`readLine` / `readPassword` 的实现、`consoleWrite` / `consoleErrorLine` | 仅 CLI |
+| `ini` | `sessions.ini` / `ai.ini` / `ui.ini` / `~/.rshell/config` 的同一套读法与写法（`IniDoc` / `IniWriter`） | core |
+| `secret` | 口令缓冲的擦除（不会被优化掉）、锁页、系统随机数 | core |
+| `http_win` | WinHTTP 的「会话 → 请求 → 发送 → 读状态码 → 读 body」骨架 | 仅 GUI 侧 |
+| `ui_gdi` / `ui_gdiplus` | 文本度量、色块填充、圆角与抗锯齿、离屏位图；以及直接用 GDI+ 时的样板 | 仅 GUI 侧 |
+| `ui_fonts` | 字体创建与字号派生 | 仅 GUI 侧 |
+| `ui_post` | 把工作线程的数据交给窗口线程：投递成功由接收方 `delete`，失败由发送方 `delete` | 仅 GUI 侧 |
+| `ai_perf` | `RSHELL_AI_PERF=1` 时的流式节奏日志（开关、时间戳、加锁、追加只一份） | 仅 GUI 侧 |
+
+几条硬约束，改代码时别破：
+
+- **`rshell_core` 不碰 `iostream` / `fstream` / locale。** core 需要问口令、确认主机指纹，
+  但不假设自己跑在终端上：它只认 `util.h` 里的 `PromptHooks`，实现由 CLI 在 `main()` 里
+  `installConsolePrompts()` 装上。GUI 没有控制台，也就一行 iostream 都不链。
+  一旦 core 里出现 `std::cout`，GUI 就得连带背上流对象、缓冲区、`std::locale::_Init`、
+  `get_qualified_locale`（实测 CLI 侧约 22 KB）。
+- **文件读写走 `BinaryFile`（stdio 的 `FILE`），不用 `<fstream>`。** `basic_filebuf` 会把
+  locale 那一整套拖进来（实测每个二进制约 17 KB）。路径一律 UTF-8，Windows 内部转宽字符
+  （`_wfopen`）——ANSI 版 `fopen` 吃当前代码页，中文用户名 / 中文文件名在代码页不是 GBK
+  的机器上会打不开。
+- **别用 `string::find_first_of` / `find_last_not_of` 那一族。** 它们会实例化 `<xutility>`
+  的 SIMD 分派（`_Find_meow_of` / `_Find_seq`，按 1/2/4 字节元素各一套），实测光这一族在
+  GUI 里占 14.9 KB，而这里每次要扫的字符集只有 1~5 个字符；用 `util` 的
+  `findFirstOf` / `findFirstNotOf` / `findLastOf` / `findLastNotOf`。同理 `strftime` 会连带
+  把宽字符版 `wcsftime` 拖进来（约 7 KB），时间戳用 `formatTimestamp` / `isoNow`。
+- **口令明文谁最后持有谁负责擦**，用 `secret.h`。`std::fill` 填零会被编译器当死代码删掉。
+
+体积怎么量：`dumpbin -headers` 看各 section 的 virtual size；要按编译单元归因，就用
+`link /MAP:` 重新链接一次，按 `0001:偏移` 排序算每个 `.obj` 的字节，符号名用 `undname` 还原。
+对比时注意 CMake 默认的 `/DWIN32 /D_WINDOWS /EHsc` 不能整块覆盖掉——少了 `/EHsc` 会悄悄换掉
+异常模型，量出来的是假数字。
+
 ## 运行环境要求
 
 `rshell-gui.exe` 与 `rshell.exe` 开箱即用：不需要安装、不需要管理员权限。

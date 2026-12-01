@@ -3,45 +3,17 @@
 
 #include <cctype>
 #include <cstdlib>
-#include <fstream>
-#include <sstream>
 
+#include "ini.h"
 #include "util.h"
 
 namespace rshell {
 
 namespace {
 
-// 去掉行内注释（引号内的 # 不算）
-std::string stripComment(const std::string& line) {
-    bool inSingle = false;
-    bool inDouble = false;
-    for (size_t i = 0; i < line.size(); ++i) {
-        char c = line[i];
-        if (c == '\'' && !inDouble) {
-            inSingle = !inSingle;
-        } else if (c == '"' && !inSingle) {
-            inDouble = !inDouble;
-        } else if (c == '#' && !inSingle && !inDouble) {
-            return line.substr(0, i);
-        }
-    }
-    return line;
-}
-
-std::string unquote(const std::string& s) {
-    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') ||
-                          (s.front() == '\'' && s.back() == '\''))) {
-        return s.substr(1, s.size() - 2);
-    }
-    return s;
-}
-
 std::vector<std::string> splitWords(const std::string& s) {
     std::vector<std::string> out;
-    std::istringstream iss(s);
-    std::string word;
-    while (iss >> word) out.push_back(unquote(word));
+    for (const std::string& word : splitFields(s)) out.push_back(unquoteValue(word));
     return out;
 }
 
@@ -51,33 +23,29 @@ bool hostPatternMatches(const std::string& pattern, const std::string& alias) {
 
 }  // namespace
 
-std::string rshellConfigPath() { return homeDirectory() + "/.rshell/config"; }
+std::string rshellConfigPath() { return settingsPath(nullptr, ".rshell/config"); }
 
 SshConfig SshConfig::load(const std::string& path) {
     SshConfig cfg;
     if (!path.empty()) {
         cfg.path_ = path;
-    } else if (const char* env = std::getenv("RSHELL_SSH_CONFIG")) {
-        cfg.path_ = env;
     } else {
-        cfg.path_ = homeDirectory() + "/.ssh/config";
+        cfg.path_ = settingsPath("RSHELL_SSH_CONFIG", ".ssh/config");
     }
 
-    std::ifstream in(utf8ToPath(cfg.path_), std::ios::binary);
-    if (!in) {
+    std::vector<std::string> rawLines;
+    if (!readFileLines(cfg.path_, rawLines)) {
         log().debug("未找到 SSH 配置文件：" + cfg.path_);
         return cfg;
     }
     cfg.loaded_ = true;
 
     Block* current = &cfg.global_;
-    std::string raw;
-    while (std::getline(in, raw)) {
-        if (!raw.empty() && raw.back() == '\r') raw.pop_back();
-        std::string line = trim(stripComment(raw));
+    for (const std::string& raw : rawLines) {
+        std::string line = trim(stripInlineComment(raw));
         if (line.empty()) continue;
 
-        size_t sep = line.find_first_of(" \t=");
+        const size_t sep = findFirstOf(line, " \t=");
         std::string key = toLower(sep == std::string::npos ? line : line.substr(0, sep));
         std::string value = sep == std::string::npos ? std::string() : trim(line.substr(sep + 1));
 
@@ -96,17 +64,15 @@ SshConfig SshConfig::load(const std::string& path) {
         if (!current) continue;
 
         if (key == "hostname") {
-            current->values.hostName = unquote(value);
+            current->values.hostName = unquoteValue(value);
         } else if (key == "user") {
-            current->values.user = unquote(value);
+            current->values.user = unquoteValue(value);
         } else if (key == "port") {
-            try {
-                current->values.port = std::stoi(value);
-            } catch (...) {
-                log().debug("忽略无效的 Port 配置：" + value);
-            }
+            const int port = parseIntRange(value, 0, 1, 65535);
+            if (port > 0) current->values.port = port;
+            else log().debug("忽略无效的 Port 配置：" + value);
         } else if (key == "identityfile") {
-            current->values.identityFile = expandPath(unquote(value));
+            current->values.identityFile = expandPath(unquoteValue(value));
         } else if (key == "include") {
             log().debug("忽略 Include 指令：" + value);
         }
@@ -169,71 +135,47 @@ std::vector<std::string> SshConfig::hostNames() const {
 
 RshellSettings loadRshellSettings(const std::string& path) {
     RshellSettings settings;
-    const std::string file = path.empty() ? rshellConfigPath() : path;
-    std::ifstream in(utf8ToPath(file), std::ios::binary);
-    if (!in) return settings;
+    // 这份文件是 SSH 风格：key=value 后面可以跟 # 注释，值可以加引号
+    const IniOptions dialect{/*inlineComments=*/true, /*unquoteValues=*/true};
+    const IniDoc doc = IniDoc::fromFile(path.empty() ? rshellConfigPath() : path, dialect);
 
-    std::string section;
-    std::string aliasName;
-    std::string raw;
-    while (std::getline(in, raw)) {
-        if (!raw.empty() && raw.back() == '\r') raw.pop_back();
-        std::string line = trim(stripComment(raw));
-        if (line.empty()) continue;
-
-        if (line.front() == '[') {
-            size_t close = line.find(']');
-            std::string name =
-                toLower(trim(line.substr(1, close == std::string::npos ? std::string::npos
-                                                                       : close - 1)));
-            if (startsWith(name, "alias ") || startsWith(name, "alias:")) {
-                section = "alias";
-                aliasName = trim(name.substr(6));
-            } else if (name == "default" || name == "defaults" || name.empty()) {
-                section = "default";
-            } else {
-                section = "unknown";
-            }
-            continue;
-        }
-
-        size_t eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string key = toLower(trim(line.substr(0, eq)));
-        std::string value = unquote(trim(line.substr(eq + 1)));
+    for (const IniEntry& entry : doc.entries()) {
+        const std::string& key = entry.key;
+        const std::string& value = entry.value;
         if (value.empty()) continue;
 
-        auto parseBool = [](const std::string& v) {
-            return iequals(v, "true") || iequals(v, "yes") || iequals(v, "on") || v == "1";
-        };
-
-        if (section == "default") {
+        // 第一个小节之前的条目忽略：没有 [default] 就没有默认值，不猜
+        if (entry.section == "default" || entry.section == "defaults") {
             if (key == "user") {
                 settings.defaultUser = value;
             } else if (key == "key" || key == "identityfile") {
                 settings.defaultKey = expandPath(value);
             } else if (key == "port") {
-                settings.defaultPort = std::atoi(value.c_str());
+                settings.defaultPort = parseIntRange(value, settings.defaultPort, 1, 65535);
             } else if (key == "timeout") {
-                settings.timeoutSec = std::atoi(value.c_str());
+                settings.timeoutSec = parseIntRange(value, settings.timeoutSec, 1, 86400);
             } else if (key == "progress") {
-                settings.progress = parseBool(value);
+                settings.progress = parseBoolFlag(value, false);
             } else if (key == "color") {
-                settings.color = parseBool(value);
+                settings.color = parseBoolFlag(value, false);
             } else if (key == "downloaddir") {
                 settings.downloadDir = expandPath(value);
             }
-        } else if (section == "alias" && !aliasName.empty()) {
-            RshellSettings::Alias& alias = settings.aliases[aliasName];
-            if (key == "host" || key == "hostname") {
-                alias.host = value;
-            } else if (key == "user") {
-                alias.user = value;
-            } else if (key == "key" || key == "identityfile") {
-                alias.key = expandPath(value);
-            } else if (key == "port") {
-                alias.port = std::atoi(value.c_str());
-            }
+            continue;
+        }
+
+        if (!startsWith(entry.section, "alias ") && !startsWith(entry.section, "alias:")) continue;
+        const std::string aliasName = trim(entry.section.substr(6));
+        if (aliasName.empty()) continue;
+        RshellSettings::Alias& alias = settings.aliases[aliasName];
+        if (key == "host" || key == "hostname") {
+            alias.host = value;
+        } else if (key == "user") {
+            alias.user = value;
+        } else if (key == "key" || key == "identityfile") {
+            alias.key = expandPath(value);
+        } else if (key == "port") {
+            alias.port = parseIntRange(value, alias.port, 1, 65535);
         }
     }
     if (settings.timeoutSec <= 0) settings.timeoutSec = 20;

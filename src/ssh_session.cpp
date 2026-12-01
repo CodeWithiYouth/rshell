@@ -6,14 +6,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <thread>
 #include <vector>
 
 #include "credential_store.h"
+#include "secret.h"
 #include "util.h"
 
 #ifdef _WIN32
+#include <mstcpip.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #else
@@ -29,9 +29,13 @@
 
 namespace rshell {
 
-namespace {
+bool sshTransportError(int code) {
+    return code == LIBSSH2_ERROR_SOCKET_SEND || code == LIBSSH2_ERROR_SOCKET_RECV ||
+           code == LIBSSH2_ERROR_SOCKET_DISCONNECT || code == LIBSSH2_ERROR_BAD_SOCKET ||
+           code == LIBSSH2_ERROR_TIMEOUT || code == LIBSSH2_ERROR_SOCKET_TIMEOUT;
+}
 
-void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+namespace {
 
 void closeSocket(libssh2_socket_t s) {
     if (s == LIBSSH2_INVALID_SOCKET) return;
@@ -301,6 +305,55 @@ void SshSession::openTcp() {
 }
 
 // ---------------------------------------------------------------- 握手
+void SshSession::enableTransportKeepAlive() {
+    const int enabled = 1;
+    setsockopt(sock_, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
+#ifdef _WIN32
+    tcp_keepalive settings{1, 15000, 2000};
+    DWORD bytes = 0;
+    WSAIoctl(sock_, SIO_KEEPALIVE_VALS, &settings, sizeof(settings), nullptr, 0, &bytes, nullptr, nullptr);
+#ifdef TCP_MAXRT
+    const DWORD maxRetransmitSeconds = 15;
+    setsockopt(sock_, IPPROTO_TCP, TCP_MAXRT, reinterpret_cast<const char*>(&maxRetransmitSeconds),
+               sizeof(maxRetransmitSeconds));
+#endif
+#else
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+    const int idle = 15, interval = 2, probes = 5;
+    setsockopt(sock_, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(sock_, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+    setsockopt(sock_, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
+#endif
+#ifdef TCP_USER_TIMEOUT
+    const unsigned int timeoutMs = 25000;
+    setsockopt(sock_, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+#endif
+#endif
+}
+
+bool SshSession::socketClosed() const {
+    if (sock_ == LIBSSH2_INVALID_SOCKET) return true;
+#ifndef _WIN32
+    if (sock_ >= FD_SETSIZE) return false;
+#endif
+    fd_set reads;
+    FD_ZERO(&reads);
+    FD_SET(sock_, &reads);
+    timeval immediate{};
+#ifdef _WIN32
+    if (select(0, &reads, nullptr, nullptr, &immediate) <= 0) return false;
+#else
+    if (select(sock_ + 1, &reads, nullptr, nullptr, &immediate) <= 0) return false;
+#endif
+    char byte;
+    const auto n = recv(sock_, &byte, 1, MSG_PEEK);
+#ifdef _WIN32
+    return n == 0 || (n < 0 && !wouldBlock() && WSAGetLastError() != WSAEINTR);
+#else
+    return n == 0 || (n < 0 && !wouldBlock() && errno != EINTR);
+#endif
+}
+
 void SshSession::connect() {
     if (session_) throw Error("会话已连接，请勿重复 connect()");
     guardEmptyHost();
@@ -332,7 +385,7 @@ void SshSession::connect() {
 
     if (const char* hash =
             libssh2_hostkey_hash(session_, LIBSSH2_HOSTKEY_HASH_SHA256)) {
-        std::string b64 = base64Encode(reinterpret_cast<const unsigned char*>(hash), 32);
+        std::string b64 = base64Encode(hash, 32);  // 指纹用 base64url 风格：去掉填充的 '='
         while (!b64.empty() && b64.back() == '=') b64.pop_back();
         fingerprint_ = "SHA256:" + b64;
     }
@@ -459,27 +512,25 @@ void SshSession::verifyHostKey() {
 // ---------------------------------------------------------------- 认证
 namespace {
 
+// 私钥格式判断都只看开头那一行。私钥文件都是几 KB，整读一遍比另写一套「只读一行」省事。
+// 读不到（文件不存在）返回空串，调用方按「认不出格式」处理，和原来 if (!in) 一样。
+std::string firstLineOf(const std::string& keyPath) {
+    std::vector<std::string> lines;
+    if (!readFileLines(keyPath, lines) || lines.empty()) return std::string();
+    return lines.front();
+}
+
 // 私钥算法提示：WinCNG 后端（Windows 默认）不支持 Ed25519，
 // 否则用户只会看到含糊的“私钥认证失败”。
 // 判断是否为 OpenSSH 新格式私钥（PEM 头部不同，部分 libssh2 后端无法解析）
 bool isOpenSshNewFormat(const std::string& keyPath) {
-    std::ifstream in(utf8ToPath(keyPath), std::ios::binary);
-    if (!in) return false;
-    std::string line;
-    std::getline(in, line);
-    return line.find("BEGIN OPENSSH PRIVATE KEY") != std::string::npos;
+    return firstLineOf(keyPath).find("BEGIN OPENSSH PRIVATE KEY") != std::string::npos;
 }
 
 std::string keyAlgorithmHint(const std::string& keyPath) {
-    std::string algorithm;
-    std::ifstream pub(utf8ToPath(keyPath + ".pub"), std::ios::binary);
-    if (pub) {
-        std::string line;
-        std::getline(pub, line);
-        line = trim(line);
-        size_t space = line.find(' ');
-        algorithm = (space == std::string::npos) ? line : line.substr(0, space);
-    }
+    std::string algorithm = trim(firstLineOf(keyPath + ".pub"));
+    const size_t space = algorithm.find(' ');
+    if (space != std::string::npos) algorithm.erase(space);
     if (algorithm.empty() &&
         toLower(remoteBaseName(keyPath)).find("ed25519") != std::string::npos) {
         algorithm = "ssh-ed25519";
@@ -488,9 +539,7 @@ std::string keyAlgorithmHint(const std::string& keyPath) {
         return "私钥为 Ed25519 算法：当前 Windows 构建已支持。若认证失败，请确认私钥与服务器 "
                "authorized_keys 匹配；带口令时连接前会提示输入。";
     }
-    std::ifstream keyFile(utf8ToPath(keyPath), std::ios::binary);
-    std::string firstLine;
-    if (keyFile) std::getline(keyFile, firstLine);
+    const std::string firstLine = firstLineOf(keyPath);
     if (firstLine.find("BEGIN EC PRIVATE KEY") != std::string::npos) {
         return "ECDSA 私钥为 SEC1 PEM 格式：modern（Windows 10+）构建支持；"
                "Win7 兼容构建不支持 ECDSA。";
@@ -505,39 +554,10 @@ std::string keyAlgorithmHint(const std::string& keyPath) {
 // 加密私钥在没有口令时，libssh2 返回的是 PUBLICKEY_UNVERIFIED
 //（"Callback returned error"）而不是 DECRYPT，所以要先从文件头判断，
 // 交互式连接才能在正确的位置提示输入口令。
-// OpenSSH 新格式的加密标记在 base64 内的 ciphername 里，需要解出来看。
-int base64CharValue(char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-
-std::vector<unsigned char> decodeBase64Text(const std::string& text) {
-    std::vector<unsigned char> out;
-    int buffer = 0;
-    int bits = 0;
-    for (const char c : text) {
-        if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
-        const int value = base64CharValue(c);
-        if (value < 0) return {};
-        buffer = (buffer << 6) | value;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back(static_cast<unsigned char>((buffer >> bits) & 0xFF));
-        }
-    }
-    return out;
-}
-
+// OpenSSH 新格式的加密标记在 base64 内的 ciphername 里，需要解出来看（解码见 util.h）。
 bool isEncryptedPrivateKey(const std::string& keyPath) {
-    std::ifstream in(utf8ToPath(keyPath), std::ios::binary);
-    if (!in) return false;
-    const std::string text((std::istreambuf_iterator<char>(in)),
-                           std::istreambuf_iterator<char>());
+    std::string text;
+    if (!readFileBytes(keyPath, text)) return false;
     if (text.find("Proc-Type: 4,ENCRYPTED") != std::string::npos) return true;
     if (text.find("BEGIN ENCRYPTED PRIVATE KEY") != std::string::npos) return true;
     if (text.find("PuTTY-User-Key-File-") != std::string::npos &&
@@ -552,7 +572,7 @@ bool isEncryptedPrivateKey(const std::string& keyPath) {
     const size_t bodyEnd = text.find(end, bodyStart);
     if (bodyEnd == std::string::npos) return false;
     const std::vector<unsigned char> blob =
-        decodeBase64Text(text.substr(bodyStart, bodyEnd - bodyStart));
+        base64Decode(std::string_view(text).substr(bodyStart, bodyEnd - bodyStart));
 
     static const char kMagic[] = "openssh-key-v1";
     const size_t magicLen = sizeof(kMagic) - 1;

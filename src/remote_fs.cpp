@@ -2,11 +2,11 @@
 #include "remote_fs.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sstream>
 
 #include <libssh2_sftp.h>
 
@@ -17,6 +17,8 @@
 #endif
 
 #include "credential_store.h"
+#include "reconnect.h"
+#include "secret.h"
 #include "sftp_client.h"
 #include "util.h"
 
@@ -57,14 +59,30 @@ std::vector<std::string> splitLines(const std::string& text) {
     return lines;
 }
 
+// 只接受纯十进制、且不溢出的字段——和 `in >> std::uint64_t` 在第一个读不了的
+// 字段上置 failbit、于是 while 停下来的行为一致
+bool fieldToU64(const std::string& token, std::uint64_t& out) {
+    if (token.empty()) return false;
+    for (char ch : token) {
+        if (ch < '0' || ch > '9') return false;
+    }
+    errno = 0;
+    const unsigned long long value = std::strtoull(token.c_str(), nullptr, 10);
+    if (errno == ERANGE) return false;
+    out = static_cast<std::uint64_t>(value);
+    return true;
+}
+
 // /proc/stat 的 cpu 行：cpu user nice system idle iowait irq softirq steal ...
 bool parseCpuLine(const std::string& line, std::uint64_t& idleTicks, std::uint64_t& totalTicks) {
-    std::istringstream in(line);
-    std::string tag;
-    if (!(in >> tag) || tag != "cpu") return false;
-    std::uint64_t value = 0;
+    const std::vector<std::string> words = splitFields(line);
+    if (words.empty() || words[0] != "cpu") return false;
     std::vector<std::uint64_t> fields;
-    while (in >> value) fields.push_back(value);
+    for (std::size_t i = 1; i < words.size(); ++i) {
+        std::uint64_t value = 0;
+        if (!fieldToU64(words[i], value)) break;
+        fields.push_back(value);
+    }
     if (fields.size() < 4) return false;
     totalTicks = 0;
     for (std::uint64_t v : fields) totalTicks += v;
@@ -84,18 +102,20 @@ RemoteFs::~RemoteFs() { stop(); }
 
 void RemoteFs::setCallbacks(RemoteFsCallbacks callbacks) { callbacks_ = std::move(callbacks); }
 
-void RemoteFs::post(Task task, bool transfer) {
+void RemoteFs::post(Task task, bool transfer, bool first) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        (transfer ? transferTasks_ : tasks_).push_back(std::move(task));
+        if (!running_.load()) return;
+        auto& queue = transfer ? transferTasks_ : tasks_;
+        if (first) queue.push_front(std::move(task));
+        else queue.push_back(std::move(task));
     }
     cv_.notify_one();
 }
 
-// 外部线程（OLE 复制线程）要读远端数据，但 libssh2 会话只能由文件线程碰。
-// 这里把活儿排进同一个队列，然后等它做完。断开连接时 worker 已经退出，
-// 队列里的任务不会有人跑，靠超时脱身，避免把资源管理器卡死。
-bool RemoteFs::runSync(Task task, int timeoutMs, const CancelCheck& shouldCancel) {
+// 外部线程只入队并等待；libssh2 会话始终由文件线程独占。
+bool RemoteFs::runSync(Task task, int timeoutMs, const CancelCheck& shouldCancel,
+                       const std::function<bool()>& canRetry) {
     if (!running_.load() || (shouldCancel && shouldCancel())) return false;
     using Clock = std::chrono::steady_clock;
     struct Job {
@@ -103,49 +123,62 @@ bool RemoteFs::runSync(Task task, int timeoutMs, const CancelCheck& shouldCancel
         std::condition_variable cv;
         bool done = false;
         std::atomic<bool> abandoned{false};
+        bool started = false;
+        bool retry = false;
+        bool waitedForRecovery = false;
         Clock::time_point deadline;
         CancelCheck shouldCancel;
     };
-    auto job = std::make_shared<Job>();
-    job->deadline = Clock::now() + std::chrono::milliseconds(std::max(timeoutMs, 1));
-    job->shouldCancel = shouldCancel;
-    Task payload = std::move(task);
-    post([job, payload]() {
-        {
-            std::lock_guard<std::mutex> lock(job->mutex);
-            if (job->abandoned || Clock::now() >= job->deadline ||
-                (job->shouldCancel && job->shouldCancel())) {
-                job->abandoned = true;
-                job->done = true;
-                job->cv.notify_all();
-                return;
+    const auto timeout = std::chrono::milliseconds(std::max(timeoutMs, 1));
+    const auto recoveryDeadline = Clock::now() + std::chrono::minutes(2);
+    // 只重做一次明确可重试的任务；排队等待连接与实际 IO 各有自己的时限。
+    for (int attempt = 0; attempt < 2 && running_.load(); ++attempt) {
+        auto job = std::make_shared<Job>();
+        job->deadline = Clock::now() + timeout;
+        job->waitedForRecovery = recovering_.load() || attempt > 0;
+        job->shouldCancel = shouldCancel;
+        post([this, job, task, timeout, recoveryDeadline, retry = attempt == 0 ? canRetry : nullptr]() {
+            {
+                std::lock_guard<std::mutex> lock(job->mutex);
+                if (job->abandoned || !running_.load() ||
+                    Clock::now() >= (job->waitedForRecovery ? recoveryDeadline : job->deadline) ||
+                    (job->shouldCancel && job->shouldCancel())) {
+                    job->abandoned = true;
+                    job->done = true;
+                    job->cv.notify_all();
+                    return;
+                }
+                if (job->waitedForRecovery) job->deadline = Clock::now() + timeout;
+                job->started = true;
             }
-        }
-        // Only shared state crosses threads. The caller's callback may reference
-        // its stack or an AI panel which can disappear after runSync returns.
-        OperationCancelScope cancellation([job]() {
-            return job->abandoned.load() || Clock::now() >= job->deadline;
+            OperationCancelScope cancellation([job]() {
+                return job->abandoned.load() || Clock::now() >= job->deadline;
+            });
+            try {
+                if (task) task();
+            } catch (...) {
+                // 被取消或清理失败时也要唤醒调用者。
+            }
+            {
+                std::lock_guard<std::mutex> lock(job->mutex);
+                job->retry = !job->abandoned.load() && retry && transportLost() && retry();
+                job->done = true;
+            }
+            job->cv.notify_all();
         });
-        try {
-            if (payload) payload();
-        } catch (...) {
-            // Always wake the waiter, including when a task's cleanup throws.
+        std::unique_lock<std::mutex> lock(job->mutex);
+        while (!job->done && running_.load() && !(shouldCancel && shouldCancel())) {
+            if (!job->started && recovering_.load()) job->waitedForRecovery = true;
+            const auto deadline = !job->started && job->waitedForRecovery ? recoveryDeadline : job->deadline;
+            if (Clock::now() >= deadline) break;
+            job->cv.wait_until(lock, std::min(deadline, Clock::now() + std::chrono::milliseconds(50)));
         }
-        {
-            std::lock_guard<std::mutex> lock(job->mutex);
-            job->done = true;
-        }
-        job->cv.notify_all();
-    });
-    std::unique_lock<std::mutex> lock(job->mutex);
-    while (!job->done && running_.load() && Clock::now() < job->deadline &&
-           !(shouldCancel && shouldCancel())) {
-        job->cv.wait_until(lock, std::min(job->deadline, Clock::now() + std::chrono::milliseconds(50)));
+        const bool finished = job->done && !job->abandoned;
+        if (!finished) job->abandoned = true;
+        job->shouldCancel = {};
+        if (!finished || !job->retry) return finished;
     }
-    const bool finished = job->done && !job->abandoned;
-    if (!finished) job->abandoned = true;
-    job->shouldCancel = {};
-    return finished;
+    return false;
 }
 
 void RemoteFs::start(const ConnectionOptions& options) {
@@ -159,13 +192,13 @@ void RemoteFs::start(const ConnectionOptions& options) {
     wipeString(options_.keyPassphrase);
     // 建连超时压短一点：断开时 worker 最多等这么久
     if (options_.timeoutSec > 10 || options_.timeoutSec <= 0) options_.timeoutSec = 10;
-    running_ = true;
     ready_ = false;
     sftpReady_ = false;
+    recovering_ = true;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        tasks_.clear();
-        transferTasks_.clear();
+        homePath_.clear();
+        running_ = true;
     }
     worker_ = std::thread([this]() { workerLoop(); });
 }
@@ -184,22 +217,18 @@ void RemoteFs::stop() {
         tasks_.clear();
         transferTasks_.clear();
     }
-    sftp_.reset();
-    if (session_) {
-        if (session_->raw()) libssh2_session_set_timeout(session_->raw(), 500);
-        session_->disconnect();
-        session_.reset();
-    }
-    ready_ = false;
-    sftpReady_ = false;
     statsPending_ = false;
     password_.clear();  // 断开后不再需要这两份口令
     keyPassphrase_.clear();
 }
 
 void RemoteFs::listDir(const std::string& path, std::uint64_t requestId) {
-    const auto generation = ++listingGeneration_;
-    post([this, path, requestId, generation]() {
+    queueListing(path, requestId, ++listingGeneration_, true);
+}
+
+void RemoteFs::queueListing(const std::string& path, std::uint64_t requestId,
+                            std::uint64_t generation, bool retry) {
+    post([this, path, requestId, generation, retry]() {
         if (generation != listingGeneration_.load()) return;
         FsEvent event;
         event.kind = FsEventKind::Listing;
@@ -230,6 +259,10 @@ void RemoteFs::listDir(const std::string& path, std::uint64_t requestId) {
                       });
             event.entries = std::move(entries);
         } catch (const std::exception& ex) {
+            if (retry && transportLost() && running_.load()) {
+                queueListing(path, requestId, generation, false);
+                return;
+            }
             event.kind = FsEventKind::Error;
             event.message = ex.what();
         }
@@ -313,7 +346,13 @@ void RemoteFs::rename(const std::string& from, const std::string& to) {
 void RemoteFs::download(const std::string& remotePath, const std::string& localPath,
                         std::shared_ptr<std::atomic<bool>> cancel, bool resume) {
     if (!cancel) cancel = std::make_shared<std::atomic<bool>>(false);
-    post([this, remotePath, localPath, cancel, resume]() {
+    queueDownload(remotePath, localPath, cancel, resume, std::make_shared<DownloadCheckpoint>(), true);
+}
+
+void RemoteFs::queueDownload(const std::string& remotePath, const std::string& localPath,
+                             const std::shared_ptr<std::atomic<bool>>& cancel, bool resume,
+                             std::shared_ptr<DownloadCheckpoint> checkpoint, bool retry) {
+    post([this, remotePath, localPath, cancel, resume, checkpoint = std::move(checkpoint), retry]() {
         FsEvent started; started.kind = FsEventKind::Started; started.path = remotePath;
         started.localPath = localPath; started.cancel = cancel; started.message = remoteBaseName(remotePath);
         if (callbacks_.onEvent) callbacks_.onEvent(started);
@@ -341,19 +380,26 @@ void RemoteFs::download(const std::string& remotePath, const std::string& localP
             if (cancel) {
                 options.cancelled = [cancel]() { return cancel->load(); };
             }
-            const TransferResult result = sftp_->download(remotePath, localPath, options);
+            const TransferResult result = sftp_->download(remotePath, localPath, options, checkpoint.get());
             event.message =
                 "已下载 " + remoteBaseName(remotePath) + "（" + formatBytes(result.bytes) + "）";
         } catch (const std::exception& ex) {
             // 保留半截文件，用户可以显式选择续传。
             cancelled = cancel && cancel->load();
+            if (!cancelled && retry && running_.load() && transportLost() &&
+                (checkpoint->local.empty() || checkpoint->valid)) {
+                started.queued = true;
+                if (callbacks_.onEvent) callbacks_.onEvent(started);
+                queueDownload(remotePath, localPath, cancel, resume, checkpoint, false);
+                return;
+            }
             event.kind = cancelled ? FsEventKind::Cancelled : FsEventKind::Error;
             event.message = cancelled ? ("已取消下载 " + remoteBaseName(remotePath))
                                       : std::string("下载失败：") + ex.what();
         }
         event.cancel = cancel;
         if (callbacks_.onEvent) callbacks_.onEvent(event);
-    }, true);
+    }, true, !retry);
 }
 
 // ---------------------------------------------------------------- 拖动下载：按需读
@@ -362,6 +408,7 @@ struct RemoteFs::Reader::State {
     std::string path;
     LIBSSH2_SFTP_HANDLE* handle = nullptr;  // 只在文件线程上访问
     std::uint64_t size = 0;
+    std::uint64_t generation = 0;
     std::atomic<bool> opened{false};
     std::atomic<bool> exhausted{false};
     std::atomic<bool> closed{false};
@@ -391,6 +438,7 @@ bool RemoteFs::Reader::open(std::string* error) {
             std::uint64_t size = 0;
             st.handle = fs->sftp_->openReadHandle(st.path, size);
             st.size = size;
+            st.generation = fs->channelGeneration_;
             st.opened = true;
             // The synchronous caller may already have timed out and destroyed
             // its Reader while OPEN was finishing on this worker.
@@ -434,6 +482,8 @@ std::size_t RemoteFs::Reader::read(char* buffer, std::size_t capacity, std::stri
         auto& st = *job->state;
         try {
             if (!st.handle || st.closed) throw Error("远端文件已关闭");
+            if (!fs->sftp_ || st.generation != fs->channelGeneration_)
+                throw Error("文件连接已更换，请重新拖动下载");
             job->got = fs->sftp_->readHandle(st.handle, job->data.data(), job->data.size());
             if (job->got == 0) st.exhausted = true;
         } catch (const std::exception& ex) {
@@ -470,7 +520,8 @@ void RemoteFs::Reader::close() {
     fs->post([job, fs]() {
         auto& st = *job->state;
         if (st.handle) {
-            if (fs->sftp_) fs->sftp_->closeReadHandle(st.handle);
+            if (fs->sftp_ && st.generation == fs->channelGeneration_)
+                fs->sftp_->closeReadHandle(st.handle);
             st.handle = nullptr;
         }
     });
@@ -490,7 +541,12 @@ void RemoteFs::upload(const std::string& localPath, const std::string& remotePat
     queued.upload = true; queued.message = localBaseName(localPath); queued.cancel = cancel;
     queued.localPath = localPath; queued.queued = true;
     if (callbacks_.onEvent) callbacks_.onEvent(queued);
-    post([this, localPath, remotePath, cancel, resume]() {
+    queueUpload(localPath, remotePath, cancel, resume, true);
+}
+
+void RemoteFs::queueUpload(const std::string& localPath, const std::string& remotePath,
+                           const std::shared_ptr<std::atomic<bool>>& cancel, bool resume, bool retry) {
+    post([this, localPath, remotePath, cancel, resume, retry]() {
         // 先报一次 Started，UI 才有东西可显示（总字节取本地文件大小，
         // 取不到就留 0，进度条退化成「上传中…」而不是一直空着）
         FsEvent started;
@@ -512,6 +568,7 @@ void RemoteFs::upload(const std::string& localPath, const std::string& remotePat
         event.path = remotePath;
         event.upload = true;
         bool cancelled = false;
+        bool writeStarted = false;
         try {
             if (cancel && cancel->load()) throw Error("传输已取消");
             if (!sftp_) throw Error("SFTP 尚未就绪");
@@ -531,19 +588,28 @@ void RemoteFs::upload(const std::string& localPath, const std::string& remotePat
                 if (callbacks_.onEvent) callbacks_.onEvent(progress);
             };
             if (cancel) options.cancelled = [cancel]() { return cancel->load(); };
-            const TransferResult result = sftp_->upload(localPath, remotePath, options);
+            const TransferResult result = sftp_->upload(localPath, remotePath, options, &writeStarted);
             event.message =
                 "已上传 " + localBaseName(localPath) + "（" + formatBytes(result.bytes) + "）";
         } catch (const std::exception& ex) {
             // 保留半截文件供显式续传。
             cancelled = cancel && cancel->load();
+            if (!cancelled && !writeStarted && retry && running_.load() && transportLost()) {
+                started.queued = true;
+                if (callbacks_.onEvent) callbacks_.onEvent(started);
+                queueUpload(localPath, remotePath, cancel, resume, false);
+                return;
+            }
             event.kind = cancelled ? FsEventKind::Cancelled : FsEventKind::Error;
+            event.outcomeUnknown = writeStarted && transportLost();
             event.message = cancelled ? ("已取消上传 " + localBaseName(localPath))
                                       : std::string("上传失败：") + ex.what();
+            if (event.outcomeUnknown && !cancelled)
+                event.message += "；请先检查远端文件再重试";
         }
         event.cancel = cancel;
         if (callbacks_.onEvent) callbacks_.onEvent(event);
-    }, true);
+    }, true, !retry);
 }
 
 namespace {
@@ -618,7 +684,7 @@ void downloadDirectoryTree(SftpClient& sftp, const std::string& remote, const fs
         checkTreeCancelled(cancel);
         if (options.onYield) options.onYield();
         if (entry.name.empty() || entry.name == "." || entry.name == ".." ||
-            entry.name.find_first_of("/\\:") != std::string::npos)
+            findFirstOf(entry.name, "/\\:") != std::string::npos)
             throw Error("远端目录包含无效文件名");
         const fs::path child = local / utf8ToPath(entry.name);
         if (fs::is_symlink(fs::symlink_status(child, ec))) throw Error("本地目标不能是符号链接");
@@ -719,19 +785,20 @@ void RemoteFs::downloadDirectory(const std::string& remotePath, const std::strin
 
 void RemoteFs::sampleNow() { statsPending_ = true; }
 
+std::string RemoteFs::homePath() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return homePath_;
+}
+
+bool RemoteFs::transportLost() const {
+    return transportLost_ || (sftp_ && sftp_->interrupted());
+}
+
 void RemoteFs::executeTask(Task task) {
     try {
         if (task) task();
     } catch (...) {
         // Operations report their own result; keep the connection worker alive.
-    }
-    if (sftp_ && sftp_->interrupted() && running_.exchange(false)) {
-        ready_ = false;
-        sftpReady_ = false;
-        FsEvent event;
-        event.kind = FsEventKind::Failed;
-        event.message = "文件通道已中断，请重试连接";
-        if (callbacks_.onEvent) callbacks_.onEvent(event);
     }
 }
 
@@ -746,7 +813,7 @@ void RemoteFs::sampleIfDue() {
 }
 
 void RemoteFs::serviceInteractions() {
-    if (servicingInteractions_ || !running_.load() || operationCancelled() ||
+    if (servicingInteractions_ || !running_.load() || operationCancelled() || transportLost() ||
         !sftp_ || !sftp_->readyToYield()) return;
 
     servicingInteractions_ = true;
@@ -774,56 +841,32 @@ void RemoteFs::serviceInteractions() {
             tasks_.pop_front();
         }
         executeTask(std::move(task));
-        if (!running_.load() || !sftp_->readyToYield()) break;
+        if (!running_.load() || transportLost() || !sftp_->readyToYield()) break;
         if (std::chrono::steady_clock::now() >= budget) break;
     }
-    if (running_.load() && sftp_->readyToYield()) sampleIfDue();
+    if (running_.load() && !transportLost() && sftp_->readyToYield()) sampleIfDue();
     // Never resume the paused file's request over an unrelated partial packet.
     // Normal SFTP exits flush these packets; fail closed if that invariant fails.
-    if (!sftp_->readyToYield() && running_.exchange(false)) {
+    if (!sftp_->readyToYield() && !transportLost()) {
+        transportLost_ = true;
 #ifdef _WIN32
         shutdown(session_->socketFd(), SD_BOTH);
 #else
         shutdown(session_->socketFd(), SHUT_RDWR);
 #endif
-        ready_ = false;
-        sftpReady_ = false;
-        FsEvent event;
-        event.kind = FsEventKind::Failed;
-        event.message = "文件通道无法安全切换操作，请重试连接";
-        if (callbacks_.onEvent) callbacks_.onEvent(event);
     }
-    if (!running_.load() || sftp_->interrupted())
+    if (!running_.load() || transportLost())
         throw Error("文件通道已中断，传输未完成");
 }
 
-void RemoteFs::workerLoop() {
-    // ---- 建立独立连接 ----
-    try {
-        // 只有建连这一小段需要明文口令：从密文里取出来，用完整即抹掉
-        ConnectionOptions conn = options_;
-        std::string utf8Password = password_.revealUtf8();
-        conn.password = utf8Password;
-        wipeString(utf8Password);
-        std::string utf8KeyPassphrase = keyPassphrase_.revealUtf8();
-        conn.keyPassphrase = utf8KeyPassphrase;
-        wipeString(utf8KeyPassphrase);
-        session_ = std::make_unique<SshSession>(conn);
-        session_->connect();
-    } catch (const std::exception& ex) {
-        FsEvent event;
-        event.kind = FsEventKind::Failed;
-        event.message = ex.what();
-        if (callbacks_.onEvent) callbacks_.onEvent(event);
-        running_ = false;
-        ready_ = false;
-        session_.reset();
-        return;
-    }
-
-    if (!running_.load()) return;
-
-    OperationCancelScope lifetime([this]() { return !running_.load(); });
+std::string RemoteFs::connectChannel() {
+    ConnectionOptions conn = options_;
+    conn.password = password_.revealUtf8();
+    conn.keyPassphrase = keyPassphrase_.revealUtf8();
+    session_ = std::make_unique<SshSession>(std::move(conn));
+    session_->connect();
+    session_->enableTransportKeepAlive();
+    if (!running_.load()) return {};
 
     // SFTP 打不开不算致命：终端还能用，只是左侧文件面板不可用
     std::string sftpError;
@@ -831,37 +874,107 @@ void RemoteFs::workerLoop() {
     try {
         sftp_ = std::make_unique<SftpClient>(*session_);
         sftp_->open();
-        sftpReady_ = true;
         try {
             homePath = sftp_->homeDir();
         } catch (...) {
             homePath = ".";
         }
-        homePath_ = homePath;
     } catch (const std::exception& ex) {
         sftpError = ex.what();
+        transportLost_ = transportLost();
         sftp_.reset();
     }
-
-    ready_ = true;
+    if (transportLost()) throw Error(sftpError.empty() ? "SFTP 初始化时连接中断" : sftpError);
     {
-        FsEvent event;
-        event.kind = FsEventKind::Ready;
-        event.message = sftpError;
-        event.path = homePath;
-        if (callbacks_.onEvent) callbacks_.onEvent(event);
+        std::lock_guard<std::mutex> lock(mutex_);
+        homePath_ = std::move(homePath);
     }
+    return sftpError;
+}
 
-    nextSample_ = std::chrono::steady_clock::now();
-    servicingInteractions_ = false;
+void RemoteFs::closeChannel() {
+    ready_ = false;
+    sftpReady_ = false;
+    ++channelGeneration_;
+    if (session_ && session_->raw()) {
+        if (transportLost() || !running_.load()) {
+#ifdef _WIN32
+            shutdown(session_->socketFd(), SD_BOTH);
+#else
+            shutdown(session_->socketFd(), SHUT_RDWR);
+#endif
+        }
+        libssh2_session_set_timeout(session_->raw(), 500);
+    }
+    sftp_.reset();
+    session_.reset();
+    transportLost_ = false;
+}
+
+void RemoteFs::workerLoop() {
+    OperationCancelScope lifetime([this]() { return !running_.load(); });
+    const auto report = [this](FsEventKind kind, const std::string& message,
+                               const std::string& path = {}) {
+        FsEvent event;
+        event.kind = kind;
+        event.message = message;
+        event.path = path;
+        if (callbacks_.onEvent) callbacks_.onEvent(event);
+    };
+    int attempts = 0;
+    bool retrying = false;
+    bool restoreSftp = false;
+    std::string failure;
 
     while (running_.load()) {
+        if (transportLost()) {
+            recovering_ = true;
+            restoreSftp = sftpReady_.load();
+            closeChannel();
+            failure = "文件连接中断";
+            retrying = true;
+            report(FsEventKind::Reconnecting, failure);
+        }
+        if (!ready_.load()) {
+            if (retrying) {
+                if (!ReconnectPolicy::shouldRetry(attempts) ||
+                    !ReconnectPolicy::retryableError(failure)) break;
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait_for(lock, std::chrono::milliseconds(ReconnectPolicy::delayMs(attempts++)),
+                             [this]() { return !running_.load(); });
+                if (!running_.load()) break;
+            }
+            try {
+                const std::string sftpError = connectChannel();
+                if (!running_.load()) break;
+                // 恢复时等 SFTP 本身可用才放行原队列。
+                if (restoreSftp && !sftpError.empty()) throw Error(sftpError);
+                sftpReady_ = sftp_ != nullptr;
+                ready_ = true;
+                recovering_ = false;
+                attempts = 0;
+                retrying = false;
+                nextSample_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                report(FsEventKind::Ready, sftpError, homePath());
+            } catch (const std::exception& ex) {
+                closeChannel();
+                failure = ex.what();
+                if (!retrying && running_.load() && ReconnectPolicy::retryableError(failure))
+                    report(FsEventKind::Reconnecting, failure);
+                retrying = true;
+                continue;
+            }
+        }
         Task task;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait_for(lock, std::chrono::milliseconds(120),
                          [this]() { return !running_.load() || !tasks_.empty() || !transferTasks_.empty(); });
             if (!running_.load()) break;
+            if (session_->socketClosed()) {
+                transportLost_ = true;
+                continue;
+            }
             if (!tasks_.empty()) {
                 task = std::move(tasks_.front());
                 tasks_.pop_front();
@@ -870,20 +983,23 @@ void RemoteFs::workerLoop() {
                 transferTasks_.pop_front();
             }
         }
-        if (task) {
-            executeTask(std::move(task));
-        }
-        sampleIfDue();
+        if (task) executeTask(std::move(task));
+        if (!transportLost()) sampleIfDue();
     }
 
-    sftp_.reset();
-    if (session_) {
-        libssh2_session_set_timeout(session_->raw(), 500);
-        session_->disconnect();
-        session_.reset();
+    closeChannel();
+    recovering_ = false;
+    std::deque<Task> pending, transfers;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!running_.exchange(false)) return;
+        pending.swap(tasks_);
+        transfers.swap(transferTasks_);
     }
-    ready_ = false;
-    sftpReady_ = false;
+    // 文件任务用原有失败/取消事件收尾；同步任务看到连接停止就释放等待者。
+    for (auto& task : pending) executeTask(std::move(task));
+    for (auto& task : transfers) executeTask(std::move(task));
+    report(FsEventKind::Failed, failure);
 }
 
 void RemoteFs::runSample() {
@@ -933,8 +1049,18 @@ void RemoteFs::runSample() {
                 stats.uptimeSec = std::strtoull(line.c_str(), nullptr, 10);
                 break;
             case Section::Load: {
-                std::istringstream in(line);
-                in >> stats.load1 >> stats.load5 >> stats.load15;
+                // 三个负载值。一个字符都没吃进去就停；中途吃进去一半也停——
+                // 和原来 `in >> double` 连读三个的成败边界一致
+                const std::vector<std::string> words = splitFields(line);
+                double* targets[] = {&stats.load1, &stats.load5, &stats.load15};
+                for (std::size_t i = 0; i < words.size() && i < 3; ++i) {
+                    const std::string& word = words[i];
+                    char* end = nullptr;
+                    const double value = std::strtod(word.c_str(), &end);
+                    if (end == word.c_str()) break;
+                    *targets[i] = value;
+                    if (*end != '\0') break;
+                }
                 break;
             }
             case Section::Cores:
@@ -957,11 +1083,11 @@ void RemoteFs::runSample() {
                 break;
             }
             case Section::Disk: {
-                std::istringstream in(line);
-                std::string fsName, blocks, used, avail, capacity;
-                if (in >> fsName >> blocks >> used >> avail >> capacity) {
-                    stats.diskTotalKb = std::strtoull(blocks.c_str(), nullptr, 10);
-                    stats.diskUsedKb = std::strtoull(used.c_str(), nullptr, 10);
+                // df 的一行：文件系统名 块数 已用 可用 使用率，五个字段都得在
+                const std::vector<std::string> words = splitFields(line);
+                if (words.size() >= 5) {
+                    stats.diskTotalKb = std::strtoull(words[1].c_str(), nullptr, 10);
+                    stats.diskUsedKb = std::strtoull(words[3].c_str(), nullptr, 10);
                 }
                 break;
             }
@@ -982,7 +1108,7 @@ void RemoteFs::runSample() {
 
 bool RemoteFs::execCapture(const std::string& command, std::string& out, int timeoutMs,
                            int* latencyMs, int* exitCode, std::size_t maxOutputBytes,
-                           bool* truncated, std::string* error) {
+                           bool* truncated, std::string* error, bool* commandSent) {
     const auto fail = [error](const std::string& why) {
         if (error) *error = why;
         return false;
@@ -1000,7 +1126,9 @@ bool RemoteFs::execCapture(const std::string& command, std::string& out, int tim
 
     LIBSSH2_CHANNEL* channel = libssh2_channel_open_session(raw);
     if (!channel) {
-        return fail("打开 exec 通道失败（" + std::to_string(libssh2_session_last_errno(raw)) + "）");
+        const int code = libssh2_session_last_errno(raw);
+        transportLost_ = sshTransportError(code) || session_->socketClosed();
+        return fail("打开 exec 通道失败（" + std::to_string(code) + "）");
     }
     if (operationCancelled()) {
         const long previous = libssh2_session_get_timeout(raw);
@@ -1009,15 +1137,18 @@ bool RemoteFs::execCapture(const std::string& command, std::string& out, int tim
         libssh2_session_set_timeout(raw, previous);
         return fail("任务已停止");
     }
-    if (libssh2_channel_exec(channel, command.c_str()) != 0) {
-        const int code = libssh2_session_last_errno(raw);
+    if (commandSent) *commandSent = true;
+    const int execResult = libssh2_channel_exec(channel, command.c_str());
+    if (execResult != 0) {
+        transportLost_ = sshTransportError(execResult) || session_->socketClosed();
         libssh2_channel_free(channel);
-        return fail("exec 请求被拒绝（" + std::to_string(code) + "）");
+        return fail(transportLost_ ? "连接中断，命令可能已执行。请先检查远端结果，勿直接重试。"
+                                   : "exec 请求被拒绝（" + std::to_string(execResult) + "）");
     }
 
     libssh2_session_set_blocking(raw, 0);
     std::vector<char> buf(16 * 1024);
-    const auto deadline = started + std::chrono::milliseconds(timeoutMs);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     int spin = 0;
     bool ok = true;
     std::string why;
@@ -1046,6 +1177,7 @@ bool RemoteFs::execCapture(const std::string& command, std::string& out, int tim
                             : LIBSSH2_ERROR_EAGAIN;
         }
         if (n < 0 && n != LIBSSH2_ERROR_EAGAIN) {
+            if (sshTransportError(static_cast<int>(n))) transportLost_ = true;
             ok = false;
             why = "读取输出失败（" + std::to_string(n) + "）";
             return false;
@@ -1084,7 +1216,6 @@ bool RemoteFs::execCapture(const std::string& command, std::string& out, int tim
     // cleanup deadline. Abandoning EAGAIN leaves libssh2 channel state alive.
     const bool sawEof = libssh2_channel_eof(channel) == 1;
     const long previousTimeout = libssh2_session_get_timeout(raw);
-    bool transportInterrupted = false;
     auto finish = [&](auto call) {
         auto until = std::chrono::steady_clock::now() +
             std::chrono::milliseconds(!ok || operationCancelled() ? 500 : std::max(previousTimeout, 500L));
@@ -1093,7 +1224,7 @@ bool RemoteFs::execCapture(const std::string& command, std::string& out, int tim
             if (operationCancelled())
                 until = std::min(until, std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
             if (std::chrono::steady_clock::now() >= until) {
-                transportInterrupted = true;
+                transportLost_ = true;
 #ifdef _WIN32
                 shutdown(session_->socketFd(), SD_BOTH);
 #else
@@ -1103,6 +1234,7 @@ bool RemoteFs::execCapture(const std::string& command, std::string& out, int tim
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
+        if (sshTransportError(rc)) transportLost_ = true;
         return rc;
     };
     finish([&]() { return libssh2_channel_close(channel); });
@@ -1110,14 +1242,8 @@ bool RemoteFs::execCapture(const std::string& command, std::string& out, int tim
     if (exitCode && ok && sawEof) *exitCode = libssh2_channel_get_exit_status(channel);
     finish([&]() { return libssh2_channel_free(channel); });
     libssh2_session_set_blocking(raw, 1);
-    if (transportInterrupted && running_.exchange(false)) {
-        ready_ = false;
-        sftpReady_ = false;
-        FsEvent event;
-        event.kind = FsEventKind::Failed;
-        event.message = "文件通道已中断，请重试连接";
-        if (callbacks_.onEvent) callbacks_.onEvent(event);
-    }
+    if (transportLost_)
+        return fail("连接中断，命令可能已执行。请先检查远端结果，勿直接重试。");
     if (!ok && error) *error = why.empty() ? "命令执行失败" : why;
     return ok;
 }
@@ -1141,24 +1267,27 @@ RemoteFs::ExecOutcome RemoteFs::execSync(const std::string& command, int timeout
         int exitCode = -1;
         bool truncated = false;
         bool ok = false;
+        bool sent = false;
         std::string error;
     };
     auto state = std::make_shared<State>();
-    const int waitMs = std::max(timeoutMs, 1000) + 5000;
+    // 打开通道与发出 exec 各自最多用 10 秒；命令执行另有独立时限。
+    const int waitMs = std::max(timeoutMs, 1000) + 25000;
 
     const bool finished = runSync(
         [this, state, command, timeoutMs, maxOutputBytes]() {
+            *state = State{};
             try {
                 state->ok = execCapture(command, state->output, timeoutMs, nullptr,
                                         &state->exitCode, maxOutputBytes, &state->truncated,
-                                        &state->error);
+                                        &state->error, &state->sent);
                 if (!state->ok && state->error.empty()) state->error = "命令执行失败或超时";
             } catch (const std::exception& ex) {
                 state->ok = false;
                 state->error = ex.what();
             }
         },
-        waitMs, shouldCancel);
+        waitMs, shouldCancel, [state]() { return !state->sent && !state->ok; });
 
     if (!finished) {
         outcome.error = shouldCancel && shouldCancel() ? "任务已停止" : "等待远端响应超时";
@@ -1193,6 +1322,7 @@ bool RemoteFs::readFileSync(const std::string& path, std::size_t maxBytes, std::
 
     const bool finished = runSync(
         [this, state, path, maxBytes]() {
+            *state = State{};
             if (!sftp_) {
                 state->error = "SFTP 尚未就绪";
                 return;
@@ -1224,7 +1354,7 @@ bool RemoteFs::readFileSync(const std::string& path, std::size_t maxBytes, std::
                 state->error = ex.what();
             }
         },
-        60000, shouldCancel);
+        60000, shouldCancel, [state]() { return !state->ok; });
 
     if (!finished) {
         error = shouldCancel && shouldCancel() ? "任务已停止" : "等待远端响应超时";
@@ -1263,7 +1393,9 @@ bool RemoteFs::writeFileSync(const std::string& path, const std::string& content
                 sftp_->writeFileContent(path, content);
                 state->ok = true;
             } catch (const std::exception& ex) {
-                state->error = ex.what();
+                state->error = transportLost()
+                    ? "连接中断，写入结果未知。请先检查远端文件，勿直接重试。"
+                    : ex.what();
             }
         },
         60000, shouldCancel);
@@ -1297,6 +1429,7 @@ bool RemoteFs::listDirSync(const std::string& path, std::vector<RemoteEntry>& ou
 
     const bool finished = runSync(
         [this, state, path]() {
+            *state = State{};
             if (!sftp_) {
                 state->error = "SFTP 尚未就绪";
                 return;
@@ -1321,7 +1454,7 @@ bool RemoteFs::listDirSync(const std::string& path, std::vector<RemoteEntry>& ou
                 state->error = ex.what();
             }
         },
-        30000, shouldCancel);
+        30000, shouldCancel, [state]() { return !state->ok; });
 
     if (!finished) {
         error = shouldCancel && shouldCancel() ? "任务已停止" : "等待远端响应超时";

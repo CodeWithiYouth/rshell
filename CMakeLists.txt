@@ -176,8 +176,10 @@ message(STATUS "libssh2 target: ${RSHELL_LIBSSH2_TARGET}")
 # ---------------------------------------------------------------------------
 add_library(rshell_core STATIC
     src/util.cpp
+    src/ini.cpp              # sessions.ini / ai.ini / ui.ini / config 共用同一套读写
     src/config.cpp
     src/progress.cpp
+    src/secret.cpp             # 口令/密钥的内存卫生：清零、锁页、随机字节
     src/credential_store.cpp
     src/protected_secret.cpp
     src/vault.cpp
@@ -211,6 +213,7 @@ add_executable(rshell
     src/main.cpp
     src/cli.cpp
     src/sftp_shell.cpp
+    src/console_io.cpp     # 控制台版 readLine/readPassword：只有 CLI 需要，GUI 不链
 )
 if(WIN32)
     # exe 图标（资源管理器里显示的那个）
@@ -229,7 +232,9 @@ if(WIN32)
     # AI 功能只编进 GUI：CLI 不接入，体积保持 0 增量。
     # winhttp 也只挂在 rshell_gui 上，rshell_core 不感知 HTTP。
     set(RSHELL_AI_SOURCES
+        src/http_win.cpp
         src/ai_json.cpp
+        src/ai_perf.cpp
         src/ai_client.cpp
         src/ai_tools.cpp
         src/ai_agent.cpp
@@ -244,6 +249,8 @@ if(WIN32)
 
     add_executable(rshell_gui WIN32
         src/gui_main.cpp
+        src/ui_gdi.cpp         # GUI / AI 面板共用的绘制原语与文本度量
+        src/ui_fonts.cpp       # 字体创建与「字体是否装了」探测
         src/terminal.cpp
         src/ssh_shell.cpp
         src/session_store.cpp
@@ -322,6 +329,7 @@ if(RSHELL_BUILD_TESTS)
         # 隐藏窗口回归：直接调用 GUI 的标签、事件分发及连接清理路径。
         add_executable(rshell_gui_tabs_probe tests/gui_tabs_probe.cpp
             src/terminal.cpp src/ssh_shell.cpp src/session_store.cpp src/remote_fs.cpp
+            src/ui_gdi.cpp src/ui_fonts.cpp
             src/ai_panel.cpp src/ai_tab.cpp src/ai_ssh_backend.cpp src/md_render.cpp
             src/update_check.cpp ${RSHELL_AI_SOURCES})
         target_compile_definitions(rshell_gui_tabs_probe PRIVATE

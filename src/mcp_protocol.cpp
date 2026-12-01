@@ -65,16 +65,15 @@ std::string Protocol::handle(const std::string& message) {
         return makeError(Json(), -32600, "请求必须是 JSON 对象");
     }
 
-    const Json* methodValue = request.find("method");
+    const std::string method = request.optStringOr("method");
     const bool notification = request.find("id") == nullptr;
 
     // 没有 method 的对象通常是客户端对我们通知/响应的回包，直接忽略。
-    if (!methodValue || !methodValue->isString() || methodValue->asString().empty()) {
+    if (method.empty()) {
         if (notification) return {};
         return makeError(idOf(request), -32600, "缺少 method");
     }
 
-    const std::string method = methodValue->asString();
     const Json id = idOf(request);
 
     if (notification) {
@@ -91,12 +90,10 @@ std::string Protocol::handle(const std::string& message) {
 }
 
 ai::Json Protocol::initializeResult(const Json& request) const {
+    // 客户端没报版本号时 negotiateVersion 会退回默认版本
     std::string requested;
-    if (const Json* params = request.find("params")) {
-        if (const Json* version = params->find("protocolVersion")) {
-            if (version->isString()) requested = version->asString();
-        }
-    }
+    if (const Json* params = request.optObject("params"))
+        requested = params->optStringOr("protocolVersion");
 
     Json tools = Json::object();
     tools["listChanged"] = Json::boolean(false);
@@ -141,14 +138,10 @@ ai::Json Protocol::toolsResult() const {
 }
 
 std::string Protocol::callTool(const ai::Json& id, const ai::Json& request) {
-    const Json* params = request.find("params");
-    if (!params || !params->isObject()) {
-        return makeError(id, -32602, "tools/call 缺少 params");
-    }
-    const Json* name = params->find("name");
-    if (!name || !name->isString() || name->asString().empty()) {
-        return makeError(id, -32602, "tools/call 缺少工具名");
-    }
+    const Json* params = request.optObject("params");
+    if (!params) return makeError(id, -32602, "tools/call 缺少 params");
+    const std::string name = params->optStringOr("name");
+    if (name.empty()) return makeError(id, -32602, "tools/call 缺少工具名");
 
     // 规范要求 arguments 是对象；有些客户端会序列化成字符串，这里都兼容。
     Json arguments = Json::object();
@@ -164,7 +157,7 @@ std::string Protocol::callTool(const ai::Json& id, const ai::Json& request) {
     }
 
     bool isError = false;
-    std::string text = host_.call(name->asString(), arguments, isError);
+    std::string text = host_.call(name, arguments, isError);
 
     Json result = Json::object();
     result["content"] = Json::array();

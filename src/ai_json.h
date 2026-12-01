@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -44,6 +45,63 @@ public:
 
     // 对象取值：不存在返回 nullptr
     const Json* find(std::string_view key) const;
+
+    // ------------------------------------------------------------ 按 key 取值
+    //
+    // 各家 provider 的字段时有时无、同名还可能不同型（reasoning_content / reasoning、
+    // data / models）。手写一遍是「find + 判空 + 判类型 + 取值」四步，二十多处各写一遍，
+    // 漏掉判类型那一步就会把 null 当成空串。这里统一成「类型不对就当没有这个字段」，
+    // 调用方只决定「没有时怎么办」。
+    // 要区分「字段不存在」和「字段是空串」时用返回指针的版本；只关心值时用带 fallback 的版本。
+
+    // 字符串：不存在或不是字符串时返回 nullptr（指向本对象内部，随本对象一起失效）
+    const std::string* optString(std::string_view key) const {
+        const Json* value = find(key);
+        return value && value->isString() ? &value->asString() : nullptr;
+    }
+    // 同上，但要的是值本身：取不到（含类型不符）就是 fallback
+    std::string optStringOr(std::string_view key, std::string_view fallback = {}) const {
+        const std::string* value = optString(key);
+        return value ? *value : std::string(fallback);
+    }
+
+    int optInt(std::string_view key, int fallback = 0) const {
+        const Json* value = find(key);
+        return value && value->isNumber() ? value->asInt(fallback) : fallback;
+    }
+    // created/updated 这类 Unix 时间戳：用 int 存会在 2038 年后截断
+    std::int64_t optInt64(std::string_view key, std::int64_t fallback = 0) const {
+        const Json* value = find(key);
+        return value && value->isNumber() ? static_cast<std::int64_t>(value->asNumber()) : fallback;
+    }
+    double optNumber(std::string_view key, double fallback = 0) const {
+        const Json* value = find(key);
+        return value && value->isNumber() ? value->asNumber(fallback) : fallback;
+    }
+    bool optBool(std::string_view key, bool fallback = false) const {
+        const Json* value = find(key);
+        return value && value->isBool() ? value->asBool(fallback) : fallback;
+    }
+
+    // 数组：不存在或不是数组时返回 nullptr，拿到就能直接 range-for
+    const std::vector<Json>* optArray(std::string_view key) const {
+        const Json* value = find(key);
+        return value && value->isArray() ? &value->items() : nullptr;
+    }
+    // 对象：不存在或不是对象时返回 nullptr
+    const Json* optObject(std::string_view key) const {
+        const Json* value = find(key);
+        return value && value->isObject() ? value : nullptr;
+    }
+    // 字符串数组：不是数组时返回空 vector；数组里的非字符串与空串跳过
+    std::vector<std::string> optStringArray(std::string_view key) const {
+        std::vector<std::string> out;
+        const std::vector<Json>* items = optArray(key);
+        if (!items) return out;
+        for (const Json& item : *items)
+            if (item.isString() && !item.asString().empty()) out.push_back(item.asString());
+        return out;
+    }
     // 对象写入：不存在则插入；已存在则覆盖
     Json& operator[](std::string key);
     // 数组追加

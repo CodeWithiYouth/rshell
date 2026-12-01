@@ -14,6 +14,8 @@
 #include <thread>
 #include <vector>
 
+#include "util.h"
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -31,31 +33,6 @@ namespace {
 constexpr std::size_t kMaxHeaderBytes = 32u * 1024u;
 constexpr int kIoTimeoutMs = 15000;
 constexpr std::size_t kMaxConnections = 32;
-
-std::string lowerAscii(std::string text) {
-    for (char& ch : text) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    return text;
-}
-
-std::string trim(const std::string& text) {
-    std::size_t begin = 0;
-    std::size_t end = text.size();
-    while (begin < end && std::isspace(static_cast<unsigned char>(text[begin]))) ++begin;
-    while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1]))) --end;
-    return text.substr(begin, end - begin);
-}
-
-bool equalsIgnoreCase(const std::string& a, const std::string& b) {
-    if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        const unsigned char ca = static_cast<unsigned char>(a[i]);
-        const unsigned char cb = static_cast<unsigned char>(b[i]);
-        if (std::tolower(ca) != std::tolower(cb)) return false;
-    }
-    return true;
-}
 
 // 定长比较，避免用 token 的前缀命中时逐字节提前返回。
 bool constantTimeEquals(const std::string& a, const std::string& b) {
@@ -153,7 +130,7 @@ bool readRequest(SOCKET socket, Request& request, std::size_t maxBodyBytes, int&
         const std::string line = head.substr(pos, end - pos);
         const std::size_t colon = line.find(':');
         if (colon != std::string::npos) {
-            request.headers[lowerAscii(trim(line.substr(0, colon)))] =
+            request.headers[toLower(trim(line.substr(0, colon)))] =
                 trim(line.substr(colon + 1));
         }
         pos = end == head.size() ? head.size() : end + 2;
@@ -197,7 +174,7 @@ bool authorized(const Request& request, const std::string& token) {
     const std::string& value = it->second;
     const std::size_t space = value.find(' ');
     if (space == std::string::npos) return false;
-    if (!equalsIgnoreCase(value.substr(0, space), "Bearer")) return false;
+    if (!iequals(value.substr(0, space), "Bearer")) return false;
     return constantTimeEquals(trim(value.substr(space + 1)), token);
 }
 

@@ -1,9 +1,7 @@
 // ai_settings.cpp
 #include "ai_settings.h"
 
-#include <cstdlib>
-#include <fstream>
-
+#include "ini.h"
 #include "util.h"
 #include "vault.h"
 
@@ -11,21 +9,8 @@ namespace rshell::ai {
 
 namespace {
 
-constexpr const char* kDefaultPathSuffix = "/.rshell/ai.ini";
-
-std::string envOrEmpty(const char* name) {
-    const char* value = std::getenv(name);
-    return value ? std::string(value) : std::string();
-}
-
-int parseInt(const std::string& text, int fallback) {
-    try {
-        const int value = std::stoi(trim(text));
-        return value > 0 ? value : fallback;
-    } catch (...) {
-        return fallback;
-    }
-}
+// 各开关的默认值都写在调用处：ai.ini 里没写的项一律用默认值，不猜
+constexpr int kMaxStepsLimit = 10000;
 
 }  // namespace
 
@@ -49,29 +34,15 @@ const AiProviderPreset* findAiProvider(const std::string& id) {
     return nullptr;
 }
 
-std::string aiConfigPath() {    const std::string override = envOrEmpty("RSHELL_AI_CONFIG");
-    if (!override.empty()) return override;
-    return homeDirectory() + kDefaultPathSuffix;
-}
+std::string aiConfigPath() { return settingsPath("RSHELL_AI_CONFIG", ".rshell/ai.ini"); }
 
 AiSettings loadAiSettings(const std::string& path) {
     AiSettings settings;
-    const std::string file = path.empty() ? aiConfigPath() : path;
+    const IniDoc doc = IniDoc::fromFile(path.empty() ? aiConfigPath() : path);
 
-    std::ifstream in(utf8ToPath(file), std::ios::binary);
-    if (!in) return settings;
-
-    std::string line;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        const std::string text = trim(line);
-        if (text.empty() || text.front() == '#' || text.front() == ';') continue;
-
-        const std::size_t eq = text.find('=');
-        if (eq == std::string::npos) continue;
-        const std::string key = toLower(trim(text.substr(0, eq)));
-        const std::string value = trim(text.substr(eq + 1));
-
+    for (const IniEntry& entry : doc.entries()) {
+        const std::string& key = entry.key;
+        const std::string& value = entry.value;
         if (key == "provider") {
             settings.provider = value;
         } else if (key == "base_url" || key == "baseurl") {
@@ -79,61 +50,37 @@ AiSettings loadAiSettings(const std::string& path) {
         } else if (key == "model") {
             if (!value.empty()) settings.model = value;
         } else if (key == "redact_secrets" || key == "redact") {
-            settings.redactSecrets = !(value == "0" || iequals(value, "false") ||
-                                       iequals(value, "no"));
+            settings.redactSecrets = parseBoolFlag(value, true);
         } else if (key == "auto_approve" || key == "autoapprove") {
-            settings.autoApprove = !(value == "0" || iequals(value, "false") ||
-                                     iequals(value, "no"));
+            settings.autoApprove = parseBoolFlag(value, true);
         } else if (key == "max_steps" || key == "maxsteps") {
-            const int parsed = parseInt(value, settings.maxSteps);
-            if (parsed > 0 && parsed <= 10000) settings.maxSteps = parsed;
+            settings.maxSteps = parseIntRange(value, settings.maxSteps, 1, kMaxStepsLimit);
         } else if (key == "limit_steps") {
-            settings.limitSteps = !(value == "0" || iequals(value, "false") ||
-                                    iequals(value, "no"));
+            settings.limitSteps = parseBoolFlag(value, true);
         } else if (key == "search_provider" || key == "searchprovider") {
             if (value == "tinyfish" || value == "exa") settings.searchProvider = value;
         } else if (key == "save_sessions" || key == "savesessions") {
             // 默认开：只有明确写成 0/false/no 才关
-            settings.saveSessions = !(value == "0" || iequals(value, "false") ||
-                                      iequals(value, "no"));
+            settings.saveSessions = parseBoolFlag(value, true);
         }
     }
     return settings;
 }
 
 bool saveAiSettings(const AiSettings& settings, std::string* error, const std::string& path) {
-    const std::string file = path.empty() ? aiConfigPath() : path;
-    const fs::path target = utf8ToPath(file);
-
-    std::error_code ec;
-    fs::create_directories(target.parent_path(), ec);
-    if (ec) {
-        if (error) *error = "无法创建配置目录：" + ec.message();
-        return false;
-    }
-
-    std::ofstream out(target, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        if (error) *error = "无法写入配置文件：" + file;
-        return false;
-    }
-
+    IniWriter out;
     // 不写 API Key：它只存在保险库里
-    out << "# rshell AI 配置（API Key 保存在主密码保险库，不在此文件）\n";
-    out << "provider=" << settings.provider << "\n";
-    out << "base_url=" << settings.baseUrl << "\n";
-    out << "model=" << settings.model << "\n";
-    out << "redact_secrets=" << (settings.redactSecrets ? "1" : "0") << "\n";
-    out << "auto_approve=" << (settings.autoApprove ? "1" : "0") << "\n";
-    out << "save_sessions=" << (settings.saveSessions ? "1" : "0") << "\n";
-    out << "search_provider=" << settings.searchProvider << "\n";
-    out << "max_steps=" << settings.maxSteps << "\n";
-    out << "limit_steps=" << (settings.limitSteps ? "1" : "0") << "\n";
-    if (!out.good()) {
-        if (error) *error = "写入配置文件失败：" + file;
-        return false;
-    }
-    return true;
+    out.comment("rshell AI 配置（API Key 保存在主密码保险库，不在此文件）");
+    out.entry("provider", settings.provider);
+    out.entry("base_url", settings.baseUrl);
+    out.entry("model", settings.model);
+    out.flag("redact_secrets", settings.redactSecrets);
+    out.flag("auto_approve", settings.autoApprove);
+    out.flag("save_sessions", settings.saveSessions);
+    out.entry("search_provider", settings.searchProvider);
+    out.number("max_steps", settings.maxSteps);
+    out.flag("limit_steps", settings.limitSteps);
+    return out.writeToFile(path.empty() ? aiConfigPath() : path, error);
 }
 
 std::string aiModelsUrl(const AiSettings& settings) {
@@ -161,12 +108,6 @@ bool saveApiKey(Vault& vault, const std::string& key, std::string* error) {
     }
     vault.set(kApiKeyEntry, key);
     return true;
-}
-
-bool clearApiKey(Vault& vault) {
-    if (!vault.unlocked()) return false;
-    if (!vault.has(kApiKeyEntry)) return false;
-    return vault.remove(kApiKeyEntry);
 }
 
 // 搜索 Key 与模型 Key 同源：都只放在保险库里，不写 ini；按后端分开存，
@@ -198,13 +139,6 @@ bool saveSearchKey(Vault& vault, const std::string& provider, const std::string&
     }
     vault.set(searchKeyEntry(provider), key);
     return true;
-}
-
-bool clearSearchKey(Vault& vault, const std::string& provider) {
-    if (provider.empty() || !vault.unlocked()) return false;
-    const std::string entry = searchKeyEntry(provider);
-    if (!vault.has(entry)) return false;
-    return vault.remove(entry);
 }
 
 }  // namespace ai

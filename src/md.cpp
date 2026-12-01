@@ -78,6 +78,46 @@ Align alignOf(std::wstring_view cell) {
     return Align::Left;
 }
 
+bool isHeading(std::wstring_view line) {
+    if (line.empty() || line.front() != L'#') return false;
+    std::size_t level = 0;
+    while (level < line.size() && line[level] == L'#' && level < 6) ++level;
+    return level < line.size() && line[level] == L' ';
+}
+
+bool isOrderedItem(std::wstring_view line) {
+    std::size_t digits = 0;
+    while (digits < line.size() && iswdigit(line[digits])) ++digits;
+    return digits > 0 && digits + 1 < line.size() &&
+           (line[digits] == L'.' || line[digits] == L')') && line[digits + 1] == L' ';
+}
+
+// 会另起一块的行：段落遇到它就停
+bool startsBlock(std::wstring_view line) {
+    if (line.empty()) return true;
+    if (startsWith(line, L"```")) return true;
+    if (isHeading(line)) return true;
+    if (isRule(line)) return true;
+    if (startsWith(line, L"> ")) return true;
+    if (startsWith(line, L"- ") || startsWith(line, L"* ") || startsWith(line, L"+ ")) return true;
+    if (isOrderedItem(line)) return true;
+    if (isTableRow(line)) return true;
+    return false;
+}
+
+// 从 from 起找长度正好为 len 的 * 串；长度不同的整串跳过，
+// 否则 ** 会被当成两个 * 用掉，嵌套就全乱了。
+std::size_t findStarRun(std::wstring_view text, std::size_t from, std::size_t len) {
+    for (std::size_t i = from; i < text.size(); ++i) {
+        if (text[i] != L'*') continue;
+        std::size_t n = 0;
+        while (i + n < text.size() && text[i + n] == L'*') ++n;
+        if (n == len) return i;
+        i += n - 1;
+    }
+    return std::wstring_view::npos;
+}
+
 }  // namespace
 
 std::vector<Run> parseInline(std::wstring_view text) {
@@ -91,23 +131,44 @@ std::vector<Run> parseInline(std::wstring_view text) {
     };
 
     for (std::size_t i = 0; i < text.size();) {
-        if (text[i] == L'*') {
-            if (i + 1 < text.size() && text[i + 1] == L'*') {
-                flush();
-                current.bold = !current.bold;
-                i += 2;
-            } else {
-                flush();
-                current.italic = !current.italic;
+        if (text[i] == L'`') {
+            const std::size_t close = text.find(L'`', i + 1);
+            if (close == std::wstring_view::npos) {
+                current.text += L'`';  // 没有闭合：当字面字符，别让整段变代码
                 ++i;
+                continue;
             }
-        } else if (text[i] == L'`') {
             flush();
-            current.code = !current.code;
-            ++i;
-        } else {
-            current.text += text[i++];
+            current.code = true;
+            current.text.append(text.substr(i + 1, close - i - 1));
+            flush();
+            current = Run{};
+            i = close + 1;
+            continue;
         }
+
+        if (text[i] == L'*') {
+            std::size_t len = 0;
+            while (i + len < text.size() && text[i + len] == L'*') ++len;
+            const std::size_t close = findStarRun(text, i + len, len);
+            if (close == std::wstring_view::npos) {
+                current.text.append(len, L'*');  // 流式中途的半截 ** 不该把后面全染成粗体
+                i += len;
+                continue;
+            }
+            flush();
+            const bool bold = len >= 2;
+            const bool italic = len == 1;
+            for (Run nested : parseInline(text.substr(i + len, close - i - len))) {
+                nested.bold = nested.bold || bold;
+                nested.italic = nested.italic || italic;
+                runs.push_back(std::move(nested));
+            }
+            i = close + len;
+            continue;
+        }
+
+        current.text += text[i++];
     }
     flush();
     if (runs.empty()) runs.push_back(Run{});
@@ -270,12 +331,24 @@ std::vector<Block> parse(std::wstring_view source) {
             }
         }
 
-        // 普通段落：单行一个块
+        // 普通段落：连续的普通行并成一块。模型自己按列折出来的行是软换行，
+        // 一行一块会让每行重新起排、还各带一份块间距，回答看起来非常碎。
+        std::wstring merged(trimmed);
+        ++i;
+        while (i < lines.size()) {
+            std::wstring_view nxt = lines[i];
+            if (!nxt.empty() && nxt.back() == L'\r') nxt.remove_suffix(1);
+            const std::wstring_view next = trimView(nxt);
+            if (startsBlock(next)) break;
+            merged += L' ';
+            merged.append(next);
+            ++i;
+        }
         Block block;
         block.kind = BlockKind::Paragraph;
-        block.runs = parseInline(trimmed);
+        block.runs = parseInline(merged);
         blocks.push_back(std::move(block));
-        ++i;
+        continue;
     }
 
     return blocks;

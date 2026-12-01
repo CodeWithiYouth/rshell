@@ -9,14 +9,14 @@
 namespace rshell {
 
 struct ReconnectPolicy {
-    // 最多尝试几次（含第一次），总共 3 次：1 秒、2 秒、4 秒后
-    static constexpr int maxAttempts = 3;
+    // 网络切换可能超过几秒；短退避后最多每 16 秒尝试一次。
+    static constexpr int maxAttempts = 6;
     static constexpr int baseDelayMs = 1000;
 
-    // attempt 从 0 开始：1000 / 2000 / 4000
+    // attempt 从 0 开始：1 / 2 / 4 / 8 / 16 / 16 秒
     static int delayMs(int attempt) {
         if (attempt < 0) return baseDelayMs;
-        if (attempt >= 20) return baseDelayMs << 10;  // 防御性上限，正常用不到
+        if (attempt >= 4) return baseDelayMs << 4;
         return baseDelayMs << attempt;
     }
 

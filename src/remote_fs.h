@@ -27,6 +27,7 @@
 namespace rshell {
 
 class SftpClient;
+struct DownloadCheckpoint;
 
 // 列目录得到的一项
 struct RemoteEntry {
@@ -62,6 +63,7 @@ struct RemoteStats {
 
 enum class FsEventKind {
     Ready,     // 独立连接已就绪（canWrite 表示 SFTP 可用）
+    Reconnecting, // 保留队列，等待独立连接恢复
     Failed,    // 连接失败，message 是原因
     Listing,   // 列目录结果
     Started,   // 一项传输开始：path 是远端路径，total 是总字节，message 是文件名
@@ -83,6 +85,7 @@ struct FsEvent {
     std::uint64_t filesSkipped = 0;
     bool directory = false;
     bool queued = false;
+    bool outcomeUnknown = false; // 已发出写请求，断线后不能确定远端结果
     // 方向：true 表示上传。上传和下载可能并发（同一远端路径也有可能出现），
     // UI 侧按 path + 方向两项匹配任务，避免进度写到别的条目上。
     bool upload = false;
@@ -192,16 +195,27 @@ public:
     // 所以可以在后台线程里和界面同时用（会话历史保存要用）。
     bool mkdirSync(const std::string& path, std::string& error, const CancelCheck& shouldCancel = {});
     // 连接时解析出的家目录（SFTP realpath），不可用时为空
-    const std::string& homePath() const { return homePath_; }
+    std::string homePath() const;
 
 private:
     friend struct RemoteFsTestAccess;
     using Task = std::function<void()>;
 
-    void post(Task task, bool transfer = false);
+    void post(Task task, bool transfer = false, bool first = false);
     // 超时/取消后尚未开始的任务不会执行；已开始的 IO 通过作用域查询共享取消状态。
-    bool runSync(Task task, int timeoutMs = 20000, const CancelCheck& shouldCancel = {});
+    bool runSync(Task task, int timeoutMs = 20000, const CancelCheck& shouldCancel = {},
+                 const std::function<bool()>& canRetry = {});
+    void queueListing(const std::string& path, std::uint64_t requestId,
+                      std::uint64_t generation, bool retry);
+    void queueDownload(const std::string& remotePath, const std::string& localPath,
+                       const std::shared_ptr<std::atomic<bool>>& cancel, bool resume,
+                       std::shared_ptr<DownloadCheckpoint> checkpoint, bool retry);
+    void queueUpload(const std::string& localPath, const std::string& remotePath,
+                     const std::shared_ptr<std::atomic<bool>>& cancel, bool resume, bool retry);
     void workerLoop();
+    std::string connectChannel();
+    void closeChannel();
+    bool transportLost() const;
     void executeTask(Task task);
     // Called only at a quiescent SFTP boundary, on the connection's worker.
     void serviceInteractions();
@@ -210,15 +224,18 @@ private:
     // 在自有连接上执行命令并抓取 stdout（不碰进程的 stdout）
     bool execCapture(const std::string& command, std::string& out, int timeoutMs, int* latencyMs,
                      int* exitCode = nullptr, std::size_t maxOutputBytes = 0,
-                     bool* truncated = nullptr, std::string* error = nullptr);
+                     bool* truncated = nullptr, std::string* error = nullptr,
+                     bool* commandSent = nullptr);
 
     RemoteFsCallbacks callbacks_;
     std::thread worker_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Task> tasks_;
     std::deque<Task> transferTasks_;
     bool servicingInteractions_ = false;
+    bool transportLost_ = false;
+    std::uint64_t channelGeneration_ = 0; // 远端句柄只属于创建它的连接
     std::chrono::steady_clock::time_point nextSample_{};
 
     std::unique_ptr<SshSession> session_;
@@ -230,6 +247,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> ready_{false};
     std::atomic<bool> sftpReady_{false};
+    std::atomic<bool> recovering_{false};
     std::atomic<bool> statsPending_{false};
     std::atomic<std::uint64_t> listingGeneration_{0};
     std::atomic<int> sampleInterval_{5};

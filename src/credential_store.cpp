@@ -1,8 +1,7 @@
 // credential_store.cpp - 口令持久化：只走密码保险库
 #include "credential_store.h"
 
-#include <algorithm>
-
+#include "secret.h"
 #include "vault.h"
 
 namespace rshell {
@@ -19,11 +18,6 @@ std::string proxyPasswordTarget(const std::string& sessionName) {
 std::string keyPassphraseTarget(const std::string& sessionName) {
     // 和登录密码分开存，避免同一会话在密码/私钥认证之间切换时互相覆盖
     return credentialTarget(sessionName) + "/key-passphrase";
-}
-
-void wipeString(std::string& text) {
-    if (!text.empty()) std::fill(text.begin(), text.end(), '\0');
-    text.clear();
 }
 
 namespace {

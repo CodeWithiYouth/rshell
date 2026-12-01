@@ -4,6 +4,8 @@
 #include "../src/ai_settings.h"
 #include "../src/ui_animation.h"
 #include <cmath>
+#include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 
@@ -207,21 +209,21 @@ void mainPartialPaintRegression() {
     ReleaseDC(nullptr, screen);
     check(buffered, "create the main paint buffer from a real display DC");
     syncUiAnimationTargets(1000, false);
-    drawMain(g_mainBackBuffer.dc, client);
-    const HBITMAP reusable = g_mainBackBuffer.bitmap;
+    drawMain(g_mainBackBuffer.dc(), client);
+    const HBITMAP reusable = g_mainBackBuffer.bitmap();
     check(reusable != nullptr, "the main window owns a reusable paint buffer");
     const auto capture = [&]() {
-        const int width = g_mainBackBuffer.width, height = g_mainBackBuffer.height;
+        const int width = g_mainBackBuffer.width(), height = g_mainBackBuffer.height();
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height;
         info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
-        HDC copy = CreateCompatibleDC(g_mainBackBuffer.dc);
+        HDC copy = CreateCompatibleDC(g_mainBackBuffer.dc());
         void* pixels = nullptr;
         HBITMAP bitmap = CreateDIBSection(copy, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
         check(copy && bitmap && pixels, "create a pixel capture for clipped main-window repaint");
         HGDIOBJ old = SelectObject(copy, bitmap);
-        BitBlt(copy, 0, 0, width, height, g_mainBackBuffer.dc, 0, 0, SRCCOPY);
+        BitBlt(copy, 0, 0, width, height, g_mainBackBuffer.dc(), 0, 0, SRCCOPY);
         GdiFlush();
         std::vector<std::uint32_t> result(static_cast<std::size_t>(width) * height);
         std::memcpy(result.data(), pixels, result.size() * sizeof(result[0]));
@@ -234,29 +236,29 @@ void mainPartialPaintRegression() {
     const auto before = capture();
     g_app.hoverButton = ID_BTN_FS_TOGGLE;
     syncUiAnimationTargets(1100, false);
-    const int saved = SaveDC(g_mainBackBuffer.dc);
+    const int saved = SaveDC(g_mainBackBuffer.dc());
     const RECT dirty = buttonPaintBounds(toggle->rc);
-    IntersectClipRect(g_mainBackBuffer.dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
-    drawMain(g_mainBackBuffer.dc, client);
-    RestoreDC(g_mainBackBuffer.dc, saved);
+    IntersectClipRect(g_mainBackBuffer.dc(), dirty.left, dirty.top, dirty.right, dirty.bottom);
+    drawMain(g_mainBackBuffer.dc(), client);
+    RestoreDC(g_mainBackBuffer.dc(), saved);
     const auto partial = capture();
     const char* preview = std::getenv("RSHELL_ANIMATION_PREVIEW");
-    if (preview) saveDcBmp(g_mainBackBuffer.dc, g_mainBackBuffer.width, g_mainBackBuffer.height, preview);
-    drawMain(g_mainBackBuffer.dc, client);
+    if (preview) saveDcBmp(g_mainBackBuffer.dc(), g_mainBackBuffer.width(), g_mainBackBuffer.height(), preview);
+    drawMain(g_mainBackBuffer.dc(), client);
     const auto full = capture();
     if (preview) {
         const std::string fullPath = std::string(preview) + ".full.bmp";
-        saveDcBmp(g_mainBackBuffer.dc, g_mainBackBuffer.width, g_mainBackBuffer.height, fullPath.c_str());
+        saveDcBmp(g_mainBackBuffer.dc(), g_mainBackBuffer.width(), g_mainBackBuffer.height(), fullPath.c_str());
     }
     check(partial != before, "the clipped paint actually updates the hovered button pixels");
     if (partial != full) {
         std::size_t differences = 0;
-        RECT bounds{g_mainBackBuffer.width, g_mainBackBuffer.height, 0, 0};
+        RECT bounds{g_mainBackBuffer.width(), g_mainBackBuffer.height(), 0, 0};
         for (std::size_t i = 0; i < std::min(partial.size(), full.size()); ++i) {
             if (partial[i] == full[i]) continue;
             ++differences;
-            const LONG x = static_cast<LONG>(i % g_mainBackBuffer.width);
-            const LONG y = static_cast<LONG>(i / g_mainBackBuffer.width);
+            const LONG x = static_cast<LONG>(i % g_mainBackBuffer.width());
+            const LONG y = static_cast<LONG>(i / g_mainBackBuffer.width());
             bounds.left = std::min(bounds.left, x); bounds.right = std::max(bounds.right, x + 1);
             bounds.top = std::min(bounds.top, y); bounds.bottom = std::max(bounds.bottom, y + 1);
         }
@@ -268,7 +270,7 @@ void mainPartialPaintRegression() {
     check(partial == full, "clipped button repaint matches the complete main-window paint pixel for pixel");
     screen = GetDC(nullptr);
     const bool reused = g_mainBackBuffer.ensure(screen, client.right, client.bottom) &&
-                        g_mainBackBuffer.bitmap == reusable;
+                        g_mainBackBuffer.bitmap() == reusable;
     ReleaseDC(nullptr, screen);
     check(reused, "animation frames reuse the same main-window bitmap");
     g_app.hoverButton = oldHover; g_app.pressButton = oldPress;
@@ -920,66 +922,83 @@ void networkRegression(int port, const std::string& upload, const std::string& d
         return true;
     }, "queued uploads finish without losing task identity");
 
-    // 断线自动重连：用和读线程失败时完全相同的那条消息模拟掉线
-    if (std::getenv("RSHELL_TEST_RECONNECT")) {
+    if (const char* outageFile = std::getenv("RSHELL_TEST_OUTAGE_FILE")) {
+        const auto outage = utf8ToPath(outageFile);
         const UINT_PTR before = g_app.connectionId;
-        auto interrupted = std::make_shared<std::atomic<bool>>(false);
-        addDownloadTask("/retry-after-reconnect.bin", L"retry-after-reconnect.bin", 0, false,
-                        interrupted, true, retryLocal, false);
-        const int interruptedId = g_app.downloadSeq;
-        // 真的把通道关掉（读线程退出），再补上它掉线时会发的那条消息
-        g_app.shell->close();
-        PostMessageW(g_app.main, WM_SHELL_CLOSED, before,
-                     reinterpret_cast<LPARAM>(new std::string("网络读取失败（-9）")));
-        waitUntil([&] { return g_app.reconnectPending; }, "a network drop arms the auto reconnect");
+        const UINT_PTR fileConnection = g_app.fsConnectionId;
+        const auto recoveringFs = g_app.fs;
+        const std::string remoteDownload = "/reconnect-download.bin";
+        const std::string localDownload = pathToUtf8(fixture / "recovered-download.bin");
+        auto downloadToken = std::make_shared<std::atomic<bool>>(false);
+        recoveringFs->download(remoteDownload, localDownload, downloadToken);
         waitUntil([&] {
-            return !g_app.reconnectPending && g_app.shell->running() &&
-                   g_app.connectionId != before;
-        }, "auto reconnect establishes a new session");
-        check(output(g_app).find("连接已自动恢复") != std::string::npos,
-              "terminal reports the recovered connection");
-        waitUntil([&] { return g_app.fsReady; }, "file channel comes back after the reconnect");
-        const auto interruptedTask = std::find_if(g_app.downloads.begin(), g_app.downloads.end(),
-            [interruptedId](const SessionState::DownloadTask& task) { return task.id == interruptedId; });
-        check(interruptedTask != g_app.downloads.end() &&
-              interruptedTask->state == SessionState::DownloadState::Failed &&
-              interruptedTask->localPath == retryLocal && !interruptedTask->error.empty(),
-              "interrupted task keeps its source and failure reason after reconnect");
-        retryDialogs = 0;
-        const UINT_PTR reconnectRetryTimer = SetTimer(nullptr, 0, 20, answerRetry);
-        showTransferDetails(interruptedId);
-        KillTimer(nullptr, reconnectRetryTimer);
-        check(retryDialogs == 2, "retry after reconnect asks for resume confirmation");
-        waitUntil([&] {
-            return std::any_of(g_app.downloads.begin(), g_app.downloads.end(),
-                [interruptedId](const SessionState::DownloadTask& task) {
-                    return task.remote == "/retry-after-reconnect.bin" && task.id != interruptedId &&
-                           task.state == SessionState::DownloadState::Done;
-                });
-        }, "interrupted upload can resume after reconnect");
+            const auto* task = findDownloadTask(remoteDownload, false, true, downloadToken);
+            return task && task->done > 0 && task->done < task->total;
+        }, "download starts before the network drops");
 
-        // 文件连接可能比 shell 晚恢复：模拟一次暂时性失败，验证重试确实建立
-        // 新的 SFTP/AI 共用连接，而不是只改变界面状态。
-        g_app.fs->stop();
-        g_app.fsReady = false;
-        g_app.fsRecoveryPending = true;
-        g_app.fsRecoveryAttempt = 0;
-        FsEvent failed; failed.kind = FsEventKind::Failed; failed.message = "network temporarily unavailable";
-        dispatchFs(g_app.connectionId, failed);
-        check(g_app.fsRecoveryPending && g_app.reconnectTimerSet,
-              "a transient file connection failure schedules a retry");
-        const UINT_PTR recoveringConnection = g_app.connectionId;
+        auto issued = std::async(std::launch::async, [recoveringFs]() {
+            return recoveringFs->execSync("RSHELL_TEST_RECONNECT_COMMAND", 15000, 1024);
+        });
+        waitUntil([&] { return fs::exists(fixture / "remote" / "command-count.txt"); },
+                  "remote command ran before the connection was lost");
+        { std::ofstream marker(outage); check(static_cast<bool>(marker), "drop SSH and SFTP sockets"); }
+        waitUntil([&] { return g_app.reconnectPending && g_app.fsRecoveryPending; },
+                  "SSH and SFTP independently detect the network outage");
+        check(fsAcceptsOperations(), "file actions can still be queued while reconnecting");
+        waitUntil([&] { return issued.wait_for(std::chrono::seconds(0)) == std::future_status::ready; },
+                  "the interrupted command releases its waiter");
+        check(issued.get().error.find("可能已执行") != std::string::npos,
+              "an interrupted command reports uncertainty without replay");
+        const bool wasOpen = g_app.aiOpen;
+        if (!wasOpen) toggleAiPanel();
+        check(g_app.aiTab->resolveHostForTest("") == recoveringFs.get(),
+              "AI resolves the same backend while SFTP is down");
+        if (!wasOpen) toggleAiPanel();
+
+        auto queuedRead = std::async(std::launch::async, [recoveringFs]() {
+            ai::SshToolBackend backend(*recoveringFs);
+            return backend.runCommand("echo queued-ai", 1, {});
+        });
+        std::atomic<bool> stopWrite{false};
+        auto cancelledWrite = std::async(std::launch::async, [recoveringFs, &stopWrite]() {
+            std::string error;
+            return recoveringFs->writeFileSync("/cancelled-ai-write.txt", "unexpected write", error,
+                                               [&stopWrite]() { return stopWrite.load(); });
+        });
+        auto uploadToken = std::make_shared<std::atomic<bool>>(false);
+        recoveringFs->upload(retryLocal, "/retry-after-reconnect.bin", uploadToken, true);
+        waitUntil([&] {
+            const auto* task = findDownloadTask("/retry-after-reconnect.bin", true, true, uploadToken);
+            return task && task->waiting;
+        }, "SFTP upload remains queued during outage");
+        waitUntil([&] { return g_app.reconnectAttempt >= 2; }, "SSH retries after a refused reconnect");
+        check(queuedRead.wait_for(std::chrono::seconds(0)) == std::future_status::timeout,
+              "AI does not fail on the first reconnect attempt");
+        stopWrite = true;
+        check(cancelledWrite.wait_for(std::chrono::seconds(1)) == std::future_status::ready &&
+                  !cancelledWrite.get(), "a queued AI write can be cancelled during outage");
+        fsNavigate("/alpha-dir");
         newSessionTab();
+        fs::remove(outage);
         waitUntil([&] {
-            const SessionState* recovering = state(recoveringConnection);
-            return recovering && !recovering->fsRecoveryPending && recovering->fsReady;
-        }, "the background file connection recovers after a transient failure");
-        waitUntil([&] {
-            const SessionState* recovering = state(recoveringConnection);
-            return recovering && !recovering->fsLoading && !recovering->fsPath.empty();
-        },
-                  "SFTP directory listing works after the file connection retry");
+            const auto* recovering = findSessionState(fileConnection, true, true);
+            return recovering && recovering->fs == recoveringFs && recovering->shell->running() &&
+                   recovering->connectionId != before && !recovering->reconnectPending &&
+                   !recovering->fsRecoveryPending && recovering->fsReady &&
+                   !recovering->fsLoading && recovering->fsPath == "/alpha-dir";
+        }, "background SSH/SFTP reconnect preserves the backend and queued navigation");
         closeSessionTab(1);
+        check(output(g_app).find("连接已自动恢复") != std::string::npos, "terminal reports recovery");
+        waitUntil([&] {
+            const auto* uploadTask = findDownloadTask("/retry-after-reconnect.bin", true, false, uploadToken);
+            const auto* downloadTask = findDownloadTask(remoteDownload, false, false, downloadToken);
+            return uploadTask && uploadTask->state == SessionState::DownloadState::Done &&
+                   downloadTask && downloadTask->state == SessionState::DownloadState::Done;
+        }, "queued upload and interrupted download complete after recovery");
+        check(queuedRead.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
+                  queuedRead.get().output.find("queued-ai") != std::string::npos,
+              "AI command queued during outage runs after recovery");
+
         const auto shellBeforeRetry = g_app.shell;
         const UINT_PTR shellConnection = g_app.connectionId;
         g_app.fs->stop();
@@ -1866,6 +1885,7 @@ void fsLoadingRegression() {
     failure.kind = FsEventKind::Error;
     failure.path = "/tmp";
     failure.message = "permission denied";
+    failure.requestId = g_app.fsRequestId;
     g_app.fsQuietPath = "/tmp";
     dispatchFs(connection, failure);
     check(!g_app.fsLoading, "a failed listing clears the loading state");
@@ -2526,6 +2546,31 @@ void markdownCacheRegression() {
     check(incremental.lastRebuiltBlocks() > 0, "a width change rebuilds every block");
     check(incremental.height() == narrow, "height follows the width change");
 
+    // 折行落在词边界：换行的行尾应当是空格，而不是被切开的半个单词
+    const std::wstring english =
+        L"The quick brown fox jumps over the lazy dog while the layout engine "
+        L"measures every glyph so that long identifiers stay readable.";
+    md::LayoutCache wrapped;
+    wrapped.build(dc, 220, english, style);
+    const auto& lines = wrapped.visualLines();
+    check(lines.size() > 2, "an English paragraph wraps into several lines");
+    bool brokeInsideAWord = false;
+    for (std::size_t n = 0; n + 1 < lines.size(); ++n) {
+        if (lines[n].text.empty() || lines[n].text.back() != L' ') brokeInsideAWord = true;
+    }
+    check(!brokeInsideAWord, "wrapping breaks between words, not inside one");
+
+    // 中文没有空格可断：仍要按字宽填满每一行，不能退化成一行一个字
+    md::LayoutCache cjk;
+    cjk.build(dc, 200, L"这一段中文没有任何可以用来断行的空格，排版器必须按字宽连续填满每一行。", style);
+    check(cjk.visualLines().size() >= 2, "CJK text still wraps");
+    check(cjk.visualLines().front().text.size() >= 4, "CJK lines stay full");
+
+    // 超长单词（长 URL）只能硬切，但不能切出空行或死循环
+    md::LayoutCache url;
+    url.build(dc, 120, L"https://example.com/" + std::wstring(140, L'a'), style);
+    check(url.visualLines().size() >= 2, "a long token still hard-breaks");
+
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
@@ -2753,7 +2798,8 @@ void aiTaskStateRegression() {
     ai::AiTab::destroy(tab);
 }
 
-// 流式平滑：假服务器每 350ms 推一批 25 字，界面必须分很多小步展示。
+// 流式摊开：假服务器每 350ms 推一批 25 字（共 12 批）。界面要把每批摊到接下来几帧，
+// 肉眼是连续长字而不是一批蹦一次；也不能像旧的 1/12 那样追不上积压、最后整段倒出来。
 // 由 tests/ai_stream_e2e.py 设置环境变量后触发，平时跳过。
 void aiStreamSmoothingRegression() {
     if (!std::getenv("RSHELL_AI_STREAM_TEST")) return;
@@ -2781,8 +2827,11 @@ void aiStreamSmoothingRegression() {
     tab->sendMessage(L"验证平滑输出");
 
     std::size_t last = 0;
+    std::size_t biggestStep = 0;
+    std::size_t lastStep = 0;
     int steps = 0;
     ULONGLONG lastChange = GetTickCount64();
+    ULONGLONG firstChange = 0;
     const ULONGLONG deadline = GetTickCount64() + 30000;
     while (GetTickCount64() < deadline) {
         MSG message{};
@@ -2798,6 +2847,9 @@ void aiStreamSmoothingRegression() {
         const std::size_t size = assistant ? assistant->body.size() : 0;
         const bool streaming = assistant ? assistant->streaming : true;
         if (size != last) {
+            biggestStep = std::max(biggestStep, size - last);
+            lastStep = size - last;
+            if (!firstChange) firstChange = GetTickCount64();
             last = size;
             ++steps;
             lastChange = GetTickCount64();
@@ -2808,14 +2860,22 @@ void aiStreamSmoothingRegression() {
     const char* expectedEnv = std::getenv("RSHELL_AI_EXPECT");
     const std::size_t expected =
         expectedEnv ? static_cast<std::size_t>(std::strtoull(expectedEnv, nullptr, 10)) : 0;
-    std::cout << "STREAM steps=" << steps << " chars=" << last << " expected=" << expected << "\n";
+    const ULONGLONG revealSpan = lastChange - firstChange;
+    std::cout << "STREAM steps=" << steps << " chars=" << last << " expected=" << expected
+              << " biggest=" << biggestStep << " lastStep=" << lastStep << " span=" << revealSpan
+              << "ms\n";
     for (const auto& item : tab->transcript()) {
         std::string body(item.body.begin(), item.body.end());
         if (body.size() > 120) body.resize(120);
         std::cout << "  item kind=" << static_cast<int>(item.kind) << " body=" << body << "\n";
     }
     check(expected > 0 && last == expected, "every streamed character reaches the panel");
-    check(steps >= 20, "text is revealed in many small steps, not one jump per batch");
+    // 服务器只发了 12 批：步数远多于 12 才说明每批被摊到多帧（打字机），
+    // 一步最多 16 字才说明不是一批蹦一次。
+    check(steps >= 40 && steps <= 200, "each network batch is spread across several frames");
+    check(biggestStep <= 16, "no single reveal dumps a whole batch");
+    check(lastStep <= 16, "the tail drains frame by frame instead of dumping at the end");
+    check(revealSpan >= 2000, "text keeps arriving across the whole response, not all at once");
     ai::AiTab::destroy(tab);
 }
 

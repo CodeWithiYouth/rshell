@@ -3,11 +3,10 @@
 
 #include <cstdlib>
 #include <functional>
-#include <iostream>
-#include <sstream>
 #include <string>
 #include <vector>
 
+#include "console_io.h"
 #include "config.h"
 #include "sftp_client.h"
 #include "sftp_shell.h"
@@ -148,56 +147,55 @@ void parseCommandLine(int argc, char** argv, Options& opt) {
 }
 
 void printUsageText(bool full) {
-    std::cout
-        << "rshell " << kVersion << " - SSH 远程执行与 SFTP 文件传输\n\n"
-        << "用法：\n"
-        << "  rshell [选项] <主机> [命令...]        登录交互 shell 或直接执行命令\n"
-        << "  rshell [选项] connect [主机]          打开交互 shell\n"
-        << "  rshell [选项] exec <命令...>          执行单条命令并返回退出码\n"
-        << "  rshell [选项] sftp [主机]             打开交互式 sftp\n"
-        << "  rshell [选项] put <本地> [远端]       上传文件/目录\n"
-        << "  rshell [选项] get <远端> [本地]       下载文件（支持通配符）\n"
-        << "  rshell [选项] ls [-l] [远端...]       列出远端目录\n"
-        << "  rshell [选项] mkdir [--parents] <远端...>\n"
-        << "  rshell [选项] rm [-r] <远端...>       删除远端文件/目录\n"
-        << "  rshell [选项] rename <旧> <新>        重命名\n"
-        << "  rshell [选项] chmod <模式> <远端...>  修改权限\n\n"
-        << "连接选项：\n"
-        << "  -H, --host <主机>        主机名、IP 或 ~/.ssh/config 中的别名\n"
-        << "  -u, --user <用户>        登录用户\n"
-        << "  -p, --port <端口>        SSH 端口（默认 22）\n"
-        << "  -i, --identity <私钥>    私钥文件\n"
-        << "      --password <口令>    登录密码（不推荐，会留在历史记录里）\n"
-        << "  -F, --config <文件>      指定 ssh_config\n"
-        << "      --keepalive <秒>      空闲时发送 SSH 保活消息（0 关闭）\n"
-        << "      --proxy <URL>        经代理连接：socks5://[用户:口令@]主机:端口 或 http://...\n"
-        << "      --timeout <秒>       连接超时（默认 20）\n"
-        << "      --strict-host-key    未知主机直接拒绝\n"
-        << "      --insecure           跳过 known_hosts 校验（不安全）\n\n"
-        << "传输/列表选项：\n"
-        << "  -r, --recursive          递归处理目录\n"
-        << "  -f, --force              覆盖已存在的文件\n"
-        << "      --resume             断点续传\n"
-        << "      --preserve           保留文件权限\n"
-        << "      --no-progress        不显示进度条\n"
-        << "  -l, --long               ls 显示详细信息\n"
-        << "  -d, --dirs               只列出目录\n"
-        << "      --parents             mkdir 自动创建父目录\n"
-        << "      --mode <八进制>       上传后设置远端权限\n"
-        << "  -n, --dry-run            只打印将执行的操作\n\n"
-        << "其他：\n"
-        << "  -v, --verbose            输出调试信息\n"
-        << "  -q, --quiet              只输出错误\n"
-        << "  -h, --help               显示帮助\n"
-        << "  -V, --version            显示版本\n";
+    consoleWrite("rshell " + std::string(kVersion) + " - SSH 远程执行与 SFTP 文件传输\n\n"
+        "用法：\n"
+        "  rshell [选项] <主机> [命令...]        登录交互 shell 或直接执行命令\n"
+        "  rshell [选项] connect [主机]          打开交互 shell\n"
+        "  rshell [选项] exec <命令...>          执行单条命令并返回退出码\n"
+        "  rshell [选项] sftp [主机]             打开交互式 sftp\n"
+        "  rshell [选项] put <本地> [远端]       上传文件/目录\n"
+        "  rshell [选项] get <远端> [本地]       下载文件（支持通配符）\n"
+        "  rshell [选项] ls [-l] [远端...]       列出远端目录\n"
+        "  rshell [选项] mkdir [--parents] <远端...>\n"
+        "  rshell [选项] rm [-r] <远端...>       删除远端文件/目录\n"
+        "  rshell [选项] rename <旧> <新>        重命名\n"
+        "  rshell [选项] chmod <模式> <远端...>  修改权限\n\n"
+        "连接选项：\n"
+        "  -H, --host <主机>        主机名、IP 或 ~/.ssh/config 中的别名\n"
+        "  -u, --user <用户>        登录用户\n"
+        "  -p, --port <端口>        SSH 端口（默认 22）\n"
+        "  -i, --identity <私钥>    私钥文件\n"
+        "      --password <口令>    登录密码（不推荐，会留在历史记录里）\n"
+        "  -F, --config <文件>      指定 ssh_config\n"
+        "      --keepalive <秒>      空闲时发送 SSH 保活消息（0 关闭）\n"
+        "      --proxy <URL>        经代理连接：socks5://[用户:口令@]主机:端口 或 http://...\n"
+        "      --timeout <秒>       连接超时（默认 20）\n"
+        "      --strict-host-key    未知主机直接拒绝\n"
+        "      --insecure           跳过 known_hosts 校验（不安全）\n\n"
+        "传输/列表选项：\n"
+        "  -r, --recursive          递归处理目录\n"
+        "  -f, --force              覆盖已存在的文件\n"
+        "      --resume             断点续传\n"
+        "      --preserve           保留文件权限\n"
+        "      --no-progress        不显示进度条\n"
+        "  -l, --long               ls 显示详细信息\n"
+        "  -d, --dirs               只列出目录\n"
+        "      --parents             mkdir 自动创建父目录\n"
+        "      --mode <八进制>       上传后设置远端权限\n"
+        "  -n, --dry-run            只打印将执行的操作\n\n"
+        "其他：\n"
+        "  -v, --verbose            输出调试信息\n"
+        "  -q, --quiet              只输出错误\n"
+        "  -h, --help               显示帮助\n"
+        "  -V, --version            显示版本\n");
 
     if (full) {
-        std::cout << "\n示例：\n"
-                  << "  rshell webbox                      # 使用 ~/.ssh/config 中的别名\n"
-                  << "  rshell deploy@10.0.0.5 \"systemctl status nginx\"\n"
-                  << "  rshell -p 2222 put ./app.tar.gz /opt/app/\n"
-                  << "  rshell get \"/var/log/*.log\" ./logs/\n"
-                  << "  rshell ls -l /etc/nginx\n";
+        consoleWrite("\n示例：\n"
+                     "  rshell webbox                      # 使用 ~/.ssh/config 中的别名\n"
+                     "  rshell deploy@10.0.0.5 \"systemctl status nginx\"\n"
+                     "  rshell -p 2222 put ./app.tar.gz /opt/app/\n"
+                     "  rshell get \"/var/log/*.log\" ./logs/\n"
+                     "  rshell ls -l /etc/nginx\n");
     }
 }
 
@@ -288,10 +286,8 @@ ResolvedConnection resolveConnection(const Options& opt) {
         if (conn.user.empty()) throw Error("必须指定登录用户");
     }
 
-    std::ostringstream label;
-    label << conn.user << "@" << conn.host;
-    if (conn.port != 22) label << ":" << conn.port;
-    resolved.label = label.str();
+    resolved.label = conn.user + "@" + conn.host;
+    if (conn.port != 22) resolved.label += ":" + std::to_string(conn.port);
     return resolved;
 }
 
@@ -413,25 +409,24 @@ int cmdPut(SshSession& session, const Options& opt, const std::vector<std::strin
             remoteBase = remoteJoin(remoteBase, localBase);
         }
         if (opt.dryRun) {
-            std::cout << "将上传目录 " << localSpec << " -> " << remoteBase << "\n";
+            consoleWriteLine("将上传目录 " + localSpec + " -> " + remoteBase);
             return 0;
         }
         uploadTree(sftp, localPath, remoteBase, options);
-        if (!opt.quiet) std::cerr << green("已上传目录 " + localSpec + " -> " + remoteBase) << "\n";
+        if (!opt.quiet) consoleErrorLine(green("已上传目录 " + localSpec + " -> " + remoteBase));
         return 0;
     }
 
     const std::string target =
         remoteSpec.empty() ? localBaseName(localSpec) : sftp.resolveRemoteTarget(remoteSpec, localSpec);
     if (opt.dryRun) {
-        std::cout << "将上传 " << localSpec << " -> " << target << "\n";
+        consoleWriteLine("将上传 " + localSpec + " -> " + target);
         return 0;
     }
     TransferResult result = sftp.upload(localSpec, target, options);
     if (!opt.quiet) {
-        std::cerr << green("已上传 " + localSpec + " -> " + target + "（" + formatBytes(result.bytes) +
-                          "，" + formatRate(result.rate) + "）")
-                  << "\n";
+        consoleErrorLine(green("已上传 " + localSpec + " -> " + target + "（" +
+                               formatBytes(result.bytes) + "，" + formatRate(result.rate) + "）"));
     }
     return 0;
 }
@@ -466,24 +461,23 @@ int cmdGet(SshSession& session, const Options& opt, const std::vector<std::strin
         if (entry.isDir()) {
             if (!opt.recursive) throw Error(entry.path + " 是目录，请加 -r/--recursive");
             if (opt.dryRun) {
-                std::cout << "将下载目录 " << entry.path << " -> " << pathToUtf8(out) << "\n";
+                consoleWriteLine("将下载目录 " + entry.path + " -> " + pathToUtf8(out));
                 continue;
             }
             downloadTree(sftp, entry.path, out, options);
             if (!opt.quiet)
-                std::cerr << green("已下载目录 " + entry.path + " -> " + pathToUtf8(out)) << "\n";
+                consoleErrorLine(green("已下载目录 " + entry.path + " -> " + pathToUtf8(out)));
             continue;
         }
 
         if (opt.dryRun) {
-            std::cout << "将下载 " << entry.path << " -> " << pathToUtf8(out) << "\n";
+            consoleWriteLine("将下载 " + entry.path + " -> " + pathToUtf8(out));
             continue;
         }
         TransferResult result = sftp.download(entry.path, pathToUtf8(out), options);
         if (!opt.quiet) {
-            std::cerr << green("已下载 " + entry.path + " -> " + pathToUtf8(out) + "（" +
-                               formatBytes(result.bytes) + "）")
-                      << "\n";
+            consoleErrorLine(green("已下载 " + entry.path + " -> " + pathToUtf8(out) + "（" +
+                                   formatBytes(result.bytes) + "）"));
         }
     }
     return 0;
@@ -502,20 +496,19 @@ int cmdLs(SshSession& session, const Options& opt, const std::vector<std::string
         try {
             entries = sftp.listTarget(path);
         } catch (const Error& ex) {
-            std::cerr << red(ex.what()) << "\n";
+            consoleErrorLine(red(ex.what()));
             code = 1;
             continue;
         }
-        if (showHeader && !entries.empty()) std::cout << path << ":\n";
+        if (showHeader && !entries.empty()) consoleWriteLine(path + ":");
         for (const SftpEntry& entry : entries) {
             if (opt.dirsOnly && !entry.isDir()) continue;
             if (opt.longFormat) {
-                std::cout << formatMode(entry.mode) << " " << formatTimestamp(entry.mtime) << " "
-                          << entry.size << "\t" << entry.name;
+                consoleWriteLine(formatMode(entry.mode) + " " + formatTimestamp(entry.mtime) + " " +
+                                 std::to_string(entry.size) + "\t" + entry.name);
             } else {
-                std::cout << entry.name;
+                consoleWriteLine(entry.name);
             }
-            std::cout << "\n";
         }
     }
     return code;
@@ -524,7 +517,7 @@ int cmdLs(SshSession& session, const Options& opt, const std::vector<std::string
 int cmdMkdir(SshSession& session, const Options& opt, const std::vector<std::string>& args) {
     if (args.empty()) throw Error("用法：rshell mkdir <远端...>");
     if (opt.dryRun) {
-        for (const std::string& path : args) std::cout << "将创建目录 " << path << "\n";
+        for (const std::string& path : args) consoleWriteLine("将创建目录 " + path);
         return 0;
     }
     SftpClient sftp(session);
@@ -546,7 +539,7 @@ int cmdRm(SshSession& session, const Options& opt, const std::vector<std::string
         if (entries.empty()) throw Error("远端路径不存在：" + path);
         for (const SftpEntry& entry : entries) {
             if (opt.dryRun) {
-                std::cout << "将删除 " << entry.path << "\n";
+                consoleWriteLine("将删除 " + entry.path);
                 continue;
             }
             if (entry.isDir()) {
@@ -564,7 +557,7 @@ int cmdRm(SshSession& session, const Options& opt, const std::vector<std::string
 int cmdRename(SshSession& session, const Options& opt, const std::vector<std::string>& args) {
     if (args.size() < 2) throw Error("用法：rshell rename <旧> <新>");
     if (opt.dryRun) {
-        std::cout << "将重命名 " << args[0] << " -> " << args[1] << "\n";
+        consoleWriteLine("将重命名 " + args[0] + " -> " + args[1]);
         return 0;
     }
     SftpClient sftp(session);
@@ -573,14 +566,24 @@ int cmdRename(SshSession& session, const Options& opt, const std::vector<std::st
     return 0;
 }
 
+// 八进制权限文本（0755 那种写法）。原来靠 ostream 的 std::oct  manipulator，
+// 换成自己的循环，cli.cpp 才不用带 <iostream>。
+std::string octalMode(unsigned int value) {
+    std::string digits;
+    do {
+        digits.insert(digits.begin(), static_cast<char>('0' + (value & 7u)));
+        value >>= 3;
+    } while (value != 0);
+    return digits;
+}
+
 int cmdChmod(SshSession& session, const Options& opt, const std::vector<std::string>& args) {
     if (args.size() < 2) throw Error("用法：rshell chmod <模式> <远端...>");
     const unsigned int mode = parseModeString(args[0]);
 
     if (opt.dryRun) {
         for (size_t i = 1; i < args.size(); ++i)
-            std::cout << "将设置 " << args[i] << " -> 0" << std::oct << (mode & 07777) << std::dec
-                      << "\n";
+            consoleWriteLine("将设置 " + args[i] + " -> 0" + octalMode(mode & 07777));
         return 0;
     }
     SftpClient sftp(session);
@@ -602,7 +605,7 @@ int runCli(int argc, char** argv) {
         return 0;
     }
     if (opt.version || opt.command == "version") {
-        std::cout << "rshell " << kVersion << "\n";
+        consoleWriteLine(std::string("rshell ") + kVersion);
         return 0;
     }
     if (argc <= 1) {

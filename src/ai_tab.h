@@ -143,7 +143,6 @@ private:
     void advanceOpenAnimation(std::uint64_t now, bool allowHidden);
     bool applyOpenAnimationOffset(int offset);
     void updateVisualActivity();
-    void applyTheme();
     void finishSettings(bool save);
     void createSettingsControls();
     void layoutSettings();
@@ -179,8 +178,9 @@ private:
     void drainPendingStream();      // Consume an ordered producer prefix, including barriers.
     bool takeEventBatch(std::vector<Event>& batch);
     void applyEventBatch(std::vector<Event>& batch);
-    void pumpReveal();              // 每帧吐一小片，做平滑展示
-    void revealAll();               // 收尾时把缓冲一次倒完
+    void pumpReveal();              // 按帧把积压摊开：网络成批到达，界面逐帧长字
+    void revealAll();               // 结构性断点（工具卡/审批/停止）前先把积压吐完
+    void finishPendingAssistant();  // 积压吐完之后再收尾，别在最后一帧倒出一大段
     void requestRepaint();          // 整块重绘（结构变化）
     void requestChatRepaint();      // 只脏流式气泡（追加文本）
     void scheduleRepaint();         // 合并到下一帧，按上帧耗时自适应间隔
@@ -190,12 +190,10 @@ private:
                    bool ok = true, std::shared_ptr<void> payload = nullptr,
                    std::uint64_t epoch = 0);
     void handleEvent(Event& event);
-    void onTurnFinished(const std::wstring& status, bool ok);
 
     std::wstring currentHostLabel() const;
     void* currentBackend() const;
     // 一轮对话内锁定发问时的那台主机，避免中途切标签把命令打到别的机器上
-    void* turnBackend() const;
     std::uintptr_t activeHostId() const;
     std::wstring hostLabelById(std::uintptr_t id) const;
     void* hostBackendById(std::uintptr_t id) const;
@@ -210,7 +208,7 @@ private:
 
     // ---- 远端会话存储 ----
     // 一轮结束后把对话写到 <home>/.rshell/sessions/（工作线程调用）
-    void saveSessionSnapshot(std::uintptr_t hostId, const std::wstring& hostLabel);
+    void saveSessionSnapshot(const AiHostInfo& host);
     // 打开面板 / 换主机时接上最近一次对话（只在面板为空时）
     void autoLoadLatestSession();
     // 点「历史」：读列表 → 宿主弹窗 → 载入
@@ -226,10 +224,8 @@ private:
     HWND window_ = nullptr;
     HFONT bodyFont_ = nullptr;  // 比主界面大一号的正文字体（析构时删）
     HFONT boldFont_ = nullptr;
-    HWND parent_ = nullptr;
     ChatPanel panel_;
     AiTabContext context_;
-    std::vector<std::size_t> hostHits_;
     // 一轮对话里锁定的目标标签；0 表示还没开始新的一轮
     std::uintptr_t turnHostId = 0;
     bool settingsOpen_ = false;

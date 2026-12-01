@@ -9,16 +9,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <iostream>
-#include <sstream>
 
+// 这里不出现 <iostream> / <sstream> / <fstream>：util 是每个人都链的编译单元，
+// 一旦它引用这些，没有控制台的 GUI 也得背上 iostream + locale 那一整套。
+// 控制台输入输出在 console_io.cpp（只编进 CLI），日志走 stderr，
+// 文件读写用下面的 BinaryFile（stdio 的 FILE，不拖 locale）。
 #ifdef _WIN32
-#include <conio.h>
 #include <io.h>
 #include <windows.h>
 #else
 #include <sys/ioctl.h>
-#include <termios.h>
+#include <sys/types.h>  // off_t / fseeko / ftello（续传偏移可以超过 2 GB，long 不够）
 #include <unistd.h>
 #endif
 
@@ -68,6 +69,19 @@ std::vector<std::string> split(std::string_view s, char sep) {
     return out;
 }
 
+std::vector<std::string> splitFields(std::string_view text) {
+    // 和 `while (iss >> word)` 等价：跳过任意个空白，取到下一个空白为止。
+    std::vector<std::string> out;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+        const std::size_t start = i;
+        while (i < text.size() && !std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+        if (i > start) out.emplace_back(text.substr(start, i - start));
+    }
+    return out;
+}
+
 std::string join(const std::vector<std::string>& parts, std::string_view sep) {
     std::string out;
     for (size_t i = 0; i < parts.size(); ++i) {
@@ -87,7 +101,49 @@ std::string replaceAll(std::string s, std::string_view from, std::string_view to
     return s;
 }
 
-std::string base64Encode(const unsigned char* data, size_t len) {
+namespace {
+// chars 很短（1~5 个字符），逐个比对比建位图 + SIMD 分派划算得多
+bool inChars(std::string_view chars, char c) { return chars.find(c) != std::string_view::npos; }
+bool inChars(std::wstring_view chars, wchar_t c) { return chars.find(c) != std::wstring_view::npos; }
+}  // namespace
+
+std::size_t findFirstOf(std::string_view text, std::string_view chars, std::size_t from) {
+    for (std::size_t i = from; i < text.size(); ++i) {
+        if (inChars(chars, text[i])) return i;
+    }
+    return std::string::npos;
+}
+
+std::size_t findFirstNotOf(std::string_view text, std::string_view chars, std::size_t from) {
+    for (std::size_t i = from; i < text.size(); ++i) {
+        if (!inChars(chars, text[i])) return i;
+    }
+    return std::string::npos;
+}
+
+std::size_t findLastOf(std::string_view text, std::string_view chars) {
+    for (std::size_t i = text.size(); i > 0; --i) {
+        if (inChars(chars, text[i - 1])) return i - 1;
+    }
+    return std::string::npos;
+}
+
+std::size_t findLastNotOf(std::string_view text, std::string_view chars) {
+    for (std::size_t i = text.size(); i > 0; --i) {
+        if (!inChars(chars, text[i - 1])) return i - 1;
+    }
+    return std::string::npos;
+}
+
+std::size_t findLastOfW(std::wstring_view text, std::wstring_view chars) {
+    for (std::size_t i = text.size(); i > 0; --i) {
+        if (inChars(chars, text[i - 1])) return i - 1;
+    }
+    return std::string::npos;
+}
+
+std::string base64Encode(const void* bytes, size_t len) {
+    const unsigned char* data = static_cast<const unsigned char*>(bytes);
     static const char* table =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
@@ -112,6 +168,92 @@ std::string base64Encode(const unsigned char* data, size_t len) {
         out += '=';
     }
     return out;
+}
+
+void appendHex(unsigned char byte, std::string& out, bool uppercase) {
+    static const char* lower = "0123456789abcdef";
+    static const char* upper = "0123456789ABCDEF";
+    const char* table = uppercase ? upper : lower;
+    out.push_back(table[byte >> 4]);
+    out.push_back(table[byte & 0x0F]);
+}
+
+std::string hexEncode(const void* data, std::size_t bytes, bool uppercase) {
+    const unsigned char* p = static_cast<const unsigned char*>(data);
+    std::string out;
+    out.reserve(bytes * 2);
+    for (std::size_t i = 0; i < bytes; ++i) appendHex(p[i], out, uppercase);
+    return out;
+}
+
+namespace {
+// Base64 字符 -> 6 位值，认不出返回 -1（'=' 和空白由调用方先跳过）
+int base64Value(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+}  // namespace
+
+std::vector<unsigned char> base64Decode(std::string_view text) {
+    // PEM 里的 base64 每 70 字符换行，所以换行/空格/填充的 '=' 一律跳过。
+    // 遇到不是 base64 的字符就返回空：调用方要的是「这段到底是不是 base64」。
+    std::vector<unsigned char> out;
+    out.reserve(text.size() / 4 * 3 + 3);
+    int buffer = 0;
+    int bits = 0;
+    for (const char c : text) {
+        if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+        const int value = base64Value(c);
+        if (value < 0) return {};
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<unsigned char>((buffer >> bits) & 0xFF));
+        }
+    }
+    return out;
+}
+
+std::wstring toWide(std::string_view utf8) {
+#ifdef _WIN32
+    if (utf8.empty()) return {};
+    const int len = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                                        nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), len);
+    return out;
+#else
+    return std::wstring(utf8.begin(), utf8.end());
+#endif
+}
+
+std::string toUtf8(std::wstring_view wide) {
+#ifdef _WIN32
+    if (wide.empty()) return {};
+    const int len = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                        nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string out(static_cast<std::size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), len,
+                        nullptr, nullptr);
+    return out;
+#else
+    return std::string(wide.begin(), wide.end());
+#endif
+}
+
+std::string truncateUtf8(std::string_view text, std::size_t maxBytes, bool& truncated) {
+    truncated = text.size() > maxBytes;
+    if (!truncated) return std::string(text);
+    std::size_t cut = maxBytes;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+    return std::string(text.substr(0, cut));
 }
 
 // ---------------------------------------------------------------- 本地路径
@@ -195,6 +337,243 @@ std::string homeDirectory() {
     return ".";
 }
 
+// ---------------------------------------------------------------- 文件读写
+namespace {
+
+#ifdef _WIN32
+// 宽字符打开：ANSI 版 fopen 吃当前代码页，中文用户名/中文文件名在代码页不是
+// GBK 的机器上会打不开。原来 std::ifstream(fs::path) 正是靠宽字符才没这个问题。
+std::FILE* openHandle(const std::string& pathUtf8, const wchar_t* mode) {
+    const std::wstring wide = toWide(pathUtf8);
+    return wide.empty() ? nullptr : _wfopen(wide.c_str(), mode);
+}
+#else
+std::FILE* openHandle(const std::string& pathUtf8, const char* mode) {
+    return pathUtf8.empty() ? nullptr : std::fopen(pathUtf8.c_str(), mode);
+}
+#endif
+
+}  // namespace
+
+BinaryFile::~BinaryFile() { close(); }
+
+BinaryFile::BinaryFile(BinaryFile&& other) noexcept : handle_(other.handle_) {
+    other.handle_ = nullptr;
+}
+
+BinaryFile& BinaryFile::operator=(BinaryFile&& other) noexcept {
+    if (this != &other) {
+        close();
+        handle_ = other.handle_;
+        other.handle_ = nullptr;
+    }
+    return *this;
+}
+
+bool BinaryFile::openRead(const std::string& pathUtf8) {
+    close();
+    handle_ = openHandle(pathUtf8, L"rb");
+    return handle_ != nullptr;
+}
+
+bool BinaryFile::openWrite(const std::string& pathUtf8, bool append) {
+    close();
+    handle_ = openHandle(pathUtf8, append ? L"ab" : L"wb");
+    return handle_ != nullptr;
+}
+
+void BinaryFile::close() {
+    if (handle_) {
+        std::fclose(handle_);
+        handle_ = nullptr;
+    }
+}
+
+std::size_t BinaryFile::read(void* dst, std::size_t bytes) {
+    if (!handle_ || bytes == 0) return 0;
+    return std::fread(dst, 1, bytes, handle_);
+}
+
+bool BinaryFile::write(const void* src, std::size_t bytes) {
+    if (!handle_) return false;
+    if (bytes == 0) return true;  // 空串也算写成功，和 out << "" 一样
+    return std::fwrite(src, 1, bytes, handle_) == bytes;
+}
+
+bool BinaryFile::flush() { return handle_ != nullptr && std::fflush(handle_) == 0; }
+
+bool BinaryFile::seek(std::uint64_t offset) {
+    if (!handle_) return false;
+#ifdef _WIN32
+    return _fseeki64(handle_, static_cast<long long>(offset), SEEK_SET) == 0;
+#else
+    return fseeko(handle_, static_cast<off_t>(offset), SEEK_SET) == 0;
+#endif
+}
+
+bool BinaryFile::size(std::uint64_t& bytes) const {
+    if (!handle_) return false;
+#ifdef _WIN32
+    if (_fseeki64(handle_, 0, SEEK_END) != 0) return false;
+    const long long end = _ftelli64(handle_);
+    _fseeki64(handle_, 0, SEEK_SET);
+#else
+    if (fseeko(handle_, 0, SEEK_END) != 0) return false;
+    const off_t end = ftello(handle_);
+    fseeko(handle_, 0, SEEK_SET);
+#endif
+    if (end < 0) return false;
+    bytes = static_cast<std::uint64_t>(end);
+    return true;
+}
+
+bool BinaryFile::error() const { return handle_ != nullptr && std::ferror(handle_) != 0; }
+
+bool BinaryFile::readAll(std::string& out) {
+    out.clear();
+    if (!handle_) return false;
+    char buf[64 * 1024];
+    for (;;) {
+        const std::size_t got = std::fread(buf, 1, sizeof(buf), handle_);
+        out.append(buf, got);
+        if (got != sizeof(buf)) break;
+    }
+    if (error()) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+bool readFileBytes(const std::string& pathUtf8, std::string& out) {
+    BinaryFile file;
+    return file.openRead(pathUtf8) && file.readAll(out);
+}
+
+bool writeFileBytes(const std::string& pathUtf8, std::string_view data) {
+    BinaryFile file;
+    return file.openWrite(pathUtf8) && file.write(data.data(), data.size());
+}
+
+bool appendFileBytes(const std::string& pathUtf8, std::string_view data) {
+    BinaryFile file;
+    return file.openWrite(pathUtf8, true) && file.write(data.data(), data.size());
+}
+
+bool readFileLines(const std::string& pathUtf8, std::vector<std::string>& out) {
+    std::string text;
+    if (!readFileBytes(pathUtf8, text)) return false;
+    out.clear();
+    // 照搬 while (getline(in, line))：按 '\n' 切，行尾的 '\r' 去掉，
+    // 文件以换行结尾时不会多出一个空行。
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) break;
+        std::string_view line(text.data() + start, nl - start);
+        if (!line.empty() && line.back() == '\r') line = line.substr(0, line.size() - 1);
+        out.emplace_back(line);
+        start = nl + 1;
+    }
+    if (start < text.size()) {  // 末行没有换行结尾
+        std::string_view line(text.data() + start, text.size() - start);
+        if (!line.empty() && line.back() == '\r') line = line.substr(0, line.size() - 1);
+        out.emplace_back(line);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- 配置文件
+
+std::string settingsPath(const char* envVar, const std::string& suffix) {
+    if (envVar) {
+        const std::string override = envValue(envVar);
+        if (!override.empty()) return override;
+    }
+    std::string base = homeDirectory();
+    if (!suffix.empty() && suffix.front() != '/') base += '/';
+    return base + suffix;
+}
+
+bool ensureParentDir(const fs::path& file, std::string* error) {
+    const fs::path parent = file.parent_path();
+    if (parent.empty()) return true;
+    std::error_code ec;
+    fs::create_directories(parent, ec);
+    if (ec) {
+        if (error) *error = "无法创建目录 " + pathToUtf8(parent) + "：" + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool writeFileAtomic(const fs::path& file, const std::string& data, std::string* error) {
+    if (!ensureParentDir(file, error)) return false;
+    fs::path temp = file;
+    temp += fs::path(".tmp");
+
+    {
+        BinaryFile out;  // 出作用域就 fclose，替换这一步不会拿着一个还开着的文件
+        if (!out.openWrite(pathToUtf8(temp))) {
+            if (error) *error = "无法写入 " + pathToUtf8(temp) + "（目录不可写？）";
+            return false;
+        }
+        if (!out.write(data.data(), data.size())) {
+            out.close();
+            std::error_code ec;
+            fs::remove(temp, ec);
+            if (error) *error = "写入 " + pathToUtf8(temp) + " 失败（磁盘已满？）";
+            return false;
+        }
+    }
+
+#ifdef _WIN32
+    // WRITE_THROUGH：返回时数据已经在盘上，替换这一步不会留下半截文件
+    if (!MoveFileExW(temp.c_str(), file.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD code = GetLastError();
+        std::error_code ec;
+        fs::remove(temp, ec);
+        if (error)
+            *error = "替换 " + pathToUtf8(file) + " 失败：" +
+                     std::system_category().message(static_cast<int>(code));
+        return false;
+    }
+#else
+    std::error_code ec;
+    fs::rename(temp, file, ec);
+    if (ec) {
+        fs::remove(temp, ec);
+        if (error) *error = "替换 " + pathToUtf8(file) + " 失败：" + ec.message();
+        return false;
+    }
+#endif
+    return true;
+}
+
+bool parseBoolFlag(std::string_view value, bool fallback) {
+    if (value.empty()) return fallback;
+    if (value == "1" || iequals(value, "true") || iequals(value, "yes") || iequals(value, "on"))
+        return true;
+    if (value == "0" || iequals(value, "false") || iequals(value, "no") || iequals(value, "off"))
+        return false;
+    return fallback;
+}
+
+int parseIntRange(std::string_view value, int fallback, int min, int max) {
+    const std::string text = trim(value);
+    if (text.empty()) return fallback;
+    try {
+        std::size_t used = 0;
+        const int parsed = std::stoi(text, &used);
+        if (used != text.size()) return fallback;  // "12abc" 不是数字，别当成 12
+        if (parsed < min || parsed > max) return fallback;
+        return parsed;
+    } catch (const std::exception&) {
+        return fallback;
+    }
+}
+
 // ---------------------------------------------------------------- 远端路径
 // ---------------------------------------------------------------- 粘贴文本
 std::string normalizePasteText(const std::string& text, bool bracketedPaste) {
@@ -244,7 +623,7 @@ std::string buildCwdHookInput(const std::string& command, const std::string& his
     if (historyTag.empty() || !std::all_of(historyTag.begin(), historyTag.end(), [](unsigned char c) {
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                    (c >= '0' && c <= '9') || c == '-';
-        }) || command.find_first_of("\r\n\x1b") != std::string::npos || command.find('\0') != std::string::npos)
+        }) || findFirstOf(command, "\r\n\x1b") != std::string::npos || command.find('\0') != std::string::npos)
         throw Error("无效的 shell 初始化命令或历史标记");
     const std::string marker = " # __rshell_init_" + historyTag;
     std::string function = "__rshell_hist_" + historyTag;
@@ -299,19 +678,19 @@ std::string remoteBaseName(const std::string& path) {
     std::string p = path;
     while (p.size() > 1 && p.back() == '/') p.pop_back();
     if (p == "/" || p.empty()) return p.empty() ? "." : "/";
-    size_t pos = p.find_last_of('/');
+    const size_t pos = findLastOf(p, "/");
     return (pos == std::string::npos) ? p : p.substr(pos + 1);
 }
 
 std::string localBaseName(const std::string& path) {
-    size_t pos = path.find_last_of("/\\");
+    const size_t pos = findLastOf(path, "/\\");
     return (pos == std::string::npos) ? path : path.substr(pos + 1);
 }
 
 std::string remoteDirName(const std::string& path) {
     std::string p = path;
     while (p.size() > 1 && p.back() == '/') p.pop_back();
-    size_t pos = p.find_last_of('/');
+    const size_t pos = findLastOf(p, "/");
     if (pos == std::string::npos) return ".";
     if (pos == 0) return "/";
     return p.substr(0, pos);
@@ -372,6 +751,23 @@ bool hasWildcard(std::string_view s) {
 }
 
 // ---------------------------------------------------------------- 格式化
+
+namespace {
+
+// 一位小数的定点输出：放大成「十分位」整数再拆，不碰 printf 的 %f。
+// printf 的浮点路径要链上它整套转换表（实测在 GUI 里占十几 KB），而这里只需要一位小数。
+// 舍入规则是「正好一半往上」；printf 的 %.1f 是银行家舍入，
+// 差别只在 1280 B 这种正好卡在 .x5 上的显示值（1.3 而不是 1.2）。
+void appendOneDecimal(double value, std::string& out) {
+    long long tenths = static_cast<long long>(value * 10.0 + 0.5);
+    if (tenths < 0) tenths = 0;
+    out += std::to_string(tenths / 10);
+    out += '.';
+    out += static_cast<char>('0' + tenths % 10);
+}
+
+}  // namespace
+
 std::string formatBytes(std::uint64_t bytes) {
     static const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB"};
     if (bytes < 1024) return std::to_string(bytes) + " B";
@@ -381,9 +777,12 @@ std::string formatBytes(std::uint64_t bytes) {
         value /= 1024.0;
         ++unit;
     }
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.1f %s", value, units[unit]);
-    return buf;
+    std::string out;
+    out.reserve(16);
+    appendOneDecimal(value, out);
+    out += ' ';
+    out += units[unit];
+    return out;
 }
 
 std::string formatRate(double bytesPerSecond) {
@@ -424,20 +823,31 @@ std::string formatProgress(std::uint64_t done, std::uint64_t total,
     }
     bar += ']';
 
-    char head[128];
-    std::snprintf(head, sizeof(head), "%5.1f%% %s %s/%s", ratio * 100.0, bar.c_str(),
-                  formatBytes(done).c_str(), formatBytes(total).c_str());
+    // 百分比原来是 snprintf("%5.1f%%")：数字右对齐到 5 字符宽，再接一个 %
+    std::string percent;
+    percent.reserve(8);
+    appendOneDecimal(ratio * 100.0, percent);
+    if (percent.size() < 5) percent.insert(percent.begin(), 5 - percent.size(), ' ');
 
-    std::ostringstream oss;
-    oss << head;
+    std::string line;
+    line.reserve(96);
+    line += percent;
+    line += "% ";
+    line += bar;
+    line += ' ';
+    line += formatBytes(done);
+    line += '/';
+    line += formatBytes(total);
     if (bytesPerSecond > 0.0) {
-        oss << "  " << formatRate(bytesPerSecond);
+        line += "  ";
+        line += formatRate(bytesPerSecond);
         if (total > done) {
             double remain = static_cast<double>(total - done) / bytesPerSecond;
-            oss << "  ETA " << formatDuration(static_cast<std::uint64_t>(remain + 0.5));
+            line += "  ETA ";
+            line += formatDuration(static_cast<std::uint64_t>(remain + 0.5));
         }
     }
-    return oss.str();
+    return line;
 }
 
 std::string formatMode(unsigned int mode) {
@@ -458,17 +868,52 @@ std::string formatMode(unsigned int mode) {
     return out;
 }
 
-std::string formatTimestamp(std::int64_t unixSeconds) {
-    std::time_t t = static_cast<std::time_t>(unixSeconds);
+namespace {
+
+// 零填充定宽十进制（年份可能超过 4 位，按实际位数写）
+void appendFixedWidth(std::string& out, int value, int width) {
+    char buf[16];
+    int n = 0;
+    if (value < 0) value = 0;
+    do {
+        buf[n++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value > 0);
+    while (n < width) buf[n++] = '0';
+    while (n > 0) out += buf[--n];
+}
+
+// 自己拼「YYYY-MM-DD HH:MM[:SS]」。std::strftime 会连带把宽字符版 wcsftime 那一整套
+// 拖进来（实测两个二进制各 ~7 KB），而我们要的只是零填充的年月日时分秒，
+// locale 在这里没有意义（时间戳是给人看的，也是给日志用的，不跟着系统区域设置变）。
+std::string formatLocalTime(std::time_t t, bool withSeconds) {
     std::tm tm{};
 #ifdef _WIN32
     if (localtime_s(&tm, &t) != 0) return "-";
 #else
     if (localtime_r(&t, &tm) == nullptr) return "-";
 #endif
-    char buf[32];
-    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm);
-    return buf;
+    std::string out;
+    appendFixedWidth(out, tm.tm_year + 1900, 4);
+    out += '-';
+    appendFixedWidth(out, tm.tm_mon + 1, 2);
+    out += '-';
+    appendFixedWidth(out, tm.tm_mday, 2);
+    out += ' ';
+    appendFixedWidth(out, tm.tm_hour, 2);
+    out += ':';
+    appendFixedWidth(out, tm.tm_min, 2);
+    if (withSeconds) {
+        out += ':';
+        appendFixedWidth(out, tm.tm_sec, 2);
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string formatTimestamp(std::int64_t unixSeconds) {
+    return formatLocalTime(static_cast<std::time_t>(unixSeconds), false);
 }
 
 // ---------------------------------------------------------------- 终端
@@ -504,60 +949,24 @@ void initConsole() {
 #endif
 }
 
+namespace {
+PromptHooks g_prompts{};
+}
+
+void setPromptHooks(PromptHooks hooks) { g_prompts = hooks; }
+
+const PromptHooks* promptHooks() {
+    return (g_prompts.readLine && g_prompts.readPassword) ? &g_prompts : nullptr;
+}
+
 std::string readLine(const std::string& prompt) {
-    std::cout << prompt << std::flush;
-    std::string line;
-    if (!std::getline(std::cin, line)) throw Error("输入已结束");
-    return line;
+    if (!g_prompts.readLine) throw Error("当前界面没有可用的交互式输入");
+    return g_prompts.readLine(prompt);
 }
 
 std::string readPassword(const std::string& prompt) {
-    if (!stdinIsTty()) {
-        std::string line;
-        if (!std::getline(std::cin, line)) throw Error("输入已结束");
-        return line;
-    }
-    std::cout << prompt << std::flush;
-    std::string password;
-#ifdef _WIN32
-    while (true) {
-        int ch = _getch();
-        if (ch == '\r' || ch == '\n') break;
-        if (ch == 3) {  // Ctrl+C
-            std::cout << "\n";
-            throw Error("已取消");
-        }
-        if (ch == '\b') {
-            if (!password.empty()) {
-                password.pop_back();
-                std::cout << "\b \b" << std::flush;
-            }
-            continue;
-        }
-        if (ch == 0 || ch == 0xE0) {  // 功能键的两字节序列，丢弃
-            _getch();
-            continue;
-        }
-        password.push_back(static_cast<char>(ch));
-        std::cout << '*' << std::flush;
-    }
-    std::cout << "\n";
-#else
-    termios oldt{};
-    bool restore = false;
-    if (tcgetattr(STDIN_FILENO, &oldt) == 0) {
-        termios newt = oldt;
-        newt.c_lflag &= static_cast<tcflag_t>(~ECHO);
-        if (tcsetattr(STDIN_FILENO, TCSANOW, &newt) == 0) restore = true;
-    }
-    std::string line;
-    bool ok = static_cast<bool>(std::getline(std::cin, line));
-    if (restore) tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-    std::cout << "\n";
-    if (!ok) throw Error("输入已结束");
-    password = line;
-#endif
-    return password;
+    if (!g_prompts.readPassword) throw Error("当前界面没有可用的交互式输入");
+    return g_prompts.readPassword(prompt);
 }
 
 double monotonicSeconds() {
@@ -566,20 +975,23 @@ double monotonicSeconds() {
     return std::chrono::duration<double>(clock::now() - start).count();
 }
 
-std::string isoNow() {
-    std::time_t t = std::time(nullptr);
-    std::tm tm{};
-#ifdef _WIN32
-    localtime_s(&tm, &t);
-#else
-    localtime_r(&t, &tm);
-#endif
-    char buf[32];
-    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
-    return buf;
-}
+std::string isoNow() { return formatLocalTime(std::time(nullptr), true); }
 
 // ---------------------------------------------------------------- 日志
+
+namespace {
+
+// 日志只是「一行文本加个换行」，用 C 的 stderr 就够。
+// 走 std::cerr 的话，凡是链上 util.obj 的程序（包括没有控制台的 GUI）
+// 都得连带链上 iostream 与它依赖的 locale。
+void writeStderrLine(const std::string& text) {
+    std::fwrite(text.data(), 1, text.size(), stderr);
+    std::fputc('\n', stderr);
+    std::fflush(stderr);  // 和原来的 std::endl 一样，不攒着
+}
+
+}  // namespace
+
 Logger& Logger::instance() {
     static Logger logger;
     return logger;
@@ -587,21 +999,21 @@ Logger& Logger::instance() {
 
 void Logger::info(const std::string& msg) {
     if (level_ == LogLevel::Quiet) return;
-    std::cerr << msg << std::endl;
+    writeStderrLine(msg);
 }
 
 void Logger::debug(const std::string& msg) {
     if (level_ != LogLevel::Verbose) return;
-    std::cerr << dim("[debug] " + msg) << std::endl;
+    writeStderrLine(dim("[debug] " + msg));
 }
 
 void Logger::warn(const std::string& msg) {
     if (level_ == LogLevel::Quiet) return;
-    std::cerr << yellow("[警告] " + msg) << std::endl;
+    writeStderrLine(yellow("[警告] " + msg));
 }
 
 void Logger::error(const std::string& msg) {
-    std::cerr << red("[错误] " + msg) << std::endl;
+    writeStderrLine(red("[错误] " + msg));
 }
 
 namespace {

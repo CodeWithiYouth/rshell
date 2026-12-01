@@ -23,8 +23,15 @@ inline bool versionNewer(const std::string& candidate, const std::string& curren
         while (ib < b.size() && b[ib] != '.') sb.push_back(b[ib++]);
         if (ia < a.size()) ++ia;
         if (ib < b.size()) ++ib;
-        const bool na = !sa.empty() && sa.find_first_not_of("0123456789") == std::string::npos;
-        const bool nb = !sb.empty() && sb.find_first_not_of("0123456789") == std::string::npos;
+        const auto allDigits = [](const std::string& part) {
+            if (part.empty()) return false;
+            for (const char c : part) {
+                if (c < '0' || c > '9') return false;
+            }
+            return true;
+        };
+        const bool na = allDigits(sa);
+        const bool nb = allDigits(sb);
         if (na && nb) {
             const long va = std::strtol(sa.c_str(), nullptr, 10);
             const long vb = std::strtol(sb.c_str(), nullptr, 10);

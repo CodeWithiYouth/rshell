@@ -24,14 +24,6 @@ std::tm localTime(std::int64_t stamp) {
     return tm;
 }
 
-// 按 UTF-8 边界截断，不把汉字劈成半个
-std::string cutUtf8(const std::string& text, std::size_t limit) {
-    if (text.size() <= limit) return text;
-    std::size_t cut = limit;
-    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
-    return text.substr(0, cut) + "…";
-}
-
 std::string trimRight(std::string text) {
     while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r'))
         text.pop_back();
@@ -77,7 +69,7 @@ std::string sessionFileName(const SessionRecord& record, std::int64_t stamp) {
 bool isSessionFileName(const std::string& name) {
     // 20261030-141233-foo.json 至少这么长；前缀必须是时间戳，否则不算我们的文件
     if (name.size() < 20) return false;
-    if (name.find_first_of("/\\") != std::string::npos) return false;
+    if (findFirstOf(name, "/\\") != std::string::npos) return false;
     if (name.compare(name.size() - 5, 5, ".json") != 0) return false;
     if (name.size() >= 10 && name.compare(name.size() - 10, 10, ".meta.json") == 0) return false;
     for (int i = 0; i < 8; ++i)
@@ -140,25 +132,18 @@ bool parseSession(const std::string& json, SessionRecord& out, std::string* erro
         return false;
     }
     SessionRecord record;
-    if (const Json* title = root.find("title"); title && title->isString())
-        record.title = title->asString();
-    if (const Json* host = root.find("host"); host && host->isString()) record.host = host->asString();
-    if (const Json* created = root.find("created"); created && created->isNumber())
-        record.created = static_cast<std::int64_t>(created->asNumber());
-    if (const Json* updated = root.find("updated"); updated && updated->isNumber())
-        record.updated = static_cast<std::int64_t>(updated->asNumber());
-    if (const Json* tags = root.find("tags"); tags && tags->isArray()) {
-        for (const Json& tag : tags->items())
-            if (tag.isString() && !tag.asString().empty()) record.tags.push_back(tag.asString());
-    }
-    if (const Json* messages = root.find("messages"); messages && messages->isArray()) {
-        for (const Json& item : messages->items()) {
+    record.title = root.optStringOr("title");
+    record.host = root.optStringOr("host");
+    record.created = root.optInt64("created");
+    record.updated = root.optInt64("updated");
+    record.tags = root.optStringArray("tags");
+    if (const std::vector<Json>* messages = root.optArray("messages")) {
+        for (const Json& item : *messages) {
             if (!item.isObject()) continue;
             SessionMessage message;
-            const Json* role = item.find("role");
-            message.user = !(role && role->isString() && role->asString() == "assistant");
-            const Json* text = item.find("text");
-            if (text && text->isString()) message.text = text->asString();
+            // 只有明确写成 assistant 才算助手：缺 role（老文件）或类型不对都当用户消息
+            message.user = item.optStringOr("role") != "assistant";
+            message.text = item.optStringOr("text");
             if (message.text.empty()) continue;  // 只有 tool_calls 的助手消息
             record.messages.push_back(std::move(message));
         }
@@ -168,7 +153,7 @@ bool parseSession(const std::string& json, SessionRecord& out, std::string* erro
         for (const SessionMessage& message : record.messages) {
             if (message.user) {
                 std::string first = message.text.substr(0, message.text.find('\n'));
-                record.title = cutUtf8(trimRight(first), 48);
+                record.title = truncateUtf8(trimRight(first), 48);
                 break;
             }
         }
@@ -228,7 +213,7 @@ std::vector<StoredSession> readSessions(ToolBackend& backend, std::string& dir, 
 bool readSessionFile(ToolBackend& backend, const std::string& dir, const std::string& file,
                      StoredSession& out, std::string& error) {
     error.clear();
-    if (dir.empty() || !isSessionFileName(file) || file.find_first_of("/\\") != std::string::npos) {
+    if (dir.empty() || !isSessionFileName(file) || findFirstOf(file, "/\\") != std::string::npos) {
         error = "无效的对话文件名";
         return false;
     }
@@ -284,15 +269,15 @@ std::vector<StoredSession> listSessions(ToolBackend& backend, std::string& dir, 
             Json root;
             if (backend.readFile(dir + "/" + metadata, 16u * 1024u, text, truncated, readError, "") &&
                 !truncated && Json::parse(text, root, nullptr) && root.isObject()) {
-                const Json* count = root.find("message_count");
-                const Json* title = root.find("title");
+                // message_count 缺失或不是数字时 optNumber 给 -1，下面的范围检查正好把它挡掉
+                const std::string* title = root.optString("title");
+                const double count = root.optNumber("message_count", -1);
                 SessionRecord summary;
-                if (title && title->isString() && !title->asString().empty() &&
-                    count && count->isNumber() && count->asNumber() >= 0 &&
-                    count->asNumber() <= 1000000 && parseSession(text, summary, nullptr)) {
+                if (title && !title->empty() && count >= 0 && count <= 1000000 &&
+                    parseSession(text, summary, nullptr)) {
                     entry.record = std::move(summary);
                     entry.record.messages.clear();
-                    entry.messageCount = static_cast<std::size_t>(count->asNumber());
+                    entry.messageCount = static_cast<std::size_t>(count);
                     entry.summaryAvailable = true;
                 }
             }
@@ -318,14 +303,14 @@ bool writeSessionFile(ToolBackend& backend, const std::string& dir, const std::s
     // 每份对话一个小摘要，互不竞争共享索引；摘要失败也不能使正文保存失效。
     Json metadata = Json::object();
     metadata["version"] = Json::number(1);
-    metadata["title"] = Json::string(cutUtf8(record.title, 240));
-    metadata["host"] = Json::string(cutUtf8(record.host, 96));
+    metadata["title"] = Json::string(truncateUtf8(record.title, 240));
+    metadata["host"] = Json::string(truncateUtf8(record.host, 96));
     metadata["created"] = Json::number(static_cast<double>(record.created));
     metadata["updated"] = Json::number(static_cast<double>(record.updated));
     Json tags = Json::array();
     for (const auto& tag : record.tags) {
         if (tags.size() == 8) break;
-        tags.push(Json::string(cutUtf8(tag, 64)));
+        tags.push(Json::string(truncateUtf8(tag, 64)));
     }
     metadata["tags"] = std::move(tags);
     metadata["message_count"] = Json::number(static_cast<double>(record.messages.size()));

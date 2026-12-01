@@ -4,55 +4,23 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <memory>
 #include <mutex>
 
+#include "ai_perf.h"
+#include "http_win.h"
+#include "reconnect.h"
 #include "util.h"
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <winhttp.h>
 #endif
 
 namespace rshell::ai {
-
-namespace {
-
-// RSHELL_AI_PERF=1 时记录每次 WinHttpReadData 的时间与字节数，
-// 用来判断「流式是不是被传输层攒批了」。生产开着也只是多几行日志。
-void perfMark(const char* tag) {
-    static const bool enabled = std::getenv("RSHELL_AI_PERF") != nullptr;
-    if (!enabled) return;
-    static std::mutex mutex;
-    std::lock_guard<std::mutex> lock(mutex);
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
-    char line[128]{};
-    std::snprintf(line, sizeof(line), "%02d:%02d:%03d mark %s\n", st.wMinute, st.wSecond,
-                  st.wMilliseconds, tag);
-    std::ofstream out(utf8ToPath(homeDirectory() + "/.rshell/ai-perf.log"),
-                      std::ios::binary | std::ios::app);
-    if (out) out << line;
-}
-
-void readLog(DWORD got) {
-    static const bool enabled = std::getenv("RSHELL_AI_PERF") != nullptr;
-    if (!enabled) return;
-    static std::mutex mutex;
-    std::lock_guard<std::mutex> lock(mutex);
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
-    char line[96]{};
-    std::snprintf(line, sizeof(line), "%02d:%02d:%03d read bytes=%lu\n", st.wMinute, st.wSecond,
-                  st.wMilliseconds, static_cast<unsigned long>(got));
-    std::ofstream out(utf8ToPath(homeDirectory() + "/.rshell/ai-perf.log"),
-                      std::ios::binary | std::ios::app);
-    if (out) out << line;
-}
-
-}  // namespace
 
 
 // ------------------------------------------------------------------ SSE 解码
@@ -136,75 +104,65 @@ void ChatStreamAccumulator::handle(const std::string& event, const std::string& 
     }
 
     if (const Json* error = root.find("error")) {
-        const Json* message = error->find("message");
-        result_.error = message && message->isString() ? message->asString() : error->dump();
+        // error.message 有的实现给字符串，有的直接给一整个对象：后者 dump 出来给人看
+        const std::string* message = error->optString("message");
+        result_.error = message ? *message : error->dump();
         done_ = true;
         return;
     }
 
-    if (const Json* usage = root.find("usage"); usage && usage->isObject()) {
-        if (const Json* prompt = usage->find("prompt_tokens"); prompt && prompt->isNumber())
-            result_.promptTokens = prompt->asInt();
-        if (const Json* completion = usage->find("completion_tokens");
-            completion && completion->isNumber())
-            result_.completionTokens = completion->asInt();
+    if (const Json* usage = root.optObject("usage")) {
+        // 取不到就保留已累计的值：有些实现只在最后一个块里给 usage
+        result_.promptTokens = usage->optInt("prompt_tokens", result_.promptTokens);
+        result_.completionTokens = usage->optInt("completion_tokens", result_.completionTokens);
     }
 
-    const Json* choices = root.find("choices");
-    if (!choices || !choices->isArray() || choices->items().empty()) return;
-    const Json& choice = choices->items().front();
+    const std::vector<Json>* choices = root.optArray("choices");
+    if (!choices || choices->empty()) return;
+    const Json& choice = choices->front();
 
-    if (const Json* reason = choice.find("finish_reason");
-        reason && reason->isString() && !reason->asString().empty()) {
-        result_.finishReason = reason->asString();
+    if (const std::string* reason = choice.optString("finish_reason")) {
+        if (!reason->empty()) result_.finishReason = *reason;
     }
 
-    const Json* delta = choice.find("delta");
-    if (!delta || !delta->isObject()) return;
+    const Json* delta = choice.optObject("delta");
+    if (!delta) return;
 
-    if (const Json* content = delta->find("content"); content && content->isString()) {
-        const std::string& text = content->asString();
-        if (!text.empty()) {
-            result_.content += text;
-            if (callbacks_.onText) callbacks_.onText(text);
+    if (const std::string* content = delta->optString("content")) {
+        if (!content->empty()) {
+            result_.content += *content;
+            if (callbacks_.onText) callbacks_.onText(*content);
         }
     }
 
     // DeepSeek 用 reasoning_content，另一些实现叫 reasoning
-    const Json* reasoning = delta->find("reasoning_content");
-    if (!reasoning) reasoning = delta->find("reasoning");
-    if (reasoning && reasoning->isString()) {
-        const std::string& text = reasoning->asString();
-        if (!text.empty()) {
-            result_.reasoning += text;
-            if (callbacks_.onReasoning) callbacks_.onReasoning(text);
-        }
+    const std::string* reasoning = delta->optString("reasoning_content");
+    if (!reasoning) reasoning = delta->optString("reasoning");
+    if (reasoning && !reasoning->empty()) {
+        result_.reasoning += *reasoning;
+        if (callbacks_.onReasoning) callbacks_.onReasoning(*reasoning);
     }
 
-    const Json* toolCalls = delta->find("tool_calls");
-    if (!toolCalls || !toolCalls->isArray()) return;
+    const std::vector<Json>* toolCalls = delta->optArray("tool_calls");
+    if (!toolCalls) return;
 
-    for (const Json& entry : toolCalls->items()) {
+    for (const Json& entry : *toolCalls) {
         if (!entry.isObject()) continue;
-        const Json* index = entry.find("index");
-        const int slot = index && index->isNumber() ? index->asInt() : 0;
-        Slot& target = slots_[slot];
+        Slot& target = slots_[entry.optInt("index")];  // 没带 index 的块都并进 0 号
 
-        if (const Json* id = entry.find("id"); id && id->isString() && !id->asString().empty())
-            target.id = id->asString();
-
-        const Json* function = entry.find("function");
-        if (!function || !function->isObject()) continue;
-
-        if (const Json* name = function->find("name"); name && name->isString()) {
-            target.name += name->asString();
+        if (const std::string* id = entry.optString("id")) {
+            if (!id->empty()) target.id = *id;
         }
-        const Json* arguments = function->find("arguments");
-        if (arguments && arguments->isString()) {
-            const std::string& chunk = arguments->asString();
-            target.arguments += chunk;
-            if (callbacks_.onToolCallDelta && !chunk.empty())
-                callbacks_.onToolCallDelta(target.name, chunk);
+
+        const Json* function = entry.optObject("function");
+        if (!function) continue;
+
+        // name 与 arguments 都是分块增量，要一路拼起来才是完整的工具调用
+        if (const std::string* name = function->optString("name")) target.name += *name;
+        if (const std::string* arguments = function->optString("arguments")) {
+            target.arguments += *arguments;
+            if (callbacks_.onToolCallDelta && !arguments->empty())
+                callbacks_.onToolCallDelta(target.name, *arguments);
         }
     }
 }
@@ -229,52 +187,8 @@ ChatResult ChatStreamAccumulator::take() {
 
 namespace {
 
-struct WinHttpCloser {
-    void operator()(HINTERNET handle) const {
-        if (handle) WinHttpCloseHandle(handle);
-    }
-};
-using Handle = std::unique_ptr<void, WinHttpCloser>;
-
-std::wstring toWide(const std::string& text) {
-    if (text.empty()) return std::wstring();
-    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                           nullptr, 0);
-    if (length <= 0) return std::wstring();
-    std::wstring out(static_cast<std::size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), length);
-    return out;
-}
-
-std::string toUtf8(const std::wstring& text) {
-    if (text.empty()) return std::string();
-    const int length = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                           nullptr, 0, nullptr, nullptr);
-    if (length <= 0) return std::string();
-    std::string out(static_cast<std::size_t>(length), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), length,
-                        nullptr, nullptr);
-    return out;
-}
-
-std::string lastErrorText() {
-    const DWORD code = GetLastError();
-    if (code == ERROR_SUCCESS) return std::string();
-
-    wchar_t* buffer = nullptr;
-    const DWORD length = FormatMessageW(
-        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-        nullptr, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-        reinterpret_cast<wchar_t*>(&buffer), 0, nullptr);
-    std::string text;
-    if (length && buffer) {
-        text = toUtf8(std::wstring(buffer, length));
-        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
-    }
-    if (buffer) LocalFree(buffer);
-    if (text.empty()) text = "错误码 " + std::to_string(code);
-    return text;
-}
+// 句柄包装、系统错误文案、读数据这些都在 net（http_win.h）里。
+// 这个文件只留 AI 接口特有的两件事：按 ApiConfig 配超时，以及哪些地址允许明文。
 
 bool isLoopbackHost(const std::string& authority) {
     const std::string host = toLower(authority);
@@ -283,54 +197,15 @@ bool isLoopbackHost(const std::string& authority) {
     return startsWith(host, "127.");
 }
 
-// Win7 没有 AUTOMATIC_PROXY(4)，失败必须回退 DEFAULT_PROXY(0)。
-// TLS 1.3 标志在 Win7 上会被拒绝，失败只保留 TLS 1.2。
-Handle openSession(const ApiConfig& config) {
-    constexpr DWORD kAccessAutomaticProxy = 4;  // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY（Win8.1+）
-    constexpr DWORD kAccessDefaultProxy = 0;    // WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
-
+// 三段超时各是各的：连接 15 秒够了，发送要 30 秒（带工具定义的请求体不小），
+// 读取那段是 SSE 两块之间的最长等待，不能跟着总超时一起收紧。
+net::Handle openSession(const ApiConfig& config) {
     const std::wstring agent = toWide(config.userAgent);
-    HINTERNET session = WinHttpOpen(agent.c_str(), kAccessAutomaticProxy, WINHTTP_NO_PROXY_NAME,
-                                    WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) {
-        session = WinHttpOpen(agent.c_str(), kAccessDefaultProxy, WINHTTP_NO_PROXY_NAME,
-                              WINHTTP_NO_PROXY_BYPASS, 0);
-    }
-    if (!session) throw Error("初始化 HTTP 会话失败：" + lastErrorText());
-
-    Handle handle(session);
-    WinHttpSetTimeouts(session, config.connectTimeoutMs, config.connectTimeoutMs,
-                       config.sendTimeoutMs, config.idleTimeoutMs);
-
-    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
-    protocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-#endif
-    if (!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
-        DWORD tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
-        WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls12, sizeof(tls12));
-    }
-    return handle;
-}
-
-std::string readAll(HINTERNET request) {
-    std::string out;
-    char buffer[8192];
-    for (;;) {
-        // 先问可用字节数：直接盲读会一直等到缓冲区填满或连接关闭，
-        // 服务端保持长连接时就会卡到超时
-        DWORD available = 0;
-        if (!WinHttpQueryDataAvailable(request, &available) || available == 0) break;
-        while (available > 0) {
-            const DWORD want = std::min<DWORD>(available, sizeof(buffer));
-            DWORD got = 0;
-            if (!WinHttpReadData(request, buffer, want, &got) || got == 0) return out;
-            out.append(buffer, got);
-            if (out.size() > 1024u * 1024u) return out;
-            available = (got >= available) ? 0 : available - got;
-        }
-    }
-    return out;
+    net::Handle session(net::openSession(agent.c_str(), config.connectTimeoutMs,
+                                         config.connectTimeoutMs, config.sendTimeoutMs,
+                                         config.idleTimeoutMs));
+    if (!session) throw Error("初始化 HTTP 会话失败：" + net::lastErrorText());
+    return session;
 }
 
 struct SimpleUrl {
@@ -340,45 +215,53 @@ struct SimpleUrl {
     bool https = true;
 };
 
-// 只拆 host/port/path，不像 Client::parseUrl 那样补 /chat/completions
-bool parseHttpUrl(const std::string& text, SimpleUrl& out, std::string& error) {
+// scheme + authority + port：模型列表和对话接口只差 path 怎么补、出错怎么报
+bool parseUrlParts(const std::string& text, std::string& authority, std::string& path, int& port,
+                   bool& https) {
     std::string rest = trim(text);
-    if (rest.empty()) {
-        error = "地址为空";
-        return false;
-    }
     if (startsWith(rest, "https://")) {
         rest = rest.substr(8);
-        out.https = true;
-        out.port = 443;
+        https = true;
+        port = 443;
     } else if (startsWith(rest, "http://")) {
         rest = rest.substr(7);
-        out.https = false;
-        out.port = 80;
+        https = false;
+        port = 80;
     } else {
-        out.https = true;
-        out.port = 443;
+        https = true;
+        port = 443;
     }
 
     const std::size_t slash = rest.find('/');
-    std::string authority = slash == std::string::npos ? rest : rest.substr(0, slash);
-    std::string path = slash == std::string::npos ? "/" : rest.substr(slash);
+    authority = slash == std::string::npos ? rest : rest.substr(0, slash);
+    path = slash == std::string::npos ? std::string() : rest.substr(slash);
 
+    // 端口只认最后一处冒号，且不能落在 IPv6 的方括号里
     if (!authority.empty() && authority.back() != ']') {
         const std::size_t colon = authority.rfind(':');
         if (colon != std::string::npos) {
-            const std::string port = authority.substr(colon + 1);
-            if (!port.empty() && std::all_of(port.begin(), port.end(),
-                                             [](unsigned char c) { return c >= '0' && c <= '9'; })) {
-                const int value = std::atoi(port.c_str());
+            const std::string digits = authority.substr(colon + 1);
+            if (!digits.empty() && std::all_of(digits.begin(), digits.end(),
+                                               [](unsigned char c) { return c >= '0' && c <= '9'; })) {
+                const int value = std::atoi(digits.c_str());
                 if (value > 0 && value < 65536) {
-                    out.port = value;
+                    port = value;
                     authority.erase(colon);
                 }
             }
         }
     }
-    if (authority.empty()) {
+    return !authority.empty();
+}
+
+// 只拆 host/port/path，不像 Client::parseUrl 那样补 /chat/completions
+bool parseHttpUrl(const std::string& text, SimpleUrl& out, std::string& error) {
+    if (trim(text).empty()) {
+        error = "地址为空";
+        return false;
+    }
+    std::string authority, path;
+    if (!parseUrlParts(text, authority, path, out.port, out.https)) {
         error = "地址缺少主机名";
         return false;
     }
@@ -408,44 +291,32 @@ ModelCatalog listModels(const ApiConfig& config, const std::string& url) {
     }
 
     try {
-        Handle session = openSession(config);
-        Handle connection(WinHttpConnect(session.get(), target.host.c_str(),
-                                         static_cast<INTERNET_PORT>(target.port), 0));
-        if (!connection) {
-            result.error = "连接失败：" + lastErrorText();
-            return result;
-        }
-        Handle request(WinHttpOpenRequest(connection.get(), L"GET", target.path.c_str(), nullptr,
-                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                          target.https ? WINHTTP_FLAG_SECURE : 0));
-        if (!request) {
-            result.error = "创建请求失败：" + lastErrorText();
-            return result;
-        }
-
-        std::wstring headers = L"Accept: application/json\r\n";
-        headers += L"Authorization: Bearer " + toWide(config.apiKey) + L"\r\n";
+        const std::wstring agent = toWide(config.userAgent);
+        net::Request spec;
+        spec.userAgent = agent.c_str();
+        spec.host = target.host.c_str();
+        spec.path = target.path.c_str();
+        spec.port = target.port;
+        spec.https = target.https;
+        spec.timeoutMs = config.connectTimeoutMs;
+        spec.sendTimeoutMs = config.sendTimeoutMs;
+        spec.receiveTimeoutMs = config.idleTimeoutMs;
+        spec.connectError = "连接失败";
+        spec.requestError = "创建请求失败";
+        spec.headers = L"Accept: application/json\r\n";
+        spec.headers += L"Authorization: Bearer " + toWide(config.apiKey) + L"\r\n";
         if (!config.sessionId.empty())
-            headers += L"x-opencode-session: " + toWide(config.sessionId) + L"\r\n";
-        if (!WinHttpSendRequest(request.get(), headers.c_str(),
-                                static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0,
-                                0)) {
-            result.error = "发送请求失败：" + lastErrorText();
-            return result;
-        }
-        perfMark("sent");
-    if (!WinHttpReceiveResponse(request.get(), nullptr)) {
-            result.error = "读取响应失败：" + lastErrorText();
-            return result;
-        }
+            spec.headers += L"x-opencode-session: " + toWide(config.sessionId) + L"\r\n";
 
-        DWORD status = 0;
-        DWORD size = sizeof(status);
-        WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
-        const std::string body = readAll(request.get());
-        if (status < 200 || status >= 300) {
-            result.error = "HTTP " + std::to_string(status) +
+        const net::Response response = net::send(spec);
+        perfAppend("mark sent");
+        if (!response.ok) {
+            result.error = response.error;
+            return result;
+        }
+        const std::string body = response.body;
+        if (response.status < 200 || response.status >= 300) {
+            result.error = "HTTP " + std::to_string(response.status) +
                            (body.empty() ? std::string() : "：" + body.substr(0, 200));
             return result;
         }
@@ -456,24 +327,24 @@ ModelCatalog listModels(const ApiConfig& config, const std::string& url) {
             result.error = "模型列表不是合法 JSON：" + parseError;
             return result;
         }
-        const Json* list = root.find("data");
-        if (!list) list = root.find("models");
-        if (!list || !list->isArray()) {
+        // 字段名各家不一样：OpenAI 系叫 data，另一些叫 models
+        const std::vector<Json>* list = root.optArray("data");
+        if (!list) list = root.optArray("models");
+        if (!list) {
             result.error = "模型列表格式不认识（缺少 data 数组）";
             return result;
         }
 
-        for (const Json& item : list->items()) {
+        for (const Json& item : *list) {
             if (!item.isObject()) continue;
-            const Json* id = item.find("id");
-            if (!id || !id->isString() || id->asString().empty()) continue;
+            const std::string* id = item.optString("id");
+            if (!id || id->empty()) continue;
 
             // 有 supported_endpoints 的（Command Code）只保留支持 chat/completions 的，
             // 否则选了 Claude 会在 /chat/completions 上直接 400
-            if (const Json* endpoints = item.find("supported_endpoints");
-                endpoints && endpoints->isArray()) {
+            if (const std::vector<Json>* endpoints = item.optArray("supported_endpoints")) {
                 bool supported = false;
-                for (const Json& entry : endpoints->items()) {
+                for (const Json& entry : *endpoints) {
                     if (entry.isString() &&
                         entry.asString().find("chat/completions") != std::string::npos) {
                         supported = true;
@@ -482,7 +353,7 @@ ModelCatalog listModels(const ApiConfig& config, const std::string& url) {
                 }
                 if (!supported) continue;
             }
-            result.ids.push_back(id->asString());
+            result.ids.push_back(*id);
         }
         result.ok = true;
         if (result.ids.empty()) result.error = "模型列表为空";
@@ -499,55 +370,21 @@ Client::~Client() = default;
 
 Client::Url Client::parseUrl(const std::string& baseUrl) {
     Url url;
-    std::string rest = trim(baseUrl);
-    if (rest.empty()) throw Error("未配置 API 地址");
+    if (trim(baseUrl).empty()) throw Error("未配置 API 地址");
 
-    if (startsWith(rest, "https://")) {
-        rest = rest.substr(8);
-        url.https = true;
-        url.port = 443;
-    } else if (startsWith(rest, "http://")) {
-        rest = rest.substr(7);
-        url.https = false;
-        url.port = 80;
-    } else {
-        url.https = true;
-        url.port = 443;
-    }
-
-    const std::size_t slash = rest.find('/');
-    std::string authority = slash == std::string::npos ? rest : rest.substr(0, slash);
-    std::string path = slash == std::string::npos ? std::string() : rest.substr(slash);
-
-    // 端口只认最后一处冒号，且不能落在 IPv6 的方括号里
-    if (!authority.empty() && authority.back() == ']') {
-        // [::1] 不带端口
-    } else {
-        const std::size_t colon = authority.rfind(':');
-        if (colon != std::string::npos) {
-            const std::string port = authority.substr(colon + 1);
-            if (!port.empty() && std::all_of(port.begin(), port.end(),
-                                             [](unsigned char c) { return c >= '0' && c <= '9'; })) {
-                const int value = std::atoi(port.c_str());
-                if (value > 0 && value < 65536) {
-                    url.port = value;
-                    authority.erase(colon);
-                }
-            }
-        }
-    }
-
-    while (!path.empty() && path.back() == '/') path.pop_back();
-    if (!endsWith(path, "/chat/completions")) path += "/chat/completions";
-    if (path.empty() || path.front() != '/') path.insert(path.begin(), '/');
-
-    if (authority.empty()) throw Error("API 地址缺少主机名");
+    std::string authority, path;
+    if (!parseUrlParts(baseUrl, authority, path, url.port, url.https))
+        throw Error("API 地址缺少主机名");
 
     // 明文 HTTP 只允许本机（Ollama / vLLM 常见），其它地址一律要求 HTTPS，
     // 避免 API Key 在网络上裸奔
     if (!url.https && !isLoopbackHost(authority)) {
         throw Error("AI 接口必须使用 HTTPS（本机地址除外）");
     }
+
+    while (!path.empty() && path.back() == '/') path.pop_back();
+    if (!endsWith(path, "/chat/completions")) path += "/chat/completions";
+    if (path.empty() || path.front() != '/') path.insert(path.begin(), '/');
 
     url.host = toWide(authority);
     url.path = toWide(path);
@@ -622,16 +459,11 @@ ChatResult Client::chat(const std::vector<Message>& messages, const std::vector<
     if (config_.model.empty()) throw Error("未配置模型名称");
 
     const Url url = parseUrl(config_.baseUrl);
-    Handle session = openSession(config_);
+    net::Handle session = openSession(config_);
 
-    Handle connection(WinHttpConnect(session.get(), url.host.c_str(),
-                                     static_cast<INTERNET_PORT>(url.port), 0));
-    if (!connection) throw Error("连接 AI 服务失败：" + lastErrorText());
-
-    Handle request(WinHttpOpenRequest(connection.get(), L"POST", url.path.c_str(), nullptr,
-                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                      url.https ? WINHTTP_FLAG_SECURE : 0));
-    if (!request) throw Error("创建 HTTP 请求失败：" + lastErrorText());
+    net::Handle connection(WinHttpConnect(session.get(), url.host.c_str(),
+                                          static_cast<INTERNET_PORT>(url.port), 0));
+    if (!connection) throw Error("连接 AI 服务失败：" + net::lastErrorText());
 
     const std::string body = buildBody(config_, messages, tools);
 
@@ -646,29 +478,45 @@ ChatResult Client::chat(const std::vector<Message>& messages, const std::vector<
         headers += L"x-opencode-session: " + toWide(config_.sessionId) + L"\r\n";
     }
 
-    perfMark("send");
-    if (!WinHttpSendRequest(request.get(), headers.c_str(), static_cast<DWORD>(headers.size()),
-                            const_cast<char*>(body.data()), static_cast<DWORD>(body.size()),
-                            static_cast<DWORD>(body.size()), 0)) {
-        throw Error("发送 AI 请求失败：" + lastErrorText());
+    net::Handle request;
+    for (int attempt = 0;; ++attempt) {
+        if (shouldCancel && shouldCancel()) {
+            ChatResult cancelled;
+            cancelled.cancelled = true;
+            return cancelled;
+        }
+        request.reset(WinHttpOpenRequest(connection.get(), L"POST", url.path.c_str(), nullptr,
+                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                         url.https ? WINHTTP_FLAG_SECURE : 0));
+        if (!request) throw Error("创建 HTTP 请求失败：" + net::lastErrorText());
+        perfAppend("mark send");
+        if (WinHttpSendRequest(request.get(), headers.c_str(), static_cast<DWORD>(headers.size()),
+                               const_cast<char*>(body.data()), static_cast<DWORD>(body.size()),
+                               static_cast<DWORD>(body.size()), 0)) break;
+        const DWORD code = GetLastError();
+        // 只重试尚未连接到 API 的请求。发送结果不明或已开始流式返回时不重放 POST。
+        if ((code != ERROR_WINHTTP_CANNOT_CONNECT && code != ERROR_WINHTTP_NAME_NOT_RESOLVED) ||
+            !ReconnectPolicy::shouldRetry(attempt)) {
+            throw Error("发送 AI 请求失败：" + net::lastErrorText());
+        }
+        perfAppend("mark connect-retry");
+        request.reset();
+        const ULONGLONG deadline = GetTickCount64() + ReconnectPolicy::delayMs(attempt);
+        while (GetTickCount64() < deadline && !(shouldCancel && shouldCancel())) Sleep(50);
     }
     if (!WinHttpReceiveResponse(request.get(), nullptr)) {
-        throw Error("读取 AI 响应失败：" + lastErrorText());
+        throw Error("读取 AI 响应失败：" + net::lastErrorText());
     }
 
-    perfMark("received");
-    DWORD status = 0;
-    DWORD statusSize = sizeof(status);
-    WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    perfAppend("mark received");
+    const DWORD status = net::queryStatus(request.get());
     if (status < 200 || status >= 300) {
-        const std::string text = readAll(request.get());
+        const std::string text = net::readAll(request.get(), 1024u * 1024u);
         std::string detail = text;
         Json parsed;
         if (Json::parse(text, parsed)) {
             if (const Json* error = parsed.find("error")) {
-                const Json* message = error->find("message");
-                if (message && message->isString()) detail = message->asString();
+                if (const std::string* message = error->optString("message")) detail = *message;
             }
         }
         if (detail.size() > 400) detail.resize(400);
@@ -683,39 +531,25 @@ ChatResult Client::chat(const std::vector<Message>& messages, const std::vector<
     });
 
     bool cancelled = false;
-    // 先问「现在有多少字节」再按实际长度读：直接按 16 KB 盲读时，
-    // WinHTTP 会一直等到缓冲区填满或连接关闭，流式就变成「整段一次性到达」。
     char buffer[16384];
     for (;;) {
         if (shouldCancel && shouldCancel()) {
             cancelled = true;
             break;
         }
-        DWORD available = 0;
-        if (!WinHttpQueryDataAvailable(request.get(), &available)) {
+        std::size_t got = 0;
+        bool ended = false;
+        if (!net::readSome(request.get(), buffer, sizeof(buffer), got, ended)) {
+            // 读失败也可能是用户按了停止：先分清，否则「停止」会变成一条红色错误
             if (shouldCancel && shouldCancel()) {
                 cancelled = true;
                 break;
             }
-            throw Error("读取 AI 响应失败：" + lastErrorText());
+            throw Error("读取 AI 响应失败：" + net::lastErrorText());
         }
-        if (available == 0) break;  // 响应结束
-        while (available > 0) {
-            const DWORD want = std::min<DWORD>(available, sizeof(buffer));
-            DWORD got = 0;
-            if (!WinHttpReadData(request.get(), buffer, want, &got)) {
-                if (shouldCancel && shouldCancel()) {
-                    cancelled = true;
-                    break;
-                }
-                throw Error("读取 AI 响应失败：" + lastErrorText());
-            }
-            if (got == 0) break;
-            readLog(got);
-            decoder.feed(std::string_view(buffer, got));
-            available = (got >= available) ? 0 : available - got;
-        }
-        if (cancelled) break;
+        if (ended) break;  // 服务端把响应发完了
+        perfAppend("read bytes=" + std::to_string(static_cast<unsigned long>(got)));
+        decoder.feed(std::string_view(buffer, got));
     }
     decoder.finish();
 

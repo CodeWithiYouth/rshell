@@ -7,9 +7,11 @@
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <system_error>
+
+#include "secret.h"
+#include "util.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -38,30 +40,6 @@ constexpr std::size_t kMaxSlots = 4;
 
 const char kMagic[8] = {'R', 'S', 'V', 'A', 'U', 'L', 'T', '1'};
 
-void wipeBytes(void* data, std::size_t bytes) {
-    if (!data || bytes == 0) return;
-#ifdef _WIN32
-    SecureZeroMemory(data, bytes);
-#else
-    std::memset(data, 0, bytes);
-#endif
-}
-
-std::string utf8Of(const std::wstring& text) {
-#ifdef _WIN32
-    if (text.empty()) return std::string();
-    const int len = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                        nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return std::string();
-    std::string out(static_cast<std::size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), len,
-                        nullptr, nullptr);
-    return out;
-#else
-    return std::string(text.begin(), text.end());
-#endif
-}
-
 #ifdef _WIN32
 std::string ntError(const char* what, LONG status) {
     char buf[160];
@@ -76,11 +54,6 @@ std::string notSupported() { return "密码保险库目前只支持 Windows（�
 // ---------------------------------------------------------------- 加密原语
 
 #ifdef _WIN32
-
-bool randomBytes(std::uint8_t* out, std::size_t len) {
-    return BCryptGenRandom(nullptr, out, static_cast<ULONG>(len),
-                           BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
-}
 
 class AlgHandle {
 public:
@@ -182,7 +155,7 @@ bool aesGcmOpen(const std::uint8_t* key, const std::uint8_t* nonce, const std::u
 
 bool deriveKey(const std::wstring& password, const std::uint8_t* salt, std::size_t saltLen,
                std::uint32_t iterations, std::uint8_t* out) {
-    std::string utf8 = utf8Of(password);
+    std::string utf8 = toUtf8(password);
     AlgHandle hmac;
     bool ok = hmac.open(BCRYPT_SHA256_ALGORITHM, BCRYPT_ALG_HANDLE_HMAC_FLAG);
     if (ok) {
@@ -196,8 +169,6 @@ bool deriveKey(const std::wstring& password, const std::uint8_t* salt, std::size
 }
 
 #else  // 非 Windows：没有 CNG，加密原语一律失败（上层会返回明确错误）
-
-bool randomBytes(std::uint8_t*, std::size_t) { return false; }
 
 bool deriveKey(const std::wstring&, const std::uint8_t*, std::size_t, std::uint32_t,
                std::uint8_t*) {
@@ -532,71 +503,29 @@ bool readFile(const std::wstring& path, std::vector<std::uint8_t>& out, std::str
         if (error) *error = "保险库文件不存在";
         return false;
     }
-    std::ifstream in(file, std::ios::binary);
-    if (!in) {
+    BinaryFile in;
+    if (!in.openRead(pathToUtf8(file))) {
         if (error) *error = "无法读取保险库文件（权限不足或文件被占用）";
         return false;
     }
-    in.seekg(0, std::ios::end);
-    const std::streamoff size = in.tellg();
-    in.seekg(0, std::ios::beg);
-    if (size < 0 || size > 32 * 1024 * 1024) {
+    std::uint64_t size = 0;
+    if (!in.size(size) || size > 32 * 1024 * 1024) {  // 上限照旧：不是保险库能装下的东西
         if (error) *error = "保险库文件大小异常";
         return false;
     }
     out.resize(static_cast<std::size_t>(size));
-    if (size > 0 && !in.read(reinterpret_cast<char*>(out.data()), size)) {
+    if (size > 0 && in.read(out.data(), size) != size) {
         if (error) *error = "读取保险库文件失败";
         return false;
     }
     return true;
 }
 
-bool writeFileAtomic(const std::wstring& path, const std::vector<std::uint8_t>& data,
-                     std::string* error) {
-    const std::filesystem::path target(path);
-    std::filesystem::path temp = target;
-    temp += L".tmp";
-
-    std::error_code ec;
-    if (!target.parent_path().empty()) std::filesystem::create_directories(target.parent_path(), ec);
-
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            if (error) *error = "无法写入保险库文件（目录不可写？）";
-            return false;
-        }
-        if (!data.empty()) out.write(reinterpret_cast<const char*>(data.data()),
-                                     static_cast<std::streamsize>(data.size()));
-        out.flush();
-        if (!out) {
-            out.close();
-            std::filesystem::remove(temp, ec);
-            if (error) *error = "写入保险库文件失败（磁盘已满？）";
-            return false;
-        }
-    }
-
-#ifdef _WIN32
-    if (!MoveFileExW(temp.c_str(), target.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD code = GetLastError();
-        std::filesystem::remove(temp, ec);
-        if (error) {
-            *error = "替换保险库文件失败：" + std::system_category().message(static_cast<int>(code));
-        }
-        return false;
-    }
-#else
-    std::filesystem::rename(temp, target, ec);
-    if (ec) {
-        std::filesystem::remove(temp, ec);
-        if (error) *error = "替换保险库文件失败：" + ec.message();
-        return false;
-    }
-#endif
-    return true;
+// 保险库落盘：机制（临时文件 + 原子替换）在 util::writeFileAtomic，这里只把二进制转成字节串
+bool writeVaultFile(const std::wstring& path, const std::vector<std::uint8_t>& data,
+                    std::string* error) {
+    const std::string bytes(reinterpret_cast<const char*>(data.data()), data.size());
+    return writeFileAtomic(std::filesystem::path(path), bytes, error);
 }
 
 // ---------------------------------------------------------------- TPM
@@ -772,30 +701,7 @@ void tpmDeleteKey(const std::wstring&) {}
 
 }  // namespace
 
-namespace {
-
-bool lockBytes(const void* data, std::size_t bytes) {
-#ifdef _WIN32
-    if (!data || bytes == 0) return false;
-    return VirtualLock(const_cast<void*>(data), bytes) != FALSE;
-#else
-    (void)data;
-    (void)bytes;
-    return false;
-#endif
-}
-
-void unlockBytes(const void* data, std::size_t bytes) {
-#ifdef _WIN32
-    if (!data || bytes == 0) return;
-    VirtualUnlock(const_cast<void*>(data), bytes);
-#else
-    (void)data;
-    (void)bytes;
-#endif
-}
-
-}  // namespace
+// 清零与锁页见 secret.h
 
 // 把已解出的 DEK + 原始文件内容组装成可用的 Vault（主密码和 TPM 两条路共用）
 struct VaultLoader {
@@ -880,12 +786,12 @@ Vault& Vault::operator=(Vault&& other) noexcept {
     return *this;
 }
 
-void Vault::lockDek() { dekLocked_ = lockBytes(dek_.data(), dek_.size()); }
+void Vault::lockDek() { dekLocked_ = lockPages(dek_.data(), dek_.size()); }
 
 void Vault::wipeDek() {
     wipeBytes(dek_.data(), dek_.size());
     if (dekLocked_) {
-        unlockBytes(dek_.data(), dek_.size());
+        unlockPages(dek_.data(), dek_.size());
         dekLocked_ = false;
     }
 }
@@ -967,7 +873,7 @@ bool Vault::save(std::string* error) {
         return false;
     }
 
-    if (!writeFileAtomic(path_, encodeRaw(raw), error)) return false;
+    if (!writeVaultFile(path_, encodeRaw(raw), error)) return false;
     dirty_ = false;
     return true;
 }

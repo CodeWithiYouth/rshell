@@ -1,21 +1,15 @@
 // session_store.cpp
 #include "session_store.h"
 
-#include <cstdlib>
-#include <fstream>
-#include <sstream>
-
 #include "config.h"
+#include "ini.h"
 #include "util.h"
 
 namespace rshell {
 
 namespace {
 
-std::string defaultPath() {
-    if (const char* env = std::getenv("RSHELL_SESSIONS")) return env;
-    return homeDirectory() + "/.rshell/sessions.ini";
-}
+std::string defaultPath() { return settingsPath("RSHELL_SESSIONS", ".rshell/sessions.ini"); }
 
 }  // namespace
 
@@ -23,11 +17,13 @@ SessionStore SessionStore::load(const std::string& path) {
     SessionStore store;
     store.path_ = path.empty() ? defaultPath() : path;
 
-    std::ifstream in(utf8ToPath(store.path_), std::ios::binary);
-    if (!in) return store;
+    const IniDoc doc = IniDoc::fromFile(store.path_);
+    if (!doc.loaded()) return store;
     store.loaded_ = true;
 
+    // 一个 [session:名字] 块 = 一条会话；第一个小节之前的 key=value 忽略
     Session current;
+    int currentBlock = -1;
     bool inSession = false;
     auto flush = [&]() {
         if (!inSession) return;
@@ -36,53 +32,39 @@ SessionStore SessionStore::load(const std::string& path) {
         current = Session();
     };
 
-    std::string raw;
-    while (std::getline(in, raw)) {
-        if (!raw.empty() && raw.back() == '\r') raw.pop_back();
-        std::string line = trim(raw);
-        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
-
-        if (line.front() == '[') {
+    for (const IniEntry& entry : doc.entries()) {
+        if (entry.block != currentBlock) {
             flush();
-            std::size_t end = line.find(']');
-            std::string section = line.substr(1, end == std::string::npos ? std::string::npos : end - 1);
-            inSession = startsWith(section, "session:") || startsWith(section, "session ");
-            if (inSession) {
-                current.name = trim(section.substr(8));
-            }
-            continue;
+            currentBlock = entry.block;
+            inSession = startsWith(entry.section, "session:") || startsWith(entry.section, "session ");
+            if (inSession) current.name = trim(entry.section.substr(8));
         }
         if (!inSession) continue;
 
-        std::size_t eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string key = toLower(trim(line.substr(0, eq)));
-        std::string value = trim(line.substr(eq + 1));
+        const std::string& key = entry.key;
+        const std::string& value = entry.value;
         if (key == "host" || key == "hostname") {
             current.host = value;
         } else if (key == "user") {
             current.user = value;
         } else if (key == "port") {
-            current.port = std::atoi(value.c_str());
+            current.port = parseIntRange(value, 0, 1, 65535);
         } else if (key == "key" || key == "identityfile") {
             current.keyPath = expandPath(value);
         } else if (key == "note" || key == "comment") {
             current.note = value;
         } else if (key == "savepassword" || key == "save-password") {
-            current.savePassword = (value == "1" || iequals(value, "true") ||
-                                    iequals(value, "yes") || iequals(value, "on"));
+            current.savePassword = parseBoolFlag(value, false);
         } else if (key == "keepalive" || key == "keep-alive") {
-            current.keepAliveSec = std::atoi(value.c_str());
+            current.keepAliveSec = parseIntRange(value, 0, 0, 86400);
         } else if (key == "proxy") {
             current.proxyUrl = value;
         } else if (key == "proxyuser" || key == "proxy-user") {
             current.proxyUser = value;
         } else if (key == "saveproxypassword" || key == "save-proxy-password") {
-            current.saveProxyPassword = (value == "1" || iequals(value, "true") ||
-                                         iequals(value, "yes") || iequals(value, "on"));
+            current.saveProxyPassword = parseBoolFlag(value, false);
         } else if (key == "savekeypassphrase" || key == "save-key-passphrase") {
-            current.saveKeyPassphrase = (value == "1" || iequals(value, "true") ||
-                                         iequals(value, "yes") || iequals(value, "on"));
+            current.saveKeyPassphrase = parseBoolFlag(value, false);
         }
     }
     flush();
@@ -95,36 +77,28 @@ SessionStore SessionStore::load(const std::string& path) {
 }
 
 bool SessionStore::save() const {
-    fs::path p = utf8ToPath(path_);
-    std::error_code ec;
-    if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-
-    std::ostringstream out;
-    out << "# rshell GUI 会话列表（可用 RSHELL_SESSIONS 指向其它文件）\n";
+    IniWriter out;
+    out.comment("rshell GUI 会话列表（可用 RSHELL_SESSIONS 指向其它文件）");
     for (const Session& s : sessions_) {
-        out << "\n[session:" << s.name << "]\n";
-        out << "host=" << s.host << "\n";
-        out << "port=" << (s.port > 0 ? s.port : 22) << "\n";
-        if (!s.user.empty()) out << "user=" << s.user << "\n";
-        if (!s.keyPath.empty()) out << "key=" << s.keyPath << "\n";
-        if (!s.note.empty()) out << "note=" << s.note << "\n";
+        out.blankLine();
+        out.section("session:" + s.name);
+        out.entry("host", s.host);
+        out.number("port", s.port > 0 ? s.port : 22);
+        if (!s.user.empty()) out.entry("user", s.user);
+        if (!s.keyPath.empty()) out.entry("key", s.keyPath);
+        if (!s.note.empty()) out.entry("note", s.note);
         // 只记标记：密码/私钥口令在密码保险库里，条目名 rshell/<会话名>
-        if (s.savePassword) out << "savepassword=1\n";
-        if (s.saveKeyPassphrase) out << "savekeypassphrase=1\n";
+        if (s.savePassword) out.flag("savepassword", true);
+        if (s.saveKeyPassphrase) out.flag("savekeypassphrase", true);
         // 总是写：0 表示用户明确关掉了，不能靠"缺省即开启"覆盖掉它
-        out << "keepalive=" << (s.keepAliveSec > 0 ? s.keepAliveSec : 0) << "\n";
+        out.number("keepalive", s.keepAliveSec > 0 ? s.keepAliveSec : 0);
         if (!s.proxyUrl.empty()) {
-            out << "proxy=" << s.proxyUrl << "\n";
-            if (!s.proxyUser.empty()) out << "proxyuser=" << s.proxyUser << "\n";
-            if (s.saveProxyPassword) out << "saveproxypassword=1\n";
+            out.entry("proxy", s.proxyUrl);
+            if (!s.proxyUser.empty()) out.entry("proxyuser", s.proxyUser);
+            if (s.saveProxyPassword) out.flag("saveproxypassword", true);
         }
     }
-
-    std::ofstream file(p, std::ios::binary | std::ios::trunc);
-    if (!file) return false;
-    const std::string text = out.str();
-    file.write(text.data(), static_cast<std::streamsize>(text.size()));
-    return static_cast<bool>(file);
+    return out.writeToFile(path_, nullptr);
 }
 
 void SessionStore::upsert(const Session& session) {

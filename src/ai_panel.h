@@ -157,7 +157,6 @@ public:
     void focusInput() { inputFocused_ = true; }
     void blurInput() { inputFocused_ = false; }
     bool inputFocused() const { return inputFocused_; }
-    bool needsCaret() const { return inputFocused_; }
     // 输入法组字串（拼音）。自绘输入框没有 EDIT 代画，必须自己画，
     // 否则有些输入法只开候选窗、不开组字窗，用户就看不到已经打出来的拼音。
     void setPreedit(std::wstring text, int caretPos);
@@ -170,9 +169,6 @@ public:
     // 供宿主/回归测试观察滚动状态
     int scrollOffset() const { return scrollBack_; }
     bool stickToBottom() const { return stickBottom_; }
-
-    // 供宿主判断是否需要重绘（例如悬停变化）
-    bool hasPendingApproval() const;
 
     const std::vector<ChatItem>& items() const { return items_; }
     std::wstring input() const { return input_; }

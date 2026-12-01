@@ -64,14 +64,12 @@ std::string searchKeyEntry(const std::string& provider);
 bool loadApiKey(Vault& vault, std::string& out);
 // 保险库必须已解锁；写入后调用方负责 save()
 bool saveApiKey(Vault& vault, const std::string& key, std::string* error = nullptr);
-bool clearApiKey(Vault& vault);
 
 // 搜索 Key 的读写（按后端分开；provider 为空表示关闭搜索）
 std::string searchKeyEntry(const std::string& provider);
 bool loadSearchKey(Vault& vault, const std::string& provider, std::string& out);
 bool saveSearchKey(Vault& vault, const std::string& provider, const std::string& key,
                     std::string* error = nullptr);
-bool clearSearchKey(Vault& vault, const std::string& provider);
 
 }  // namespace ai
 }  // namespace rshell

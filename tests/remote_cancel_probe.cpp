@@ -210,17 +210,18 @@ void networkRegression(char** argv) {
     }
     {
         RemoteFs fs; fs.setSampleInterval(0);
-        std::atomic<bool> failed{false}, cancel{false};
+        std::atomic<bool> reconnecting{false}, cancel{false};
         RemoteFsCallbacks callbacks;
-        callbacks.onEvent = [&](const FsEvent& event) { if (event.kind == FsEventKind::Failed) failed = true; };
+        callbacks.onEvent = [&](const FsEvent& event) {
+            if (event.kind == FsEventKind::Reconnecting) reconnecting = true;
+        };
         fs.setCallbacks(std::move(callbacks)); fs.start(connect);
         waitFor([&] { return fs.sftpReady(); }, "metadata file channel is ready");
         std::thread signal([&] { waitFor([&] { return std::filesystem::exists(fixture / "list-entered"); }, "server entered stalled listing"); cancel = true; });
         std::vector<RemoteEntry> entries; std::string error;
         check(!fs.listDirSync("/slow-list", entries, error, [&] { return cancel.load(); }), "in-flight metadata cancellation fails the request");
         signal.join();
-        waitFor([&] { return failed.load(); }, "in-flight cancellation retires the unsafe file transport");
-        fs.stop(); fs.start(connect);
+        waitFor([&] { return reconnecting.load(); }, "in-flight cancellation retires the unsafe file transport");
         waitFor([&] { return fs.sftpReady(); }, "file channel reconnects after retirement");
         std::string content; bool truncated = false;
         check(fs.readFileSync("/small.txt", 1024, content, truncated, error) && content == "still-connected",

@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 import unicodedata
+import weakref
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()*+][0-9A-Za-z]")
 
@@ -36,6 +37,8 @@ class LocalHandle(paramiko.SFTPHandle):
 
     def read(self, offset, length):
         try:
+            if os.path.basename(self.fobj.name) == "reconnect-download.bin":
+                time.sleep(0.006)
             self.fobj.seek(offset)
             return self.fobj.read(length)
         except OSError as exc:
@@ -469,6 +472,15 @@ class TestSSHServer(paramiko.ServerInterface):
         if isinstance(command, bytes):
             command = command.decode("utf-8", "replace")
         try:
+            if command == "RSHELL_TEST_RECONNECT_COMMAND":
+                with open(os.path.join(self.root, "command-count.txt"), "a", encoding="ascii") as count:
+                    count.write("issued\n")
+                deadline = time.monotonic() + 10
+                while channel.transport.is_active() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                if not channel.closed:
+                    channel.send_exit_status(0)
+                return
             proc = subprocess.run(
                 command, shell=True, cwd=self.root, capture_output=True, timeout=120
             )
@@ -517,6 +529,7 @@ def start_server(
     password="testpass",
     host_key_path=None,
     strict_kex=True,
+    outage_file=None,
 ):
     """启动服务器线程，返回 (host, port, stop_event, thread)。port=0 表示随机端口。"""
     os.makedirs(root, exist_ok=True)
@@ -533,19 +546,33 @@ def start_server(
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((host, port))
     sock.listen(16)
-    sock.settimeout(0.5)
+    sock.settimeout(0.05 if outage_file else 0.5)
     actual_port = sock.getsockname()[1]
 
     stop = threading.Event()
 
     def accept_loop():
+        clients = weakref.WeakSet()
         while not stop.is_set():
+            unavailable = outage_file and os.path.exists(outage_file)
+            if unavailable:
+                for active in list(clients):
+                    try:
+                        active.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                clients.clear()
             try:
                 client, _ = sock.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
+            if unavailable:
+                client.close()
+                continue
+            if outage_file:
+                clients.add(client)
             client.settimeout(None)  # accept 出的连接会继承监听 socket 的 0.5s 超时
             threading.Thread(
                 target=_handle_client,

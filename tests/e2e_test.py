@@ -277,6 +277,20 @@ def rm_dry_run():
     check(remote("upload", "hello.txt").is_file(), "--dry-run 不应真正删除")
 
 @test
+def chmod_dry_run():
+    # 八进制模式文本：原来靠 ostream 的 std::oct，现在是自己写的，逐档核对
+    before = remote("upload", "second.txt").stat().st_mode & 0o7777
+    _proc, out, _err = run_cli("-n", "chmod", "640", "/upload/second.txt")
+    check("将设置 /upload/second.txt -> 0640" in out, "chmod --dry-run 应打印八进制模式", out)
+    _proc, out2, _err2 = run_cli("-n", "chmod", "755", "/upload/second.txt")
+    check("-> 0755" in out2, "chmod 755 的八进制文本", out2)
+    _proc, out3, _err3 = run_cli("-n", "chmod", "0", "/upload/second.txt")
+    check("-> 00" in out3, "模式 0 应打印 00（和原来的 std::oct 一样）", out3)
+    after = remote("upload", "second.txt").stat().st_mode & 0o7777
+    check(before == after, "--dry-run 不应改动文件权限", f"{before:o} -> {after:o}")
+
+
+@test
 def chmod_and_list_mode():
     run_cli("chmod", "444", "/upload/second.txt")
     _proc, out, _err = run_cli("ls", "-l", "/upload/second.txt")

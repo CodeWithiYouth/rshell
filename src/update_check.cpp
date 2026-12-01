@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "ai_json.h"
+#include "http_win.h"
+#include "util.h"
 #include "version_compare.h"
 
 #ifndef RSHELL_VERSION
@@ -34,13 +36,6 @@ bool validDigest(const std::string& value) {
     });
 }
 
-std::string lowercase(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return value;
-}
-
 bool validTag(const std::string& tag) {
     return !tag.empty() && tag.size() <= 80 &&
         std::all_of(tag.begin(), tag.end(), [](unsigned char c) {
@@ -54,36 +49,17 @@ std::string digestFromNotes(const std::string& body) {
         const std::size_t end = body.find('\n', pos);
         const std::string line = body.substr(pos, end == std::string::npos ? end : end - pos);
         if (line.size() >= 65 && validDigest(line.substr(0, 64))) {
-            std::size_t name = line.find_first_not_of(" \t*", 64);
+            std::size_t name = findFirstNotOf(line, " \t*", 64);
             if (name != std::string::npos && line.substr(name).find("rshell-gui.exe") == 0) {
                 std::string suffix = line.substr(name + 14);
-                if (suffix.find_first_not_of(" \t\r") == std::string::npos)
-                    return lowercase(line.substr(0, 64));
+                if (findFirstNotOf(suffix, " \t\r") == std::string::npos)
+                    return toLower(line.substr(0, 64));
             }
         }
         if (end == std::string::npos) break;
         pos = end + 1;
     }
     return {};
-}
-
-struct HandleCloser {
-    HINTERNET handle = nullptr;
-    ~HandleCloser() {
-        if (handle) WinHttpCloseHandle(handle);
-    }
-};
-
-std::string readAll(HINTERNET request, std::size_t limit) {
-    std::string out;
-    char buffer[4096];
-    for (;;) {
-        DWORD read = 0;
-        if (!WinHttpReadData(request, buffer, sizeof(buffer), &read) || read == 0) break;
-        if (out.size() < limit) out.append(buffer, read);
-        if (out.size() >= limit) break;
-    }
-    return out;
 }
 
 }  // namespace
@@ -98,36 +74,29 @@ ReleaseInfo parseReleaseInfo(const std::string& body, const std::string& current
         info.error = "返回内容不是合法 JSON";
         return info;
     }
-    const auto field = [&json](const char* key) {
-        const ai::Json* value = json.find(key);
-        return value && value->isString() ? value->asString() : std::string();
-    };
-    info.tag = field("tag_name");
-    info.url = field("html_url");
-    info.name = field("name");
-    const std::string fullNotes = field("body");
+    info.tag = json.optStringOr("tag_name");
+    info.url = json.optStringOr("html_url");
+    info.name = json.optStringOr("name");
+    const std::string fullNotes = json.optStringOr("body");
     info.body = fullNotes.size() > 4096 ? fullNotes.substr(0, 4096) + "\n…" : fullNotes;
     if (!validTag(info.tag)) { info.error = "返回的版本号无效"; return info; }
     const std::string officialPage = "https://github.com/CodeWithiYouth/rshell/releases/tag/" + info.tag;
     if (info.url != officialPage) info.url = officialPage;
     const std::string expected = "https://github.com/CodeWithiYouth/rshell/releases/download/" +
                                  info.tag + "/rshell-gui.exe";
-    const ai::Json* assets = json.find("assets");
-    if (assets && assets->isArray()) {
-        for (const auto& asset : assets->items()) {
-            const ai::Json* name = asset.find("name");
-            const ai::Json* url = asset.find("browser_download_url");
-            if (!name || name->asString() != "rshell-gui.exe" || !url || url->asString() != expected)
+    if (const std::vector<ai::Json>* assets = json.optArray("assets")) {
+        for (const ai::Json& asset : *assets) {
+            if (asset.optStringOr("name") != "rshell-gui.exe" ||
+                asset.optStringOr("browser_download_url") != expected)
                 continue;
-            const ai::Json* size = asset.find("size");
-            const double number = size ? size->asNumber() : 0;
+            const double number = asset.optNumber("size");
             if (number < 1024 || number > static_cast<double>(kMaxAsset) ||
                 number != static_cast<unsigned long long>(number)) continue;
             info.downloadUrl = expected;
             info.assetSize = static_cast<unsigned long long>(number);
-            const ai::Json* digest = asset.find("digest");
-            if (digest && digest->isString() && digest->asString().rfind("sha256:", 0) == 0)
-                info.sha256 = lowercase(digest->asString().substr(7));
+            if (const std::string* digest = asset.optString("digest");
+                digest && digest->rfind("sha256:", 0) == 0)
+                info.sha256 = toLower(digest->substr(7));
             if (!validDigest(info.sha256)) info.sha256 = digestFromNotes(fullNotes);
             break;
         }
@@ -139,65 +108,31 @@ ReleaseInfo parseReleaseInfo(const std::string& body, const std::string& current
 
 ReleaseInfo fetchLatestRelease(const std::string& currentVersion, int timeoutMs) {
     ReleaseInfo info;
-    HandleCloser session;
-    session.handle = WinHttpOpen(L"rshell-gui/" L"" RSHELL_VERSION,
-                                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session.handle) {
-        // Win7 没有 AUTOMATIC_PROXY：退回系统默认代理设置
-        session.handle = WinHttpOpen(L"rshell-gui/" L"" RSHELL_VERSION,
-                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    }
-    if (!session.handle) {
-        info.error = "无法初始化 HTTP 会话";
-        return info;
-    }
-    WinHttpSetTimeouts(session.handle, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-
-    HandleCloser connect;
-    connect.handle = WinHttpConnect(session.handle, kApiHost, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!connect.handle) {
-        info.error = "无法连接 api.github.com";
-        return info;
-    }
-
-    HandleCloser request;
-    request.handle = WinHttpOpenRequest(connect.handle, L"GET", kApiPath, nullptr,
-                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                        WINHTTP_FLAG_SECURE);
-    if (!request.handle) {
-        info.error = "无法创建 HTTP 请求";
-        return info;
-    }
+    net::Request request;
+    request.userAgent = L"rshell-gui/" L"" RSHELL_VERSION;
+    request.host = kApiHost;
+    request.path = kApiPath;
     // GitHub API 要求带 User-Agent；Accept 固定版本，避免以后默认格式变化
-    const wchar_t* headers = L"User-Agent: rshell-gui\r\nAccept: application/vnd.github+json\r\n";
-    if (!WinHttpSendRequest(request.handle, headers, static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA,
-                            0, 0, 0) ||
-        !WinHttpReceiveResponse(request.handle, nullptr)) {
-        info.error = "请求 GitHub 失败（网络或代理）";
-        return info;
-    }
+    request.headers = L"User-Agent: rshell-gui\r\nAccept: application/vnd.github+json\r\n";
+    request.timeoutMs = timeoutMs;
+    request.maxBodyBytes = 256 * 1024;
+    request.connectError = "无法连接 api.github.com";
+    request.sendError = "请求 GitHub 失败（网络或代理）";
 
-    DWORD status = 0;
-    DWORD size = sizeof(status);
-    if (!WinHttpQueryHeaders(request.handle,
-                             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) {
-        info.error = "无法读取 HTTP 状态码";
+    const net::Response response = net::send(request);
+    if (!response.ok) {
+        info.error = response.error;
         return info;
     }
-    if (status == 404) {
+    if (response.status == 404) {
         info.error = "仓库还没有发布任何版本";
         return info;
     }
-    if (status != 200) {
-        info.error = "GitHub 返回 HTTP " + std::to_string(status);
+    if (response.status != 200) {
+        info.error = "GitHub 返回 HTTP " + std::to_string(response.status);
         return info;
     }
-
-    const std::string body = readAll(request.handle, 256 * 1024);
-    return parseReleaseInfo(body, currentVersion);
+    return parseReleaseInfo(response.body, currentVersion);
 }
 
 namespace {
@@ -213,10 +148,7 @@ bool hashMatches(const std::vector<unsigned char>& data, const std::string& expe
         if (BCryptCreateHash(algorithm, &hash, object.data(), objectSize, nullptr, 0, 0) >= 0 &&
             BCryptHashData(hash, const_cast<PUCHAR>(data.data()), static_cast<ULONG>(data.size()), 0) >= 0 &&
             BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0) >= 0) {
-            static const char hex[] = "0123456789abcdef";
-            std::string actual;
-            for (unsigned char byte : digest) { actual += hex[byte >> 4]; actual += hex[byte & 15]; }
-            ok = actual == lowercase(expected);
+            ok = hexEncode(digest.data(), digest.size()) == toLower(expected);
         }
         if (hash) BCryptDestroyHash(hash);
     }
@@ -241,7 +173,7 @@ bool isWindowsX64Exe(const std::vector<unsigned char>& data) {
 }
 
 std::wstring parentPath(const std::wstring& path) {
-    const std::size_t slash = path.find_last_of(L"\\/");
+    const std::size_t slash = findLastOfW(path, L"\\/");
     return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
 }
 
@@ -261,32 +193,27 @@ UpdateDownload downloadRelease(const ReleaseInfo& release, const std::wstring& e
         result.error = "发布版本缺少可验证的桌面版附件或 SHA-256，请使用 GitHub 页面下载";
         return result;
     }
-    HandleCloser session;
-    session.handle = WinHttpOpen(L"rshell-gui/" L"" RSHELL_VERSION, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session.handle)
-        session.handle = WinHttpOpen(L"rshell-gui/" L"" RSHELL_VERSION, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session.handle) { result.error = "无法初始化下载"; return result; }
-    WinHttpSetTimeouts(session.handle, 15000, 15000, 30000, 30000);
-    HandleCloser connection;
-    connection.handle = WinHttpConnect(session.handle, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!connection.handle) { result.error = "无法连接 GitHub"; return result; }
+    // 下载比读 JSON 慢得多：连接 15 秒，发送/读取各 30 秒
+    net::Handle session(net::openSession(L"rshell-gui/" L"" RSHELL_VERSION, 15000, 15000, 30000,
+                                         30000));
+    if (!session) { result.error = "无法初始化下载"; return result; }
+    net::Handle connection(
+        WinHttpConnect(session.get(), L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
+    if (!connection) { result.error = "无法连接 GitHub"; return result; }
     const std::string path = "/CodeWithiYouth/rshell/releases/download/" + release.tag + "/rshell-gui.exe";
-    const std::wstring widePath(path.begin(), path.end());
-    HandleCloser request;
-    request.handle = WinHttpOpenRequest(connection.handle, L"GET", widePath.c_str(), nullptr,
-                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (!request.handle) { result.error = "无法创建下载请求"; return result; }
+    const std::wstring widePath = toWide(path);
+    net::Handle request(WinHttpOpenRequest(connection.get(), L"GET", widePath.c_str(), nullptr,
+                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                           WINHTTP_FLAG_SECURE));
+    if (!request) { result.error = "无法创建下载请求"; return result; }
     DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    if (!WinHttpSetOption(request.handle, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)) ||
-        !WinHttpSendRequest(request.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request.handle, nullptr)) {
+    if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)) ||
+        !WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr)) {
         result.error = "下载失败，请检查网络或代理"; return result;
     }
-    DWORD status = 0, size = sizeof(status);
-    if (!WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) || status != 200) {
+    const DWORD status = net::queryStatus(request.get());  // 读不到就当 0，下面的判断会拦下
+    if (status != 200) {
         result.error = "下载服务器返回 HTTP " + std::to_string(status); return result;
     }
     std::vector<unsigned char> bytes;
@@ -294,7 +221,7 @@ UpdateDownload downloadRelease(const ReleaseInfo& release, const std::wstring& e
     unsigned char buffer[32768];
     for (;;) {
         DWORD got = 0;
-        if (!WinHttpReadData(request.handle, buffer, sizeof(buffer), &got)) {
+        if (!WinHttpReadData(request.get(), buffer, sizeof(buffer), &got)) {
             result.error = "下载中断"; return result;
         }
         if (!got) break;

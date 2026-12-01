@@ -18,6 +18,8 @@
 #include <unistd.h>
 #endif
 
+#include "util.h"
+
 namespace rshell {
 
 namespace {
@@ -64,25 +66,6 @@ bool recvAll(Socket sock, char* data, std::size_t length) {
         got += static_cast<std::size_t>(n);
     }
     return true;
-}
-
-std::string base64(const std::string& text) {
-    static const char* table =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    int value = 0;
-    int bits = -6;
-    for (const unsigned char c : text) {
-        value = (value << 8) + c;
-        bits += 8;
-        while (bits >= 0) {
-            out += table[(value >> bits) & 0x3F];
-            bits -= 6;
-        }
-    }
-    if (bits > -6) out += table[((value << 8) >> (bits + 8)) & 0x3F];
-    while (out.size() % 4) out += '=';
-    return out;
 }
 
 // 非阻塞 connect + select 超时，和直连路径保持一致
@@ -288,7 +271,7 @@ bool httpConnectHandshake(Socket sock, const ProxyConfig& proxy, const std::stri
     std::string request = "CONNECT " + host + ":" + std::to_string(port) +
                           " HTTP/1.1\r\nHost: " + host + ":" + std::to_string(port) + "\r\n";
     if (!proxy.user.empty()) {
-        request += "Proxy-Authorization: Basic " + base64(proxy.user + ":" + proxy.password) +
+        request += "Proxy-Authorization: Basic " + base64Encode(proxy.user + ":" + proxy.password) +
                    "\r\n";
     }
     request += "\r\n";
@@ -331,12 +314,12 @@ bool parseProxyUrl(const std::string& text, ProxyConfig& out, std::string& error
     out = ProxyConfig();
     std::string rest = text;
     // 去掉首尾空白
-    const auto first = rest.find_first_not_of(" \t\r\n");
+    const auto first = findFirstNotOf(rest, " \t\r\n");
     if (first == std::string::npos) {
         return true;  // 空串 = 不使用代理
     }
     rest = rest.substr(first);
-    const auto last = rest.find_last_not_of(" \t\r\n");
+    const auto last = findLastNotOf(rest, " \t\r\n");
     rest = rest.substr(0, last + 1);
 
     if (rest.rfind("socks5://", 0) == 0 || rest.rfind("socks5h://", 0) == 0) {

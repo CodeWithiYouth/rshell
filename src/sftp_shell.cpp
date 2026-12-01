@@ -3,10 +3,10 @@
 
 #include <cctype>
 #include <cstdlib>
-#include <iostream>
 #include <string>
 #include <vector>
 
+#include "console_io.h"
 #include "sftp_client.h"
 #include "config.h"
 #include "util.h"
@@ -39,16 +39,16 @@ std::string resolveLocal(const std::string& cwd, const std::string& path) {
 
 void printEntry(const SftpEntry& entry, bool longFormat) {
     if (longFormat) {
-        std::cout << formatMode(entry.mode) << " " << formatTimestamp(entry.mtime) << " "
-                  << entry.size << "\t" << entry.name << "\n";
+        consoleWriteLine(formatMode(entry.mode) + " " + formatTimestamp(entry.mtime) + " " +
+                         std::to_string(entry.size) + "\t" + entry.name);
     } else {
-        std::cout << entry.name << "\n";
+        consoleWriteLine(entry.name);
     }
 }
 
 void printHelp() {
-    std::cout
-        << "可用命令：\n"
+    consoleWrite(
+        "可用命令：\n"
            "  ls [-l] [路径]          列出远端目录\n"
            "  cd <路径>               切换远端目录（支持 ~ 和 ..）\n"
            "  pwd                     显示远端当前目录\n"
@@ -63,7 +63,7 @@ void printHelp() {
            "  lcd <路径>              切换本地目录\n"
            "  lpwd                    显示本地当前目录\n"
            "  help                    显示本帮助\n"
-           "  exit / quit             退出\n";
+           "  exit / quit             退出\n");
 }
 
 // 按空白切分，支持双引号包裹带空格的参数
@@ -96,9 +96,8 @@ int runSftpShell(SftpClient& sftp, const std::string& hostLabel) {
     std::string remoteCwd = home.empty() ? "/" : home;
     std::string localCwd = pathToUtf8(fs::current_path());
 
-    std::cout << "rshell sftp - " << hostLabel << "\n"
-              << "远端目录：" << remoteCwd << "\n"
-              << "输入 help 查看命令，exit 退出。\n";
+    consoleWriteLine("rshell sftp - " + hostLabel + "\n远端目录：" + remoteCwd +
+                     "\n输入 help 查看命令，exit 退出。");
 
     for (;;) {
         std::string line;
@@ -119,9 +118,9 @@ int runSftpShell(SftpClient& sftp, const std::string& hostLabel) {
             } else if (cmd == "help" || cmd == "?") {
                 printHelp();
             } else if (cmd == "pwd") {
-                std::cout << remoteCwd << "\n";
+                consoleWriteLine(remoteCwd);
             } else if (cmd == "lpwd") {
-                std::cout << localCwd << "\n";
+                consoleWriteLine(localCwd);
             } else if (cmd == "cd") {
                 if (args.empty()) {
                     remoteCwd = home.empty() ? "/" : home;
@@ -147,7 +146,7 @@ int runSftpShell(SftpClient& sftp, const std::string& hostLabel) {
                 std::error_code ec;
                 fs::directory_iterator it(utf8ToPath(dir), ec);
                 if (ec) throw Error("无法读取本地目录：" + dir + "（" + ec.message() + "）");
-                for (const auto& item : it) std::cout << pathToUtf8(item.path().filename()) << "\n";
+                for (const auto& item : it) consoleWriteLine(pathToUtf8(item.path().filename()));
             } else if (cmd == "ls") {
                 bool longFormat = false;
                 std::vector<std::string> paths;
@@ -164,7 +163,7 @@ int runSftpShell(SftpClient& sftp, const std::string& hostLabel) {
                 for (const std::string& raw : paths) {
                     std::string target = resolveRemote(remoteCwd, raw);
                     std::vector<SftpEntry> entries = sftp.listTarget(target);
-                    if (paths.size() > 1) std::cout << target << ":\n";
+                    if (paths.size() > 1) consoleWriteLine(target + ":");
                     for (const SftpEntry& entry : entries) printEntry(entry, longFormat);
                 }
             } else if (cmd == "mkdir") {
@@ -208,7 +207,7 @@ int runSftpShell(SftpClient& sftp, const std::string& hostLabel) {
                 const bool multiple = entries.size() > 1;
                 for (const SftpEntry& entry : entries) {
                     if (entry.isDir()) {
-                        std::cerr << yellow("跳过目录：" + entry.path) << "\n";
+                        consoleErrorLine(yellow("跳过目录：" + entry.path));
                         continue;
                     }
                     std::error_code ec;
@@ -218,11 +217,11 @@ int runSftpShell(SftpClient& sftp, const std::string& hostLabel) {
                     sftp.download(entry.path, pathToUtf8(out), options);
                 }
             } else {
-                std::cerr << red("未知命令：" + tokens[0]) << "\n";
+                consoleErrorLine(red("未知命令：" + tokens[0]));
                 printHelp();
             }
         } catch (const Error& ex) {
-            std::cerr << red(std::string("错误：") + ex.what()) << "\n";
+            consoleErrorLine(red(std::string("错误：") + ex.what()));
         }
     }
     return 0;

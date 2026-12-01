@@ -7,8 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
-#include <fstream>
-#include <random>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -16,12 +14,16 @@
 
 #include "ai_agent.h"
 #include "ai_client.h"
+#include "ai_perf.h"
 #include "ai_session.h"
 #include "ai_settings.h"
 #include "ai_ssh_backend.h"
 #include "ai_tools.h"
 #include "remote_fs.h"
+#include "secret.h"
 #include "ui_animation.h"
+#include "ui_gdi.h"
+#include "ui_fonts.h"
 #include "ui_theme.h"
 #include "util.h"
 #include "vault.h"
@@ -36,17 +38,6 @@ namespace rshell::ai {
 namespace {
 
 constexpr wchar_t kAiClass[] = L"RshellAiTab";
-
-// 按比例放大字体：面板正文比主界面大一号，长文更好读
-HFONT createScaledFont(HFONT base, double scale, int weight) {
-    if (!base) return nullptr;
-    LOGFONTW lf{};
-    if (!GetObjectW(base, sizeof(lf), &lf)) return nullptr;
-    lf.lfHeight = static_cast<LONG>(lf.lfHeight * scale);
-    if (weight > 0) lf.lfWeight = weight;
-    lf.lfQuality = CLEARTYPE_QUALITY;
-    return CreateFontIndirectW(&lf);
-}
 
 constexpr UINT kAiFlushMessage = WM_APP + 62;
 constexpr UINT kAiModelsMessage = WM_APP + 63;
@@ -92,54 +83,14 @@ LRESULT CALLBACK settingsControlProc(HWND hwnd, UINT message, WPARAM wp, LPARAM 
     return DefSubclassProc(hwnd, message, wp, lp);
 }
 
-// RSHELL_AI_PERF=1 时把流式节奏写进 ~/.rshell/ai-perf.log：
-// 每次收到多少字、距上次多久、每一帧画了多久。用来区分「网络一段一段给」
-// 和「界面画得慢」，只写界面线程，不需要加锁。
-std::mutex& perfMutex() {
-    static std::mutex mutex;
-    return mutex;
-}
-
-std::string nowStamp();  // 定义在下面
-
-bool perfEnabled() {
-    static const bool enabled = std::getenv("RSHELL_AI_PERF") != nullptr;
-    return enabled;
-}
-
-// 真正写文件：调用方已经持有 perfMutex()
-void perfWrite(const std::string& line) {
-    std::ofstream out(utf8ToPath(homeDirectory() + "/.rshell/ai-perf.log"),
-                      std::ios::binary | std::ios::app);
-    if (!out) return;
-    out << line << "\n";
-}
-
-void perfLog(const std::string& line) {
-    if (!perfEnabled()) return;
-    std::lock_guard<std::mutex> lock(perfMutex());
-    perfWrite(line);
-}
-
 // SSE 每个增量到达的时刻（工作线程调用），用来区分「上游攒批」和「界面慢」
 void perfLogDelta(std::size_t chars) {
     if (!perfEnabled()) return;
-    std::lock_guard<std::mutex> lock(perfMutex());
     static ULONGLONG lastTick = 0;
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG gap = lastTick ? (now - lastTick) : 0;
     lastTick = now;
-    perfWrite(nowStamp() + " delta chars=" + std::to_string(chars) + " gap=" +
-              std::to_string(gap) + "ms");
-}
-
-std::string nowStamp() {
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
-    char buffer[32]{};
-    std::snprintf(buffer, sizeof(buffer), "%02d:%02d:%03d", st.wMinute, st.wSecond,
-                  st.wMilliseconds);
-    return buffer;
+    perfAppend("delta chars=" + std::to_string(chars) + " gap=" + std::to_string(gap) + "ms");
 }
 
 struct ModelFetchPayload {
@@ -155,21 +106,7 @@ struct SessionReadPayload {
 };
 
 // 每个对话一个稳定的会话 ID（OpenCode Go 用来做路由与提示缓存）
-std::string makeSessionId() {
-    std::random_device device;
-    std::mt19937_64 generator(device());
-    static const char* hex = "0123456789abcdef";
-    std::string out;
-    out.reserve(32);
-    for (int i = 0; i < 4; ++i) {
-        std::uint64_t value = generator();
-        for (int j = 0; j < 16; ++j) {
-            out += hex[value & 0xF];
-            value >>= 4;
-        }
-    }
-    return out;
-}
+std::string makeSessionId() { return randomHex(16); }  // 16 字节 = 32 个十六进制字符
 
 ApiConfig makeApiConfig(const AiSettings& settings, const std::string& key,
                         const std::string& sessionId) {
@@ -181,27 +118,6 @@ ApiConfig makeApiConfig(const AiSettings& settings, const std::string& key,
     // 只有 OpenCode Go 需要这个头；其它服务商发了也不会被接受方理解
     if (config.baseUrl.find("opencode.ai") != std::string::npos) config.sessionId = sessionId;
     return config;
-}
-
-std::wstring toWideText(const std::string& text) {
-    if (text.empty()) return std::wstring();
-    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                           nullptr, 0);
-    if (length <= 0) return std::wstring();
-    std::wstring out(static_cast<std::size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), length);
-    return out;
-}
-
-std::string toUtf8Text(const std::wstring& text) {
-    if (text.empty()) return std::string();
-    const int length = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                           nullptr, 0, nullptr, nullptr);
-    if (length <= 0) return std::string();
-    std::string out(static_cast<std::size_t>(length), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), length,
-                        nullptr, nullptr);
-    return out;
 }
 
 // ---------------------------------------------------------------- 远端会话存储
@@ -217,40 +133,20 @@ std::string firstLineOf(const std::string& text) {
 
 // 历史列表里的一行：标题 · 6 条 · 10-30 14:12 · #标签
 std::wstring sessionEntryLabel(const StoredSession& entry) {
-    std::wstring label = toWideText(entry.record.title.empty() ? "未命名对话" : entry.record.title);
+    std::wstring label = toWide(entry.record.title.empty() ? "未命名对话" : entry.record.title);
     if (entry.summaryAvailable)
         label += L"  ·  " + std::to_wstring(entry.messageCount) + L" 条";
     const std::int64_t stamp =
         entry.record.updated > 0 ? entry.record.updated : sessionStampFromName(entry.file);
     const std::string when = sessionStampText(stamp);
-    if (!when.empty()) label += L"  ·  " + toWideText(when);
-    for (const std::string& tag : entry.record.tags) label += L"  #" + toWideText(tag);
+    if (!when.empty()) label += L"  ·  " + toWide(when);
+    for (const std::string& tag : entry.record.tags) label += L"  #" + toWide(tag);
     return label;
 }
 
-int textWidthOf(HDC dc, const std::wstring& text, HFONT font) {    if (text.empty() || !font) return 0;
-    HGDIOBJ old = SelectObject(dc, font);
-    SIZE size{};
-    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
-    SelectObject(dc, old);
-    return size.cx;
-}
-
-void fillRect(HDC dc, const RECT& rc, std::uint32_t color) {
-    HBRUSH brush = CreateSolidBrush(toColorRef(color));
-    FillRect(dc, &rc, brush);
-    DeleteObject(brush);
-}
-
-void drawText(HDC dc, const std::wstring& text, RECT rc, std::uint32_t color, HFONT font,
-              UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE) {
-    if (text.empty() || !font) return;
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, toColorRef(color));
-    HGDIOBJ old = SelectObject(dc, font);
-    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rc, flags | DT_NOPREFIX);
-    SelectObject(dc, old);
-}
+// 填充与文字绘制在 ui_gdi.cpp，与主窗口、AI 面板同一份实现
+using rshell::ui::drawText;
+using rshell::ui::fillRect;
 
 // 把工具调用路由到目标主机的 RemoteFs：默认是本轮锁定的那台，
 // 模型也可以给 host 参数指定别的已打开会话（例如 us-vps）。
@@ -318,7 +214,8 @@ public:
             error = why;
             return false;
         }
-        return static_cast<RemoteFs*>(fs)->mkdirSync(path, error);
+        SshToolBackend backend(*static_cast<RemoteFs*>(fs));
+        return backend.makeDir(path, error);
     }
 
 private:
@@ -339,6 +236,23 @@ private:
         return result;
     }
 };
+
+const AiHostInfo* findToolHost(const std::vector<AiHostInfo>& hosts, std::uintptr_t id,
+                              const std::string& name, std::string& error) {
+    std::string available;
+    for (const auto& entry : hosts) {
+        const std::string label = toUtf8(entry.label);
+        if (name.empty() ? entry.id == id : label == name) {
+            if (!entry.backend) error = "会话「" + label + "」还没有建立文件连接";
+            return entry.backend ? &entry : nullptr;
+        }
+        if (!available.empty()) available += "、";
+        available += label;
+    }
+    if (!name.empty())
+        error = "没有名为「" + name + "」的会话。可用：" + (available.empty() ? "（无）" : available);
+    return nullptr;
+}
 // 工作线程等待界面点击审批
 struct ApprovalSlot {
     std::mutex mutex;
@@ -352,11 +266,7 @@ struct ApprovalSlot {
 // ---------------------------------------------------------------- 实现
 
 struct AiTab::Impl {
-    explicit Impl(AiTab* owner) : registry(backend), agent(client, registry) {
-        backend.resolve = [owner](const std::string& host, std::string& error) {
-        return owner->backendForName(host, error);
-    };
-    }
+    Impl() : registry(backend), agent(client, registry) {}
 
     RoutedBackend backend;
     ToolRegistry registry;
@@ -413,14 +323,14 @@ struct AiTab::Impl {
     RECT dirty{};              // 待重绘区域（客户区坐标）
     bool dirtyFull = true;     // 整块都要重画（结构变化/尺寸变化/首次）
     int lastPaintMs = 0;       // 上一帧耗时，用来决定下一帧间隔
-    // 平滑展示：收到的字先进这里，每帧吐一小片，避免一秒一次的整段蹦出
+
+    // 展示缓冲：网络成批到达，界面按帧摊开，肉眼看到的才是连续长字
     std::wstring revealBuffer;
+    bool pendingFinish = false;   // 一轮已结束，但积压还没按帧吐完
+    bool pendingFinishOk = true;
 
     // 双缓冲：直接画到窗口 DC 会先刷底色再描字，流式时肉眼可见闪烁
-    HDC backDc = nullptr;
-    HBITMAP backBmp = nullptr;
-    int backW = 0;
-    int backH = 0;
+    rshell::ui::BackBuffer backBuffer;  // 双缓冲（ui_gdi.h）
 
     AiSettings settings;
     std::string apiKey;
@@ -491,9 +401,8 @@ AiTab* AiTab::create(HWND parent, AiTabContext context) {
     }
 
     auto* tab = new AiTab();
-    tab->parent_ = parent;
     tab->context_ = std::move(context);
-    tab->impl_ = std::make_unique<Impl>(tab);
+    tab->impl_ = std::make_unique<Impl>();
 
     tab->window_ = CreateWindowExW(0, kAiClass, L"AI", WS_CHILD | WS_CLIPCHILDREN,
                                    0, 0, 100, 100, parent, nullptr,
@@ -530,9 +439,9 @@ void AiTab::destroy(AiTab* tab) {
 
 void AiTab::initialize(HWND) {
     // 正文比主界面 UI 字号大一号：AI 面板是拿来读长文的，13px 在深色底上容易糊成一片
-    bodyFont_ = createScaledFont(context_.uiFont, 1.10, FW_NORMAL);
-    boldFont_ = createScaledFont(context_.boldFont ? context_.boldFont : context_.uiFont, 1.10,
-                                 FW_SEMIBOLD);
+    bodyFont_ = rshell::ui::cloneFont(context_.uiFont, 1.10, FW_NORMAL);
+    boldFont_ = rshell::ui::cloneFont(context_.boldFont ? context_.boldFont : context_.uiFont,
+                                      1.10, FW_SEMIBOLD);
     PanelFonts fonts;
     fonts.ui = bodyFont_ ? bodyFont_ : context_.uiFont;
     fonts.bold = boldFont_ ? boldFont_ : context_.boldFont;
@@ -556,6 +465,7 @@ void AiTab::initialize(HWND) {
         panel_.clear();
         impl_->assistantIndex = static_cast<std::size_t>(-1);
         impl_->revealBuffer.clear();
+        impl_->pendingFinish = false;
         {
             // 「新建」= 开一段新对话：清面板与上下文，标题/标签/文件名重置，
             // 但保留 autoLoadHost，否则刚放下的这段会被「自动接上」立刻载回来；
@@ -609,22 +519,22 @@ void AiTab::initialize(HWND) {
             impl_->sessionTags = tags;
             return true;
         });    impl_->client.setConfig(makeApiConfig(impl_->settings, std::string(), impl_->sessionId));
-    panel_.setModelName(toWideText(impl_->settings.model));
+    panel_.setModelName(toWide(impl_->settings.model));
 
     // Agent 的流式回调 → 界面线程事件
     AgentCallbacks callbacks;
     callbacks.onText = [this](const std::string& chunk) {
         if (chunk.empty()) return;
         perfLogDelta(chunk.size());
-        postEvent(EventKind::Text, toWideText(chunk));
+        postEvent(EventKind::Text, toWide(chunk));
     };
     callbacks.onReasoning = [this](const std::string& chunk) {
-        if (!chunk.empty()) postEvent(EventKind::Reasoning, toWideText(chunk));
+        if (!chunk.empty()) postEvent(EventKind::Reasoning, toWide(chunk));
     };
     callbacks.onToolFinish = [this](const ToolRecord& record) {
         // title=摘要，meta=短标记，body=完整说明（展开时看）
-        postEvent(EventKind::Tool, toWideText(record.summary), toWideText(record.display),
-                  toWideText(record.brief), record.ok && !record.denied);
+        postEvent(EventKind::Tool, toWide(record.summary), toWide(record.display),
+                  toWide(record.brief), record.ok && !record.denied);
     };
     impl_->agent.setCallbacks(std::move(callbacks));
 
@@ -718,7 +628,7 @@ void AiTab::updateVisualActivity() {
     const HWND owner = window_;
     drainPendingStream();
     if (!IsWindow(owner) || GetWindowLongPtrW(owner, GWLP_USERDATA) != reinterpret_cast<LONG_PTR>(this)) return;
-    revealAll();
+    revealAll();  // 收起期间的积压一次追平，不重播看不见的帧
     impl_->dirtyFull = true;
     if (impl_->visualActive) {
         // A resumed panel catches up once instead of replaying invisible frames.
@@ -767,6 +677,7 @@ void AiTab::resetStreamForTest() {
     panel_.clear();
     impl_->assistantIndex = static_cast<std::size_t>(-1);
     impl_->revealBuffer.clear();
+    impl_->pendingFinish = false;
 }
 void AiTab::waitSessionReadForTest() {
     if (impl_->loader.joinable()) impl_->loader.join();
@@ -922,35 +833,15 @@ std::wstring AiTab::currentHostLabel() const { return hostLabelById(activeHostId
 
 void* AiTab::currentBackend() const { return hostBackendById(activeHostId()); }
 
-// 一轮对话内使用发问时锁定的主机，避免中途切标签把命令打到别的机器上
-void* AiTab::turnBackend() const {
-    if (turnHostId != 0) return hostBackendById(turnHostId);  // 目标标签关了就返回空
-    return currentBackend();
-}
-
 // 工具里的 host 参数：空 = 当前/本轮锁定的主机；否则按会话名找（模型看到的就是这个名字）
 void* AiTab::backendForName(const std::string& host, std::string& error) const {
-    if (host.empty()) return turnBackend();
     if (!context_.hosts) {
         error = "当前没有可用的会话";
         return nullptr;
     }
     const auto hosts = context_.hosts();
-    std::string available;
-    for (const auto& entry : hosts) {
-        const std::string label = toUtf8Text(entry.label);
-        if (label == host) {
-            if (!entry.backend) {
-                error = "会话「" + host + "」还没有建立文件连接，先在它的标签里连上";
-                return nullptr;
-            }
-            return entry.backend;
-        }
-        if (!available.empty()) available += "、";
-        available += label;
-    }
-    error = "没有名为「" + host + "」的会话。可用：" + (available.empty() ? "（无）" : available);
-    return nullptr;
+    const auto* entry = findToolHost(hosts, turnHostId ? turnHostId : activeHostId(), host, error);
+    return entry ? entry->backend : nullptr;
 }
 // ---------------------------------------------------------------- 发送 / 取消
 
@@ -990,7 +881,7 @@ void AiTab::updateWelcome() {
 // 否则它遇到别的标签只会想从当前主机 ssh 过去。
 std::string AiTab::buildSystemPrompt() {
     std::string prompt = defaultSystemPrompt();
-    prompt += "\n当前目标主机：" + toUtf8Text(currentHostLabel());
+    prompt += "\n当前目标主机：" + toUtf8(currentHostLabel());
     if (impl_->settings.autoApprove) {
         prompt +=
             "\n审批模式：自动审批。低风险命令/写文件会直接执行，不再询问用户；"
@@ -1005,7 +896,7 @@ std::string AiTab::buildSystemPrompt() {
             for (const auto& host : hosts) {
                 if (!first) prompt += "、";
                 first = false;
-                prompt += toUtf8Text(host.label);
+                prompt += toUtf8(host.label);
                 if (host.id == activeHostId()) prompt += "（当前）";
             }
         }
@@ -1043,24 +934,28 @@ void AiTab::sendMessage(const std::wstring& text) {
     }
 
     ++impl_->sessionReadGeneration;
+    // 换 epoch：上一轮还没投递的分片在这一刻起全部作废
     const std::uint64_t epoch = ++impl_->streamEpoch;
     impl_->revealBuffer.clear();  // 上一轮的字不该漏到这一轮
+    impl_->pendingFinish = false;
     // 锁定这一轮的目标标签：中途切标签也不会把命令打到别的机器上
     turnHostId = activeHostId();
+    auto hosts = context_.hosts();
+    const std::wstring turnLabel = currentHostLabel();
 
     panel_.addUser(text);
-    impl_->agent.addUserMessage(toUtf8Text(text));
+    impl_->agent.addUserMessage(toUtf8(text));
     impl_->agent.setSystemPrompt(buildSystemPrompt());
-    impl_->agent.setApproval([this](const ApprovalRequest& request) {
+    impl_->agent.setApproval([this, turnLabel](const ApprovalRequest& request) {
         auto slot = std::make_shared<ApprovalSlot>();
         {
             std::lock_guard<std::mutex> lock(impl_->mutex);
             if (impl_->closing.load() || impl_->cancel.load()) return ApprovalDecision::Abort;
             impl_->pending = slot;
         }
-        postEvent(EventKind::Approval, toWideText(request.summary),
-                  toWideText(request.detail),
-                  L"[" + currentHostLabel() + L"] " + toWideText(request.toolName),
+        postEvent(EventKind::Approval, toWide(request.summary),
+                  toWide(request.detail),
+                  L"[" + turnLabel + L"] " + toWide(request.toolName),
                   !request.dangerous, slot);
 
         std::unique_lock<std::mutex> lock(slot->mutex);
@@ -1081,16 +976,23 @@ void AiTab::sendMessage(const std::wstring& text) {
     if (impl_->worker.joinable()) impl_->worker.join();
     impl_->turnStreamEpoch = epoch;
     const std::uintptr_t turnHost = turnHostId;
-    const std::wstring turnLabel = currentHostLabel();
-    impl_->worker = std::thread([this, turnHost, turnLabel]() {
+    impl_->worker = std::thread([this, turnHost, hosts = std::move(hosts)]() {
         AgentTurn turn;
         {
             // 整轮对话都占着远端锁：同一时刻只有一个线程碰 RemoteFs
             std::lock_guard<std::mutex> remote(impl_->remoteMutex);
+            // 从界面线程取得的快照持有 RemoteFs；手动断开会停止该对象，自动恢复则保留它。
+            impl_->backend.resolve = [&hosts, turnHost](const std::string& name, std::string& error) {
+                const auto* entry = findToolHost(hosts, turnHost, name, error);
+                return entry ? entry->backend : nullptr;
+            };
             turn = impl_->agent.run([this]() { return impl_->cancel.load(); });
+            impl_->backend.resolve = {};
         }
         // 这一轮聊完了就落盘（远端写失败不打断对话，下一轮还会再写）
-        if (!impl_->closing) saveSessionSnapshot(turnHost, turnLabel);
+        std::string ignored;
+        if (const auto* host = findToolHost(hosts, turnHost, {}, ignored))
+            saveSessionSnapshot(*host);
 
         std::wstring status;
         std::wstring guidance;
@@ -1106,7 +1008,7 @@ void AiTab::sendMessage(const std::wstring& text) {
             guidance = L"任务已暂停。可在 AI 设置中调整单次任务最大步数，或发送消息继续。";
             ok = false;
         } else if (!turn.error.empty()) {
-            status = toWideText(turn.error);
+            status = toWide(turn.error);
             ok = false;
         } else {
             status = L"就绪";
@@ -1185,29 +1087,39 @@ void AiTab::requestRepaint() {
     scheduleRepaint();
 }
 
-// 每帧从展示缓冲里吐一小片：按积压的 1/12 追赶（约 6~8 帧，150 字 ≈ 120~190ms），
-// 积压很少时直接吐完，避免小批也要等好几帧。
+// 网络成批到达，界面按帧摊开：每帧吐积压的 1/3（至少 2 字、至多 200 字）。
+// 积压小就几乎立刻吐完，节奏跟着模型走；积压大就摊到接下来几帧。
+// 旧的 1/12 是几何衰减，永远追不上积压，最后只能靠收尾整段倒出来。
 void AiTab::pumpReveal() {
-    if (impl_->revealBuffer.empty()) return;
-    if (!impl_->visualActive) { revealAll(); return; }
+    if (impl_->revealBuffer.empty()) { finishPendingAssistant(); return; }
+    if (!impl_->visualActive) { revealAll(); return; }  // 收起时没有帧可摊，也不该攒着
     const std::size_t backlog = impl_->revealBuffer.size();
-    std::size_t take = backlog <= 6 ? backlog : std::max<std::size_t>(2, backlog / 12);
-    take = std::min(take, backlog);
-    take = std::min<std::size_t>(take, 260);  // 单帧上限，别把一大段瞬间弹出来
+    std::size_t take = std::max<std::size_t>(2, (backlog + 2) / 3);
+    take = std::min(take, std::min<std::size_t>(backlog, 200));
     if (impl_->assistantIndex == static_cast<std::size_t>(-1))
         impl_->assistantIndex = panel_.beginAssistant();
     panel_.appendAssistant(impl_->assistantIndex, impl_->revealBuffer.substr(0, take));
     impl_->revealBuffer.erase(0, take);
-    requestChatRepaint();
+    requestChatRepaint();  // 还有积压就自动排下一帧
 }
 
-// 一轮结束/取消时把剩下的直接倒出来，不让文字卡在缓冲里
+// 结构性断点（工具卡、审批卡、停止、面板重新显示）：先把积压吐完，
+// 卡片才会排在已有文字之后；顺带把「等吐完再收尾」的那一轮收掉。
 void AiTab::revealAll() {
-    if (impl_->revealBuffer.empty()) return;
-    if (impl_->assistantIndex == static_cast<std::size_t>(-1))
-        impl_->assistantIndex = panel_.beginAssistant();
-    panel_.appendAssistant(impl_->assistantIndex, impl_->revealBuffer);
-    impl_->revealBuffer.clear();
+    if (!impl_->revealBuffer.empty()) {
+        if (impl_->assistantIndex == static_cast<std::size_t>(-1))
+            impl_->assistantIndex = panel_.beginAssistant();
+        panel_.appendAssistant(impl_->assistantIndex, impl_->revealBuffer);
+        impl_->revealBuffer.clear();
+    }
+    finishPendingAssistant();
+}
+
+void AiTab::finishPendingAssistant() {
+    if (!impl_->pendingFinish || impl_->assistantIndex == static_cast<std::size_t>(-1)) return;
+    panel_.finishAssistant(impl_->assistantIndex, impl_->pendingFinishOk);
+    impl_->assistantIndex = static_cast<std::size_t>(-1);
+    impl_->pendingFinish = false;
 }
 
 bool AiTab::takeEventBatch(std::vector<Event>& batch) {
@@ -1326,11 +1238,10 @@ void AiTab::handleEvent(Event& event) {
         case EventKind::Text: {
             impl_->revealBuffer += event.a;
             pumpReveal();
-            requestChatRepaint();
             return;
         }
         case EventKind::Reasoning: {
-            revealAll();
+            revealAll();  // 思考过程另起一条，前面的文字要先排完
             if (impl_->assistantIndex != none) {
                 panel_.finishAssistant(impl_->assistantIndex, true);
                 impl_->assistantIndex = none;
@@ -1365,10 +1276,17 @@ void AiTab::handleEvent(Event& event) {
             return;
         }
         case EventKind::TurnDone: {
-            revealAll();
             if (impl_->assistantIndex != none) {
-                panel_.finishAssistant(impl_->assistantIndex, event.ok);
-                impl_->assistantIndex = none;
+                if (event.ok && !impl_->revealBuffer.empty()) {
+                    // 还有积压：先记下结果，等按帧吐完再收尾，
+                    // 否则最后一帧会突然倒出一大段
+                    impl_->pendingFinish = true;
+                    impl_->pendingFinishOk = event.ok;
+                } else {
+                    revealAll();
+                    panel_.finishAssistant(impl_->assistantIndex, event.ok);
+                    impl_->assistantIndex = none;
+                }
             }
             impl_->busy = false;
             turnHostId = 0;  // 这一轮结束，下次重新按当前标签取主机
@@ -1486,14 +1404,13 @@ void AiTab::onPanelApproval(std::size_t index, bool allowed) {
 
 // 一轮结束后写一次：同一段对话反复覆盖同一个文件，标题变了也不改名，
 // 历史列表里顺序稳定（文件名就是创建时间）。
-void AiTab::saveSessionSnapshot(std::uintptr_t hostId, const std::wstring& hostLabel) {
+void AiTab::saveSessionSnapshot(const AiHostInfo& host) {
+    const auto hostId = host.id;
     if (hostId == 0 || impl_->closing) return;
     if (!impl_->saveSessionsOn.load()) return;  // 设置里关掉了：不写远端
     // 后台写盘期间标签可能被关掉：抓着后端与保活句柄，别让它们提前析构
-    const std::shared_ptr<ToolBackend> store = hostStore(hostId);
-    if (!store) return;
-    const std::shared_ptr<void> alive = hostKeepAlive(hostId);
-    ToolBackend& backend = *store;
+    if (!host.store || impl_->cancel.load()) return;
+    ToolBackend& backend = *host.store;
 
     SessionRecord record;
     for (const Message& message : impl_->agent.history()) {
@@ -1516,7 +1433,7 @@ void AiTab::saveSessionSnapshot(std::uintptr_t hostId, const std::wstring& hostL
         file = impl_->sessionFile;
         created = impl_->sessionCreated;
     }
-    record.host = toUtf8Text(hostLabel);
+    record.host = toUtf8(host.label);
     if (record.title.empty()) {
         // 模型没起名：用第一句用户消息兜底，历史列表里至少认得出是哪次
         for (const SessionMessage& message : record.messages) {
@@ -1543,15 +1460,15 @@ void AiTab::saveSessionSnapshot(std::uintptr_t hostId, const std::wstring& hostL
     dir = impl_->sessionDirPath;
     std::string error;
     if (!ensureSessionDir(backend, dir, error)) {
-        postEvent(EventKind::SessionNotice, L"保存对话失败：" + toWideText(error), {}, {}, false);
+        postEvent(EventKind::SessionNotice, L"保存对话失败：" + toWide(error), {}, {}, false);
         return;
     }
     impl_->sessionDirPath = dir;
     if (!writeSessionFile(backend, dir, file, record, error)) {
-        postEvent(EventKind::SessionNotice, L"保存对话失败：" + toWideText(error), {}, {}, false);
+        postEvent(EventKind::SessionNotice, L"保存对话失败：" + toWide(error), {}, {}, false);
         return;
     }
-    if (!error.empty()) postEvent(EventKind::SessionNotice, toWideText(error));
+    if (!error.empty()) postEvent(EventKind::SessionNotice, toWide(error));
 
     std::lock_guard<std::mutex> meta(impl_->metaMutex);
     impl_->sessionFile = file;
@@ -1634,7 +1551,7 @@ void AiTab::startSessionRead(std::uintptr_t hostId, int limit, const std::string
         if (impl_->closing) return;
         const EventKind kind = !file.empty() ? EventKind::SessionOpened :
                                limit == 1 ? EventKind::SessionLoaded : EventKind::SessionList;
-        postEvent(kind, toWideText(error), L"", L"", error.empty(), result);
+        postEvent(kind, toWide(error), L"", L"", error.empty(), result);
     });
 }
 
@@ -1646,14 +1563,15 @@ void AiTab::applySession(const std::string& file, const SessionRecord& record, b
     panel_.clear();
     impl_->assistantIndex = static_cast<std::size_t>(-1);
     impl_->revealBuffer.clear();
+    impl_->pendingFinish = false;
 
     std::vector<Message> history;
     for (const SessionMessage& message : record.messages) {
         if (message.user) {
-            panel_.addUser(toWideText(message.text));
+            panel_.addUser(toWide(message.text));
         } else {
             const std::size_t index = panel_.beginAssistant();
-            panel_.appendAssistant(index, toWideText(message.text));
+            panel_.appendAssistant(index, toWide(message.text));
             panel_.finishAssistant(index, true);
         }
         Message item;
@@ -1671,7 +1589,7 @@ void AiTab::applySession(const std::string& file, const SessionRecord& record, b
     }
     impl_->autoLoadHost = activeHostId();
     if (announce) {
-        panel_.addNotice(L"已接上上次对话「" + toWideText(record.title) + L"」，共 " +
+        panel_.addNotice(L"已接上上次对话「" + toWide(record.title) + L"」，共 " +
                          std::to_wstring(record.messages.size()) +
                          L" 条。点「历史」可以换一段，点「新建」开始新的。");
     }
@@ -1749,9 +1667,9 @@ void AiTab::startSettings(bool unlockOnly) {
     SetWindowTextW(impl_->editMaxSteps, std::to_wstring(impl_->settings.maxSteps).c_str());
     EnableWindow(impl_->editMaxSteps, impl_->draftLimitSteps);
     impl_->fetchStatus.clear();
-    SetWindowTextW(impl_->editBase, toWideText(impl_->settings.baseUrl).c_str());
+    SetWindowTextW(impl_->editBase, toWide(impl_->settings.baseUrl).c_str());
     SetWindowTextW(impl_->editKey, L"");
-    SetWindowTextW(impl_->modelCombo, toWideText(impl_->settings.model).c_str());
+    SetWindowTextW(impl_->modelCombo, toWide(impl_->settings.model).c_str());
     SetWindowTextW(impl_->editSearchKey, L"");  // 已存的 Key 不回显，留空表示不改
 
     layoutSettings();
@@ -1793,7 +1711,7 @@ void AiTab::createSettingsControls() {
         impl_->providerCombo = makeChoice();
         SendMessageW(impl_->providerCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自定义"));
         for (const auto& preset : aiProviderPresets()) {
-            const std::wstring label = toWideText(preset.name);
+            const std::wstring label = toWide(preset.name);
             SendMessageW(impl_->providerCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
         }
     }
@@ -1884,7 +1802,7 @@ void AiTab::startModelFetch() {
     auto readText = [](HWND handle) {
         wchar_t buffer[2048]{};
         GetWindowTextW(handle, buffer, 2048);
-        return toUtf8Text(buffer);
+        return toUtf8(buffer);
     };
 
     const std::string base = trim(readText(impl_->editBase));
@@ -1930,7 +1848,7 @@ void AiTab::finishSettings(bool save) {
     auto readText = [](HWND handle) {
         wchar_t buffer[2048]{};
         GetWindowTextW(handle, buffer, 2048);
-        return toUtf8Text(buffer);
+        return toUtf8(buffer);
     };
 
     if (save) {
@@ -1959,7 +1877,7 @@ void AiTab::finishSettings(bool save) {
         }
         std::string error;
         if (!saveAiSettings(settings, &error)) {
-            panel_.addNotice(toWideText(error), true);
+            panel_.addNotice(toWide(error), true);
             return;
         }
         impl_->settings = settings;
@@ -1969,11 +1887,11 @@ void AiTab::finishSettings(bool save) {
         const std::string key = trim(readText(impl_->editKey));
         if (!key.empty()) {
             if (!context_.vault || !saveApiKey(*context_.vault, key, &error)) {
-                panel_.addNotice(toWideText(error.empty() ? "保险库不可用" : error), true);
+                panel_.addNotice(toWide(error.empty() ? "保险库不可用" : error), true);
                 return;
             }
             if (!context_.vault->save(&error)) {
-                panel_.addNotice(toWideText(error), true);
+                panel_.addNotice(toWide(error), true);
                 return;
             }
             impl_->apiKey = key;
@@ -1986,11 +1904,11 @@ void AiTab::finishSettings(bool save) {
         if (!searchKey.empty() && !settings.searchProvider.empty()) {
             if (!context_.vault ||
                 !saveSearchKey(*context_.vault, settings.searchProvider, searchKey, &error)) {
-                panel_.addNotice(toWideText(error.empty() ? "保险库不可用" : error), true);
+                panel_.addNotice(toWide(error.empty() ? "保险库不可用" : error), true);
                 return;
             }
             if (!context_.vault->save(&error)) {
-                panel_.addNotice(toWideText(error), true);
+                panel_.addNotice(toWide(error), true);
                 return;
             }
             impl_->searchKey = searchKey;
@@ -2007,7 +1925,7 @@ void AiTab::finishSettings(bool save) {
             std::string stored;
             if (loadApiKey(*context_.vault, stored)) impl_->apiKey = stored;
         }
-        panel_.setModelName(toWideText(settings.model));
+        panel_.setModelName(toWide(settings.model));
         impl_->client.setConfig(makeApiConfig(settings, impl_->apiKey, impl_->sessionId));
         panel_.setStatus(L"就绪");
         // 关键：密钥/模型变了，空状态文案要跟着变，否则还会显示「没有配置 API Key」
@@ -2076,7 +1994,7 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
                     if (selected <= 0) impl_->draftProvider.clear();
                     else if (static_cast<std::size_t>(selected - 1) < presets.size()) {
                         impl_->draftProvider = presets[selected - 1].id;
-                        SetWindowTextW(impl_->editBase, toWideText(presets[selected - 1].baseUrl).c_str());
+                        SetWindowTextW(impl_->editBase, toWide(presets[selected - 1].baseUrl).c_str());
                     }
                     impl_->fetchStatus.clear();
                 } else if (control == impl_->searchCombo) {
@@ -2130,7 +2048,7 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
                 GetWindowTextW(impl_->modelCombo, current, 512);
                 SendMessageW(impl_->modelCombo, CB_RESETCONTENT, 0, 0);
                 for (const std::string& id : payload->ids) {
-                    const std::wstring wide = toWideText(id);
+                    const std::wstring wide = toWide(id);
                     SendMessageW(impl_->modelCombo, CB_ADDSTRING, 0,
                                  reinterpret_cast<LPARAM>(wide.c_str()));
                 }
@@ -2145,7 +2063,7 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
                     SetWindowTextW(impl_->modelCombo, current);
                 } else {
                     SetWindowTextW(impl_->modelCombo,
-                                   toWideText(payload->ids.front()).c_str());
+                                   toWide(payload->ids.front()).c_str());
                 }
                 impl_->fetchStatus = "已获取 " + std::to_string(payload->ids.size()) + " 个模型";
             }
@@ -2162,34 +2080,21 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             const int height = std::max(1, static_cast<int>(client.bottom));
 
             // 双缓冲：流式刷新时如果直接画窗口 DC，会先刷底色再描字，肉眼可见闪烁
-            if (!impl_->backDc) impl_->backDc = CreateCompatibleDC(dc);
-            if (!impl_->backBmp || impl_->backW != width || impl_->backH != height) {
-                if (impl_->backBmp) DeleteObject(impl_->backBmp);
-                impl_->backBmp = CreateCompatibleBitmap(dc, width, height);
-                impl_->backW = width;
-                impl_->backH = height;
-            }
-            if (impl_->backDc && impl_->backBmp) {
-                HGDIOBJ old = SelectObject(impl_->backDc, impl_->backBmp);
+            rshell::ui::BackBuffer& back = impl_->backBuffer;
+            if (back.ensure(dc, width, height)) {
                 // 只重画更新区；设置页/整窗失效时退化成全量
                 RECT area = ps.rcPaint;
                 const bool full = settingsOpen_ || IsRectEmpty(&area) ||
                                   (area.left <= 0 && area.top <= 0 && area.right >= width &&
                                    area.bottom >= height);
                 const ULONGLONG started = GetTickCount64();
-                paint(impl_->backDc, full ? nullptr : &area);
-                if (full) {
-                    BitBlt(dc, 0, 0, width, height, impl_->backDc, 0, 0, SRCCOPY);
-                } else {
-                    // 背景填充是整块的，脏区外也必须刷回去，否则圆角/底色会残留
-                    BitBlt(dc, area.left, area.top, area.right - area.left,
-                           area.bottom - area.top, impl_->backDc, area.left, area.top, SRCCOPY);
-                }
+                paint(back.dc(), full ? nullptr : &area);
+                // 背景填充是整块的，脏区外也必须刷回去，否则圆角/底色会残留
+                back.blit(dc, 0, 0, full ? nullptr : &area);
                 impl_->lastPaintMs = static_cast<int>(GetTickCount64() - started);
-                perfLog(nowStamp() + " paint ms=" + std::to_string(impl_->lastPaintMs) +
-                        " full=" + std::to_string(full ? 1 : 0) +
-                        " items=" + std::to_string(panel_.items().size()));
-                SelectObject(impl_->backDc, old);
+                perfAppend("paint ms=" + std::to_string(impl_->lastPaintMs) +
+                           " full=" + std::to_string(full ? 1 : 0) +
+                           " items=" + std::to_string(panel_.items().size()));
             } else {
                 paint(dc);
             }
@@ -2287,7 +2192,7 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             } else if (wParam == kRepaintTimer) {
                 KillTimer(window_, kRepaintTimer);
                 impl_->repaintPending = false;
-                pumpReveal();  // 缓冲里还有字就继续吐，并自动排下一帧
+                pumpReveal();  // 积压继续按帧摊开，并自动排下一帧
                 const bool full = impl_->dirtyFull || IsRectEmpty(&impl_->dirty);
                 RECT area = impl_->dirty;
                 impl_->dirty = RECT{};
@@ -2407,8 +2312,7 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
                 if (impl_->worker.joinable()) impl_->worker.join();
                 if (impl_->loader.joinable()) impl_->loader.join();
             }
-            if (impl_ && impl_->backBmp) DeleteObject(impl_->backBmp);
-            if (impl_ && impl_->backDc) DeleteDC(impl_->backDc);
+            if (impl_) impl_->backBuffer.reset();
             if (bodyFont_) { DeleteObject(bodyFont_); bodyFont_ = nullptr; }
             if (boldFont_) { DeleteObject(boldFont_); boldFont_ = nullptr; }
             SetWindowLongPtrW(window_, GWLP_USERDATA, 0);
@@ -2505,7 +2409,7 @@ void AiTab::paint(HDC dc, const RECT* dirty) {
     // 状态/错误 + 使用说明
     const std::wstring hint =
         !impl_->fetchStatus.empty()
-            ? toWideText(impl_->fetchStatus)
+            ? toWide(impl_->fetchStatus)
             : std::wstring(L"选服务商 → 填 API Key → 获取模型 → 保存");
     drawText(dc, hint,
              RECT{left, px(kButtonTop + kButtonHeight + 12) + extra - scroll, left + width,

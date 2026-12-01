@@ -4,6 +4,7 @@
 #include <libssh2_sftp.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
@@ -53,6 +54,16 @@ struct TransferResult {
     double rate = 0.0;  // 字节/秒
 };
 
+// 单文件下载的重连续传点。仅在源文件和本地半截文件都未改变时追加。
+struct DownloadCheckpoint {
+    std::filesystem::path local;
+    std::filesystem::file_time_type localWriteTime{};
+    std::int64_t remoteWriteTime = 0;
+    std::uint64_t remoteSize = 0;
+    std::uint64_t bytes = 0;
+    bool valid = false;
+};
+
 // 一个 SshSession 上只能有有限个 SFTP 子系统；本类自行管理生命周期
 class SftpClient {
 public:
@@ -91,9 +102,11 @@ public:
     void writeFileContent(const std::string& path, const std::string& content);
 
     TransferResult upload(const std::string& localPath, const std::string& remotePath,
-                          const TransferOptions& options = TransferOptions());
+                          const TransferOptions& options = TransferOptions(),
+                          bool* writeStarted = nullptr);
     TransferResult download(const std::string& remotePath, const std::string& localPath,
-                            const TransferOptions& options = TransferOptions());
+                            const TransferOptions& options = TransferOptions(),
+                            DownloadCheckpoint* checkpoint = nullptr);
 
     // ---- 按需顺序读（拖动下载用）----
     // 拖动时不在本地落临时文件：资源管理器在目标目录建好文件后，由它按块向 IStream 要数据。
@@ -115,7 +128,7 @@ public:
     LIBSSH2_SFTP* raw() const { return sftp_; }
 
 private:
-    [[noreturn]] void fail(const std::string& what) const;
+    [[noreturn]] void fail(const std::string& what);
     LIBSSH2_SFTP_HANDLE* openFile(const std::string& path, unsigned long flags, long mode);
     void writeAll(LIBSSH2_SFTP_HANDLE* handle, const char* data, std::size_t len,
                   std::uint64_t& written);

@@ -3,8 +3,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <fstream>
-#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -22,8 +20,6 @@
 namespace rshell {
 
 namespace {
-
-void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
 std::string sftpStatusText(unsigned long code) {
     switch (code) {
@@ -116,6 +112,7 @@ void waitSessionSocket(SshSession& session, int timeoutMs) {
 template <typename Call>
 auto retrySftp(SshSession& session, bool& interrupted, Call call)
     -> decltype(call()) {
+    if (interrupted) throw Error("SFTP 连接中断");
     BlockingModeGuard mode(session.raw());
     const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::seconds(std::max(session.options().timeoutSec, 1));
@@ -143,6 +140,11 @@ auto retrySftp(SshSession& session, bool& interrupted, Call call)
             code = result ? 0 : libssh2_session_last_errno(session.raw());
         else
             code = static_cast<int>(result);
+        if (sshTransportError(code) || code == LIBSSH2_ERROR_CHANNEL_CLOSED) {
+            interrupted = true;
+            interruptSocket(session);
+            throw Error("SFTP 连接中断（" + std::to_string(code) + "）");
+        }
         if (code != LIBSSH2_ERROR_EAGAIN) return result;
         pending = true;
         waitSessionSocket(session, 50);
@@ -167,6 +169,10 @@ int closeSftpHandle(SshSession& session, bool& interrupted, LIBSSH2_SFTP_HANDLE*
             break;
         }
         waitSessionSocket(session, 25);
+    }
+    if (sshTransportError(result) || result == LIBSSH2_ERROR_CHANNEL_CLOSED) {
+        interrupted = true;
+        interruptSocket(session);
     }
     return result;
 }
@@ -291,9 +297,16 @@ void SftpClient::close() {
     sftp_ = nullptr;
 }
 
-void SftpClient::fail(const std::string& what) const {
+void SftpClient::fail(const std::string& what) {
     std::string msg = what;
-    if (sftp_) msg += "：" + sftpStatusText(libssh2_sftp_last_error(sftp_));
+    if (sftp_) {
+        const auto status = libssh2_sftp_last_error(sftp_);
+        if (status == LIBSSH2_FX_CONNECTION_LOST || status == LIBSSH2_FX_NO_CONNECTION) {
+            interrupted_ = true;
+            interruptSocket(session_);
+        }
+        msg += "：" + sftpStatusText(status);
+    }
     throw Error(msg);
 }
 
@@ -323,7 +336,9 @@ bool SftpClient::stat(const std::string& path, SftpEntry& out) {
     if (retrySftp(session_, interrupted_, [&]() {
             return libssh2_sftp_stat(sftp_, path.c_str(), &attrs);
         }) != 0) {
-        if (libssh2_sftp_last_error(sftp_) == LIBSSH2_FX_NO_SUCH_FILE) return false;
+        const auto status = libssh2_sftp_last_error(sftp_);
+        if (status == LIBSSH2_FX_CONNECTION_LOST || status == LIBSSH2_FX_NO_CONNECTION)
+            fail("无法读取远端文件属性 " + path);
         // 其他错误（权限等）也视为“拿不到信息”
         return false;
     }
@@ -525,16 +540,22 @@ LIBSSH2_SFTP_HANDLE* SftpClient::openReadHandle(const std::string& path,
 std::size_t SftpClient::readHandle(LIBSSH2_SFTP_HANDLE* handle, char* buffer,
                                    std::size_t capacity) {
     if (!handle) return 0;
-    if (std::find(readers_.begin(), readers_.end(), handle) == readers_.end())
-        throw Error("远端文件所属连接已关闭");
+    // 手写循环而不是 std::find：为一个指针数组去实例化 <xutility> 的 SIMD 分派不值
+    bool reading = false;
+    for (const auto* open : readers_) {
+        if (open == handle) { reading = true; break; }
+    }
+    if (!reading) throw Error("远端文件所属连接已关闭");
     return readSome(handle, buffer, capacity);
 }
 
 void SftpClient::closeReadHandle(LIBSSH2_SFTP_HANDLE* handle) {
-    const auto found = std::find(readers_.begin(), readers_.end(), handle);
-    if (found == readers_.end()) return;
-    readers_.erase(found);
-    closeSftpHandle(session_, interrupted_, handle);
+    for (auto it = readers_.begin(); it != readers_.end(); ++it) {
+        if (*it != handle) continue;
+        readers_.erase(it);
+        closeSftpHandle(session_, interrupted_, handle);
+        return;
+    }
 }
 
 void SftpClient::writeFileContent(const std::string& path, const std::string& content) {
@@ -550,7 +571,7 @@ void SftpClient::writeFileContent(const std::string& path, const std::string& co
 // ---------------------------------------------------------------- 上传
 TransferResult SftpClient::upload(const std::string& localPath,
                                   const std::string& remotePath,
-                                  const TransferOptions& options) {
+                                  const TransferOptions& options, bool* writeStarted) {
     OperationCancelScope cancellation(options.cancelled);
     if (!sftp_) throw Error("SFTP 未打开");
 
@@ -574,14 +595,16 @@ TransferResult SftpClient::upload(const std::string& localPath,
         offset = existing.size;
     }
 
-    std::ifstream in(local, std::ios::binary);
-    if (!in) throw Error("无法读取本地文件：" + localPath);
-    if (offset > 0) in.seekg(static_cast<std::streamoff>(offset));
+    BinaryFile in;
+    if (!in.openRead(localPath)) throw Error("无法读取本地文件：" + localPath);
+    // 续传：从已有字节数处接着读。定位失败必须报错，否则会从头重传一遍
+    if (offset > 0 && !in.seek(offset)) throw Error("读取本地文件失败：" + localPath);
 
     unsigned long flags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT;
     if (offset == 0) flags |= LIBSSH2_FXF_TRUNC;
     const long mode = options.mode > 0 ? options.mode : 0644;
 
+    if (writeStarted) *writeStarted = true;
     SftpHandleGuard guard(session_, interrupted_, openFile(target, flags, mode));
     if (offset > 0) libssh2_sftp_seek64(guard.handle, static_cast<libssh2_uint64_t>(offset));
 
@@ -599,10 +622,9 @@ TransferResult SftpClient::upload(const std::string& localPath,
         for (;;) {
             // 取消：UI 点了「取消」就中断，由调用方删掉远端半截文件
             if (options.cancelled && options.cancelled()) throw Error("传输已取消");
-            in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-            std::streamsize got = in.gcount();
-            if (got <= 0) break;
-            writeAll(guard.handle, buf.data(), static_cast<std::size_t>(got), done);
+            const std::size_t got = in.read(buf.data(), buf.size());
+            if (got == 0) break;  // 到文件尾
+            writeAll(guard.handle, buf.data(), got, done);
             bar.update(done);
             // 通知 UI：按 ~100ms 限流，避免每 64KB 都跨线程发一次
             if (options.onProgress) {
@@ -616,7 +638,7 @@ TransferResult SftpClient::upload(const std::string& localPath,
             yieldAtBoundary(guard.handle, options.onYield);
         }
 
-        if (in.bad()) throw Error("读取本地文件失败：" + localPath);
+        if (in.error()) throw Error("读取本地文件失败：" + localPath);
     }
 
     guard.keep = true;
@@ -641,7 +663,7 @@ TransferResult SftpClient::upload(const std::string& localPath,
 // ---------------------------------------------------------------- 下载
 TransferResult SftpClient::download(const std::string& remotePath,
                                     const std::string& localPath,
-                                    const TransferOptions& options) {
+                                    const TransferOptions& options, DownloadCheckpoint* checkpoint) {
     OperationCancelScope cancellation(options.cancelled);
     if (!sftp_) throw Error("SFTP 未打开");
 
@@ -653,11 +675,20 @@ TransferResult SftpClient::download(const std::string& remotePath,
     fs::path local = utf8ToPath(localPath);
     if (fs::is_directory(local, ec)) local /= utf8ToPath(remoteBaseName(remotePath));
     const bool localExists = fs::exists(local, ec);
-    if (localExists && !options.overwrite && !options.resume)
+    const bool recovering = checkpoint && !checkpoint->local.empty();
+    if (recovering) {
+        const auto size = fs::file_size(local, ec);
+        if (!checkpoint->valid || local != checkpoint->local || ec || size != checkpoint->bytes ||
+            fs::last_write_time(local, ec) != checkpoint->localWriteTime || ec ||
+            entry.size != checkpoint->remoteSize || entry.mtime != checkpoint->remoteWriteTime) {
+            throw Error("源文件或本地半截文件已改变，无法自动续传");
+        }
+    }
+    if (localExists && !options.overwrite && !options.resume && !recovering)
         throw Error("本地文件已存在：" + pathToUtf8(local) + "（加 --force 覆盖）");
 
     std::uint64_t offset = 0;
-    if (options.resume && localExists && fs::is_regular_file(local, ec)) {
+    if ((options.resume || recovering) && localExists && fs::is_regular_file(local, ec)) {
         std::uint64_t have = fs::file_size(local, ec);
         if (have > entry.size) throw Error("本地文件比源文件大，无法续传：" + pathToUtf8(local));
         if (have == entry.size) return TransferResult{};
@@ -666,16 +697,33 @@ TransferResult SftpClient::download(const std::string& remotePath,
 
     if (local.has_parent_path()) fs::create_directories(local.parent_path(), ec);
 
-    std::ios::openmode mode = std::ios::binary | std::ios::out;
-    mode |= (offset > 0) ? std::ios::app : std::ios::trunc;
-    std::ofstream out(local, mode);
-    if (!out) throw Error("无法写入本地文件：" + pathToUtf8(local));
-
     SftpHandleGuard guard(session_, interrupted_, openFile(remotePath, LIBSSH2_FXF_READ, 0));
     if (offset > 0) libssh2_sftp_seek64(guard.handle, static_cast<libssh2_uint64_t>(offset));
 
     const double start = monotonicSeconds();
     std::uint64_t done = offset;
+    // 此守卫在输出流关闭之后取本地文件状态，包括传输异常退出的路径。
+    struct SaveCheckpoint {
+        DownloadCheckpoint* checkpoint;
+        ~SaveCheckpoint() {
+            if (!checkpoint || checkpoint->local.empty()) return;
+            std::error_code ec;
+            checkpoint->localWriteTime = fs::last_write_time(checkpoint->local, ec);
+            checkpoint->valid = !ec && checkpoint->remoteWriteTime != 0 &&
+                fs::file_size(checkpoint->local, ec) == checkpoint->bytes && !ec;
+        }
+    } save{checkpoint};
+    // 续传时追加到已有半截文件后面，否则清空重建。
+    // out 比 save 后构造，也就比它先析构：取本地文件状态时数据已经关好了。
+    BinaryFile out;
+    if (!out.openWrite(pathToUtf8(local), offset > 0))
+        throw Error("无法写入本地文件：" + pathToUtf8(local));
+    if (checkpoint) {
+        checkpoint->local = local;
+        checkpoint->remoteSize = entry.size;
+        checkpoint->remoteWriteTime = entry.mtime;
+        checkpoint->bytes = done;
+    }
     double lastProgress = -1.0;
     ProgressBar bar(options.label.empty()
                         ? "下载 " + remotePath + " -> " + pathToUtf8(local)
@@ -691,9 +739,10 @@ TransferResult SftpClient::download(const std::string& remotePath,
             if (options.cancelled && options.cancelled()) throw Error("传输已取消");
             std::size_t got = readSome(guard.handle, buf.data(), buf.size());
             if (got == 0) break;
-            out.write(buf.data(), static_cast<std::streamsize>(got));
-            if (!out) throw Error("写入本地文件失败：" + pathToUtf8(local));
+            if (!out.write(buf.data(), got))
+                throw Error("写入本地文件失败：" + pathToUtf8(local));
             done += got;
+            if (checkpoint) checkpoint->bytes = done;
             bar.update(done);
             // 通知 UI：按 ~100ms 限流，避免每 64KB 都跨线程发一次
             if (options.onProgress) {
@@ -705,8 +754,8 @@ TransferResult SftpClient::download(const std::string& remotePath,
             }
             yieldAtBoundary(guard.handle, options.onYield);
         }
-        out.flush();
-        if (!out) throw Error("写入本地文件失败：" + pathToUtf8(local));
+        if (!out.flush()) throw Error("写入本地文件失败：" + pathToUtf8(local));
+        if (done < entry.size) throw Error("远端文件提前结束，下载未完成");
     }
 
     guard.keep = true;

@@ -3,14 +3,12 @@
 
 #include <algorithm>
 #include <cstring>
-#include <fstream>
-
-#include <objidl.h>
-#include <ole2.h>
-#include <gdiplus.h>
 
 #include "md_render.h"
+#include "ui_gdi.h"
+#include "ui_fonts.h"
 #include "ui_theme.h"
+#include "util.h"
 
 namespace rshell::ai {
 
@@ -56,196 +54,24 @@ constexpr int kComposerH = 74;
 constexpr int kBtnH = 32;
 constexpr int kSmallBtnW = 76;
 
-// GDI+ 只用来画抗锯齿圆角；宿主已经初始化过时这里不会重复生效
-ULONG_PTR g_token = 0;
-bool g_ready = false;
+// 填充、描边、文字度量、省略号截断都在 ui_gdi.cpp：与主窗口同一份实现。
+// 面板只保留自己的两个尺度：行高兜底值，和「折行退到词尾」的退让幅度。
 
-void ensureGdiplus() {
-    if (g_ready) return;
-    Gdiplus::GdiplusStartupInput input;
-    g_ready = Gdiplus::GdiplusStartup(&g_token, &input, nullptr) == Gdiplus::Ok;
-}
+// 面板的行高兜底值（ui::textHeight 要求调用方显式给出兜底）
+int lineHeight(HDC dc, HFONT font) { return textHeight(dc, font, 18); }
 
-Gdiplus::Color gp(std::uint32_t c, int alpha = 255) {
-    return Gdiplus::Color(static_cast<BYTE>(alpha), static_cast<BYTE>((c >> 16) & 0xFF),
-                          static_cast<BYTE>((c >> 8) & 0xFF), static_cast<BYTE>(c & 0xFF));
-}
-
-void fillRect(HDC dc, const RECT& rc, std::uint32_t color) {
-    HBRUSH brush = CreateSolidBrush(toColorRef(color));
-    FillRect(dc, &rc, brush);
-    DeleteObject(brush);
-}
-
-void fillRoundRect(HDC dc, const RECT& rc, int radius, std::uint32_t color,
-                   std::uint32_t borderColor = 0) {
-    ensureGdiplus();
-    const int w = rc.right - rc.left;
-    const int h = rc.bottom - rc.top;
-    if (w <= 0 || h <= 0) return;
-
-    if (!g_ready) {
-        HBRUSH brush = CreateSolidBrush(toColorRef(color));
-        HGDIOBJ oldBrush = SelectObject(dc, brush);
-        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
-        SelectObject(dc, oldPen);
-        SelectObject(dc, oldBrush);
-        DeleteObject(brush);
-        return;
-    }
-
-    const float r = static_cast<float>(std::min(radius, std::min(w, h) / 2));
-    Gdiplus::Graphics graphics(dc);
-    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    Gdiplus::GraphicsPath path;
-    const float d = r * 2.0f;
-    const float x = static_cast<float>(rc.left);
-    const float y = static_cast<float>(rc.top);
-    if (r <= 0.0f) {
-        path.AddRectangle(Gdiplus::RectF(x, y, static_cast<float>(w), static_cast<float>(h)));
-    } else {
-        path.AddArc(x, y, d, d, 180.0f, 90.0f);
-        path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
-        path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
-        path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
-        path.CloseFigure();
-    }
-    Gdiplus::SolidBrush brush(gp(color));
-    graphics.FillPath(&brush, &path);
-    if (borderColor) {
-        Gdiplus::Pen pen(gp(borderColor), 1.0f);
-        graphics.DrawPath(&pen, &path);
-    }
-}
-
-void strokeRoundRect(HDC dc, const RECT& rc, int radius, std::uint32_t color) {
-    ensureGdiplus();
-    if (!g_ready) {
-        HPEN pen = CreatePen(PS_SOLID, 1, toColorRef(color));
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-        DeleteObject(pen);
-        return;
-    }
-    const int w = rc.right - rc.left;
-    const int h = rc.bottom - rc.top;
-    if (w <= 0 || h <= 0) return;
-    const float r = static_cast<float>(std::min(radius, std::min(w, h) / 2));
-    Gdiplus::Graphics graphics(dc);
-    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    Gdiplus::GraphicsPath path;
-    const float d = r * 2.0f;
-    const float x = static_cast<float>(rc.left);
-    const float y = static_cast<float>(rc.top);
-    path.AddArc(x, y, d, d, 180.0f, 90.0f);
-    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
-    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
-    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
-    path.CloseFigure();
-    Gdiplus::Pen pen(gp(color), 1.0f);
-    graphics.DrawPath(&pen, &path);
-}
-
-void drawText(HDC dc, const std::wstring& text, RECT rc, std::uint32_t color, HFONT font,
-              UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE) {
-    if (text.empty() || !font) return;
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, toColorRef(color));
-    HGDIOBJ old = SelectObject(dc, font);
-    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rc, flags | DT_NOPREFIX);
-    SelectObject(dc, old);
-}
-
-int textWidth(HDC dc, const std::wstring& text, HFONT font) {
-    if (text.empty() || !font) return 0;
-    HGDIOBJ old = SelectObject(dc, font);
-    SIZE size{};
-    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
-    SelectObject(dc, old);
-    return size.cx;
-}
-
-int lineHeight(HDC dc, HFONT font) {
-    if (!font) return 18;
-    HGDIOBJ old = SelectObject(dc, font);
-    TEXTMETRICW metrics{};
-    GetTextMetricsW(dc, &metrics);
-    SelectObject(dc, old);
-    return metrics.tmHeight > 0 ? metrics.tmHeight : 18;
-}
-
-std::wstring ellipsize(HDC dc, const std::wstring& text, HFONT font, int maxWidth) {
-    if (text.empty() || maxWidth <= 0) return std::wstring();
-    if (textWidth(dc, text, font) <= maxWidth) return text;
-    const std::wstring dots = L"…";
-    int lo = 0;
-    int hi = static_cast<int>(text.size());
-    while (lo < hi) {
-        const int mid = (lo + hi + 1) / 2;
-        if (textWidth(dc, text.substr(0, static_cast<std::size_t>(mid)) + dots, font) <= maxWidth)
-            lo = mid;
-        else
-            hi = mid - 1;
-    }
-    return text.substr(0, static_cast<std::size_t>(lo)) + dots;
-}
-
-// 保留尾部：路径的文件名比开头更有信息量
-std::wstring ellipsizeTail(HDC dc, const std::wstring& text, HFONT font, int maxWidth) {
-    if (text.empty() || maxWidth <= 0) return std::wstring();
-    if (textWidth(dc, text, font) <= maxWidth) return text;
-    const std::wstring dots = L"…";
-    int lo = 0;
-    int hi = static_cast<int>(text.size());
-    while (lo < hi) {
-        const int mid = (lo + hi + 1) / 2;
-        const std::wstring candidate =
-            dots + text.substr(text.size() - static_cast<std::size_t>(mid));
-        if (textWidth(dc, candidate, font) <= maxWidth)
-            lo = mid;
-        else
-            hi = mid - 1;
-    }
-    if (lo <= 0) return dots;
-    return dots + text.substr(text.size() - static_cast<std::size_t>(lo));
-}
-
-// 按宽度折行后的高度
-int wrappedHeight(HDC dc, const std::wstring& text, HFONT font, int width) {
-    if (text.empty() || width <= 0) return 0;
-    RECT rc{0, 0, width, 0};
-    HGDIOBJ old = SelectObject(dc, font);
-    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rc,
-              DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
-    SelectObject(dc, old);
-    return rc.bottom - rc.top;
-}
-
-// 计算 [pos, end) 中放得下一行的字符数（至少 1，不会切开代理对）
-std::size_t wrapFitCount(HDC dc, const std::wstring& text, std::size_t pos, std::size_t end,
+// 计算 [pos, end) 中放得下一行的字符数（测量在 ui::textFitCount，不会切开代理对）
+std::size_t wrapFitCount(HDC dc, const std::wstring& content, std::size_t pos, std::size_t end,
                          int width, HFONT font) {
     const std::size_t remaining = end - pos;
     if (remaining == 0 || width <= 0 || !font) return 0;
-    HGDIOBJ old = SelectObject(dc, font);
-    int fit = 0;
-    SIZE size{};
-    const BOOL ok = GetTextExtentExPointW(dc, text.data() + pos, static_cast<int>(remaining),
-                                          width, &fit, nullptr, &size);
-    SelectObject(dc, old);
-    if (!ok || fit <= 0) fit = 1;  // 字体没选上时也别死循环
-    std::size_t take = std::min(remaining, static_cast<std::size_t>(fit));
+    std::size_t take = textFitCount(dc, content, pos, end, width, font);
     if (take < remaining) {
-        const wchar_t next = text[pos + take];
-        if (next >= 0xDC00 && next <= 0xDFFF && take > 1) --take;  // 别切开代理对
         // 英文尽量按词折行（贴近 DrawText 的 DT_WORDBREAK），
         // 但退得太多会让一行特别空，只退不到 1/3 行宽时才用。
         std::size_t back = take;
         while (back > 0) {
-            const wchar_t ch = text[pos + back - 1];
+            const wchar_t ch = content[pos + back - 1];
             if (ch == L' ' || ch == L'\t') break;
             --back;
         }
@@ -379,23 +205,6 @@ int ChatPanel::dp(int value) const {
     return value;
 }
 
-namespace {
-HFONT cloneScaledFont(HFONT base, double factor) {
-    if (!base) return nullptr;
-    LOGFONTW info{};
-    if (!GetObjectW(base, sizeof(info), &info)) return nullptr;
-    info.lfHeight = static_cast<LONG>(static_cast<double>(info.lfHeight) * factor);
-    info.lfWeight = FW_BOLD;
-    return CreateFontIndirectW(&info);
-}
-HFONT cloneItalicFont(HFONT base) {
-    if (!base) return nullptr;
-    LOGFONTW info{};
-    if (!GetObjectW(base, sizeof(info), &info)) return nullptr;
-    info.lfItalic = TRUE;
-    return CreateFontIndirectW(&info);
-}
-}  // namespace
 
 ChatPanel::~ChatPanel() {
     for (HFONT font : headingFonts_) {
@@ -416,10 +225,11 @@ void ChatPanel::rebuildDerivedFonts() {
         DeleteObject(italicFont_);
         italicFont_ = nullptr;
     }
-    headingFonts_[0] = cloneScaledFont(fonts_.ui, 1.45);
-    headingFonts_[1] = cloneScaledFont(fonts_.ui, 1.24);
-    headingFonts_[2] = cloneScaledFont(fonts_.ui, 1.10);
-    italicFont_ = cloneItalicFont(fonts_.ui);
+    // 标题字号从界面字体按比例放大（ui_fonts.cpp），字重统一加粗
+    headingFonts_[0] = ui::cloneFont(fonts_.ui, 1.45, FW_BOLD);
+    headingFonts_[1] = ui::cloneFont(fonts_.ui, 1.24, FW_BOLD);
+    headingFonts_[2] = ui::cloneFont(fonts_.ui, 1.10, FW_BOLD);
+    italicFont_ = ui::cloneFont(fonts_.ui, 1.0, FW_NORMAL, true);
 }
 
 void ChatPanel::setFonts(PanelFonts fonts) {
@@ -484,33 +294,8 @@ std::size_t ChatPanel::reasoningLinesCut() const {
 namespace {
 
 bool setClipboardText(const std::wstring& text) {
-    if (text.empty()) return false;
-    // 剪贴板刚被别的程序（或本进程上一次复制）打开时可能短暂失败，重试几次
-    bool opened = false;
-    for (int attempt = 0; attempt < 5 && !opened; ++attempt) {
-        opened = OpenClipboard(nullptr) != FALSE;
-        if (!opened) Sleep(10);
-    }
-    if (!opened) return false;
-    bool ok = false;
-    if (EmptyClipboard()) {
-        const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-        if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-            if (void* dst = GlobalLock(mem)) {
-                std::memcpy(dst, text.c_str(), bytes);
-                GlobalUnlock(mem);
-                if (SetClipboardData(CF_UNICODETEXT, mem)) {
-                    ok = true;
-                } else {
-                    GlobalFree(mem);
-                }
-            } else {
-                GlobalFree(mem);
-            }
-        }
-    }
-    CloseClipboard();
-    return ok;
+    // 空文本没什么可复制；面板是自绘窗口，没有自己的 HWND，owner 传 nullptr
+    return !text.empty() && ui::clipboardWriteText(nullptr, text);
 }
 
 bool isWordChar(wchar_t ch) {
@@ -941,13 +726,6 @@ void ChatPanel::addNotice(const std::wstring& text, bool error) {
     if (stickBottom_) scrollToBottom();
 }
 
-bool ChatPanel::hasPendingApproval() const {
-    for (const ChatItem& item : items_) {
-        if (item.kind == ItemKind::Approval && item.awaitApproval) return true;
-    }
-    return false;
-}
-
 void ChatPanel::setInput(std::wstring text) {
     input_ = std::move(text);
     caret_ = input_.size();
@@ -1013,13 +791,13 @@ int ChatPanel::itemHeight(HDC dc, const ChatItem& item, int width) const {    co
             const int lines = toolTitleLines(dc, item, width);
             const int header = bodyFont * lines + 12;
             if (!item.expanded) return header;
-            return header + wrappedHeight(dc, item.body, fonts_.mono, width - 20) + 12;
+            return header + wrappedHeight(dc, item.body, fonts_.mono, width - 20, true) + 12;
         }
 
         case ItemKind::Approval: {
-            int height = 10 + wrappedHeight(dc, item.title, fonts_.bold, width - 24) + 8;
+            int height = 10 + wrappedHeight(dc, item.title, fonts_.bold, width - 24, true) + 8;
             if (item.expanded && !item.body.empty())
-                height += std::min(wrappedHeight(dc, item.body, fonts_.mono, width - 24), 160) + 8;
+                height += std::min(wrappedHeight(dc, item.body, fonts_.mono, width - 24, true), 160) + 8;
             height += item.awaitApproval ? kBtnH + 14 : lineHeight(dc, fonts_.caption) + 10;
             return height;
         }
@@ -1044,7 +822,6 @@ void ChatPanel::paint(HDC dc, const RECT* dirty) {    hits_.clear();
     const int width = bounds_.right - bounds_.left;
     if (width <= 0) return;
 
-    ensureGdiplus();
     RECT full = bounds_;
     fillRect(dc, full, bgApp);  // 圆角外露出的就是主窗口底色
 
@@ -1523,7 +1300,7 @@ void ChatPanel::drawItem(HDC dc, const ChatItem& item, const RECT& rc, std::size
 
             // 标题折行：路径是确认时最关键的信息，不能省略
             const int titleHeight = wrappedHeight(dc, item.title, fonts_.bold,
-                                                  inner.right - inner.left);
+                                                  inner.right - inner.left, true);
             RECT titleRect{inner.left, inner.top, inner.right, inner.top + titleHeight};
             // 必须带 DT_EDITCONTROL：否则超长无空格路径不会断行，会被裁掉
             drawText(dc, item.title, titleRect, item.danger ? danger : accent, fonts_.bold,
@@ -1772,26 +1549,18 @@ bool ChatPanel::onKeyDown(UINT vk, bool shift, bool ctrl) {
         case VK_ESCAPE:
             if (busy_ && actions_.onCancel) actions_.onCancel();
             return true;
-        case 'V':
+        case 'V': {
             if (!ctrl) return false;
-            if (!OpenClipboard(nullptr)) return true;
-            {
-                HANDLE data = GetClipboardData(CF_UNICODETEXT);
-                if (data) {
-                    const auto* text = static_cast<const wchar_t*>(GlobalLock(data));
-                    if (text) {
-                        std::wstring pasted(text);
-                        // 粘贴按单行处理：换行换成空格
-                        std::replace(pasted.begin(), pasted.end(), L'\r', L' ');
-                        std::replace(pasted.begin(), pasted.end(), L'\n', L' ');
-                        input_.insert(caret_, pasted);
-                        caret_ += pasted.size();
-                        GlobalUnlock(data);
-                    }
-                }
-                CloseClipboard();
+            std::wstring pasted;
+            if (ui::clipboardReadText(nullptr, pasted)) {
+                // 粘贴按单行处理：换行换成空格
+                std::replace(pasted.begin(), pasted.end(), L'\r', L' ');
+                std::replace(pasted.begin(), pasted.end(), L'\n', L' ');
+                input_.insert(caret_, pasted);
+                caret_ += pasted.size();
             }
-            return true;
+            return true;  // 读不到也算处理了这个按键，不让 Ctrl+V 跑到别的控件上
+        }
         default: return false;
     }
 }
@@ -1809,19 +1578,9 @@ bool ChatPanel::onChar(wchar_t ch) {
 #ifdef RSHELL_ENABLE_DIAGNOSTICS
 namespace {
 
-HFONT previewFont(int px, int weight, const wchar_t* face) {
-    LOGFONTW lf{};
-    lf.lfHeight = -px;
-    lf.lfWeight = weight;
-    lf.lfCharSet = DEFAULT_CHARSET;
-    lf.lfQuality = CLEARTYPE_QUALITY;
-    wcscpy_s(lf.lfFaceName, face);
-    return CreateFontIndirectW(&lf);
-}
-
 bool writeBmp(const wchar_t* path, const void* bits, int width, int height) {
-    std::ofstream out(path, std::ios::binary);
-    if (!out) return false;
+    BinaryFile out;
+    if (!out.openWrite(toUtf8(path))) return false;
     const int rowBytes = width * 4;
     BITMAPFILEHEADER fileHeader{};
     fileHeader.bfType = 0x4D42;
@@ -1840,14 +1599,14 @@ bool writeBmp(const wchar_t* path, const void* bits, int width, int height) {
     const char* pixels = static_cast<const char*>(bits);
     for (int row = height - 1; row >= 0; --row)
         out.write(pixels + static_cast<std::size_t>(row) * rowBytes, rowBytes);
-    return out.good();
+    return !out.error();
 }
 
 }  // namespace
 
 bool renderPreview(const wchar_t* bmpPath, int width, int height, int mode) {
     if (width <= 0 || height <= 0) return false;
-    ensureGdiplus();
+    rshell::ui::initGdiplus();
 
     HDC screen = GetDC(nullptr);
     HDC mem = CreateCompatibleDC(screen);
@@ -1866,10 +1625,10 @@ bool renderPreview(const wchar_t* bmpPath, int width, int height, int mode) {
     HGDIOBJ oldBmp = SelectObject(mem, dib);
 
     PanelFonts fonts;
-    fonts.ui = previewFont(14, FW_NORMAL, L"Segoe UI");
-    fonts.bold = previewFont(14, FW_SEMIBOLD, L"Segoe UI");
-    fonts.mono = previewFont(13, FW_NORMAL, L"Consolas");
-    fonts.caption = previewFont(12, FW_NORMAL, L"Segoe UI");
+    fonts.ui = rshell::ui::makeFont(14, FW_NORMAL, L"Segoe UI");
+    fonts.bold = rshell::ui::makeFont(14, FW_SEMIBOLD, L"Segoe UI");
+    fonts.mono = rshell::ui::makeFont(13, FW_NORMAL, L"Consolas", true);
+    fonts.caption = rshell::ui::makeFont(12, FW_NORMAL, L"Segoe UI");
 
     ChatPanel panel;
     panel.setFonts(fonts);

@@ -9,10 +9,9 @@
 #include <string>
 #include <vector>
 
-namespace rshell {
+#include "secret.h"  // wipeString / wipeWideString：reveal() 出来的明文副本靠它擦
 
-// 宽字符串清零（Windows 用 SecureZeroMemory，防编译器优化掉）
-void wipeWideString(std::wstring& text);
+namespace rshell {
 
 // 口令容器：内部只存密文，assign/reveal 是唯一出入口，禁止拷贝。
 // 密文缓冲和解密工作区都会尝试 VirtualLock，尽量不换出到 pagefile。

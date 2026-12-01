@@ -5,20 +5,12 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
-#include <random>
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <bcrypt.h>
-#endif
-
 #include "mcp_http.h"
 #include "mcp_protocol.h"
+#include "secret.h"
 
 #ifndef RSHELL_VERSION
 #define RSHELL_VERSION "dev"
@@ -347,27 +339,8 @@ private:
 
 }  // namespace
 
-std::string makeMcpToken() {
-    unsigned char bytes[24]{};
-    bool ok = false;
-#ifdef _WIN32
-    ok = BCryptGenRandom(nullptr, bytes, static_cast<ULONG>(sizeof(bytes)),
-                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
-#endif
-    if (!ok) {
-        std::random_device device;
-        for (unsigned char& byte : bytes) byte = static_cast<unsigned char>(device());
-    }
-
-    static const char* kHex = "0123456789abcdef";
-    std::string token;
-    token.reserve(sizeof(bytes) * 2);
-    for (unsigned char byte : bytes) {
-        token.push_back(kHex[byte >> 4]);
-        token.push_back(kHex[byte & 0x0F]);
-    }
-    return token;
-}
+// 回环 HTTP 的 Bearer 令牌：不可猜即可，不参与加密运算，所以用 randomHex
+std::string makeMcpToken() { return randomHex(24); }
 
 struct McpServer::Impl {
     // 协议与工具链放在独立的 State 里：HTTP 连接线程只持有 State 的

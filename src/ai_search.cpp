@@ -8,43 +8,14 @@
 #include <cctype>
 
 #include "ai_json.h"
+#include "http_win.h"
+#include "util.h"
 
 namespace rshell::ai {
 
 namespace {
 
 constexpr wchar_t kUserAgent[] = L"rshell-gui/1.2";
-
-struct HandleCloser {
-    HINTERNET handle = nullptr;
-    ~HandleCloser() {
-        if (handle) WinHttpCloseHandle(handle);
-    }
-};
-
-std::string readAll(HINTERNET request, std::size_t limit) {
-    std::string out;
-    char buffer[4096];
-    for (;;) {
-        DWORD read = 0;
-        if (!WinHttpReadData(request, buffer, sizeof(buffer), &read) || read == 0) break;
-        if (out.size() < limit) out.append(buffer, read);
-        if (out.size() >= limit) break;
-    }
-    return out;
-}
-
-std::string trimCopy(std::string text) {
-    while (!text.empty() && (text.back() == ' ' || text.back() == '\n' || text.back() == '\r' ||
-                             text.back() == '\t'))
-        text.pop_back();
-    std::size_t begin = 0;
-    while (begin < text.size() &&
-           (text[begin] == ' ' || text[begin] == '\n' || text[begin] == '\r' ||
-            text[begin] == '\t'))
-        ++begin;
-    return text.substr(begin);
-}
 
 // https://a.b/c?d → a.b
 std::string hostOf(const std::string& url) {
@@ -60,76 +31,40 @@ std::string hostOf(const std::string& url) {
 bool httpRequest(const wchar_t* host, const wchar_t* method, const std::string& path,
                  const std::wstring& extraHeaders, const std::string& body, int timeoutMs,
                  std::string& response, DWORD& status, std::string& error) {
-    HandleCloser session;
-    session.handle = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session.handle) {
-        // Win7 没有 AUTOMATIC_PROXY：退回系统默认代理
-        session.handle = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    }
-    if (!session.handle) {
-        error = "无法初始化 HTTP 会话";
-        return false;
-    }
-    WinHttpSetTimeouts(session.handle, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+    net::Request request;
+    request.userAgent = kUserAgent;
+    request.host = host;
+    request.method = method;
+    const std::wstring widePath = toWide(path);
+    request.path = widePath.c_str();
+    request.headers = L"Accept: application/json\r\n" + extraHeaders;
+    request.body = body;
+    request.timeoutMs = timeoutMs;
+    request.maxBodyBytes = 512 * 1024;
+    request.connectError = "无法连接搜索服务";
+    request.sendError = "搜索请求失败（网络或代理）";
 
-    HandleCloser connect;
-    connect.handle = WinHttpConnect(session.handle, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!connect.handle) {
-        error = "无法连接搜索服务";
+    const net::Response result = net::send(request);
+    if (!result.ok) {
+        error = result.error;
         return false;
     }
-
-    const std::wstring widePath(path.begin(), path.end());
-    HandleCloser request;
-    request.handle = WinHttpOpenRequest(connect.handle, method, widePath.c_str(), nullptr,
-                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                        WINHTTP_FLAG_SECURE);
-    if (!request.handle) {
-        error = "无法创建 HTTP 请求";
-        return false;
-    }
-
-    std::wstring headers = L"Accept: application/json\r\n";
-    headers += extraHeaders;
-    void* payload = body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data());
-    const DWORD payloadSize = static_cast<DWORD>(body.size());
-    if (!WinHttpSendRequest(request.handle, headers.c_str(), static_cast<DWORD>(-1L), payload,
-                            payloadSize, payloadSize, 0) ||
-        !WinHttpReceiveResponse(request.handle, nullptr)) {
-        error = "搜索请求失败（网络或代理）";
-        return false;
-    }
-
-    status = 0;
-    DWORD size = sizeof(status);
-    if (!WinHttpQueryHeaders(request.handle,
-                             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) {
-        error = "无法读取 HTTP 状态码";
-        return false;
-    }
-    response = readAll(request.handle, 512 * 1024);
+    status = result.status;
+    response = result.body;
     return true;
 }
 
 void collectTinyfish(const Json& root, std::vector<SearchHit>& out) {
-    const Json* results = root.find("results");
-    if (!results || !results->isArray()) return;
-    for (const Json& item : results->items()) {
+    const std::vector<Json>* results = root.optArray("results");
+    if (!results) return;
+    for (const Json& item : *results) {
         if (!item.isObject()) continue;
         SearchHit hit;
-        if (const Json* value = item.find("title"); value && value->isString())
-            hit.title = trimCopy(value->asString());
-        if (const Json* value = item.find("url"); value && value->isString())
-            hit.url = trimCopy(value->asString());
-        if (const Json* value = item.find("snippet"); value && value->isString())
-            hit.snippet = trimCopy(value->asString());
-        if (const Json* value = item.find("site_name"); value && value->isString())
-            hit.site = trimCopy(value->asString());
-        if (const Json* value = item.find("date"); value && value->isString())
-            hit.date = trimCopy(value->asString());
+        hit.title = trim(item.optStringOr("title"));
+        hit.url = trim(item.optStringOr("url"));
+        hit.snippet = trim(item.optStringOr("snippet"));
+        hit.site = trim(item.optStringOr("site_name"));
+        hit.date = trim(item.optStringOr("date"));
         if (hit.url.empty()) continue;  // 没有链接的结果对模型没用
         out.push_back(std::move(hit));
     }
@@ -166,7 +101,6 @@ const wchar_t* searchProviderName(SearchProvider provider) {
 std::string tinyfishPath(const std::string& query) {
     // RFC 3986：只保留 unreserved 字符，其余按 UTF-8 字节百分号编码
     std::string encoded;
-    static const char* hex = "0123456789ABCDEF";
     for (unsigned char ch : query) {
         const bool unreserved = std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~';
         if (unreserved) {
@@ -175,8 +109,7 @@ std::string tinyfishPath(const std::string& query) {
             encoded.push_back('+');
         } else {
             encoded.push_back('%');
-            encoded.push_back(hex[ch >> 4]);
-            encoded.push_back(hex[ch & 0xF]);
+            appendHex(ch, encoded, true);  // RFC 3986 要求百分号编码用大写十六进制
         }
     }
     return "/?query=" + encoded;
@@ -265,33 +198,24 @@ bool parseExaResponse(const std::string& json, std::vector<SearchHit>& out, std:
         error = parseError.empty() ? "返回内容不是合法 JSON" : parseError;
         return false;
     }
-    const Json* results = root.find("results");
-    if (!results || !results->isArray()) {
+    const std::vector<Json>* results = root.optArray("results");
+    if (!results) {
         error = "返回里没有 results 数组";
         return false;
     }
     std::vector<SearchHit> hits;
-    for (const Json& item : results->items()) {
+    for (const Json& item : *results) {
         if (!item.isObject()) continue;
         SearchHit hit;
-        if (const Json* value = item.find("title"); value && value->isString())
-            hit.title = trimCopy(value->asString());
-        if (const Json* value = item.find("url"); value && value->isString())
-            hit.url = trimCopy(value->asString());
-        if (const Json* value = item.find("publishedDate"); value && value->isString())
-            hit.date = trimCopy(value->asString());
+        hit.title = trim(item.optStringOr("title"));
+        hit.url = trim(item.optStringOr("url"));
+        hit.date = trim(item.optStringOr("publishedDate"));
         // 摘要优先用 highlights（几段相关句），没有就退回 text 开头
-        if (const Json* value = item.find("highlights"); value && value->isArray()) {
-            for (const Json& line : value->items()) {
-                if (!line.isString() || line.asString().empty()) continue;
-                if (!hit.snippet.empty()) hit.snippet += " ";
-                hit.snippet += trimCopy(line.asString());
-            }
+        for (const std::string& line : item.optStringArray("highlights")) {
+            if (!hit.snippet.empty()) hit.snippet += " ";
+            hit.snippet += trim(line);
         }
-        if (hit.snippet.empty()) {
-            if (const Json* value = item.find("text"); value && value->isString())
-                hit.snippet = trimCopy(value->asString());
-        }
+        if (hit.snippet.empty()) hit.snippet = trim(item.optStringOr("text"));
         if (hit.url.empty()) continue;
         hit.site = hostOf(hit.url);
         hits.push_back(std::move(hit));
@@ -366,13 +290,8 @@ std::string formatSearchHits(const std::vector<SearchHit>& hits, std::size_t max
         if (!text.empty()) text += "\n\n";
         text += std::to_string(i + 1) + ". " + hit.title + "\n";
         text += hit.url + "\n";
-        std::string snippet = hit.snippet;
+        std::string snippet = truncateUtf8(hit.snippet, 360);
         // 单条摘要太长会挤掉其它结果
-        if (snippet.size() > 360) {
-            std::size_t cut = 360;
-            while (cut > 0 && (static_cast<unsigned char>(snippet[cut]) & 0xC0) == 0x80) --cut;
-            snippet = snippet.substr(0, cut) + "…";
-        }
         if (!snippet.empty()) text += snippet + "\n";
         std::string meta;
         if (!hit.site.empty()) meta = hit.site;
@@ -380,11 +299,7 @@ std::string formatSearchHits(const std::vector<SearchHit>& hits, std::size_t max
         if (!meta.empty()) text += "(" + meta + ")\n";
         if (text.size() >= maxBytes) break;
     }
-    if (text.size() > maxBytes) {
-        std::size_t cut = maxBytes;
-        while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
-        text = text.substr(0, cut) + "…";
-    }
+    text = truncateUtf8(text, maxBytes);
     return text;
 }
 

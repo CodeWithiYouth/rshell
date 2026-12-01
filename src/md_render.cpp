@@ -3,27 +3,19 @@
 
 #include <algorithm>
 
+#include "ui_gdi.h"
+
 namespace rshell::md {
 
 namespace {
 
-int textWidth(HDC dc, const std::wstring& text, HFONT font) {
-    if (text.empty() || !font) return 0;
-    HGDIOBJ old = SelectObject(dc, font);
-    SIZE size{};
-    GetTextExtentPoint32W(dc, text.data(), static_cast<int>(text.size()), &size);
-    SelectObject(dc, old);
-    return size.cx;
-}
+// 文字度量在 ui_gdi.cpp，与主窗口 / AI 面板共用同一份
+using rshell::ui::textFitCount;
+using rshell::ui::textHeight;
+using rshell::ui::textWidth;
 
-int fontHeight(HDC dc, HFONT font) {
-    if (!font) return 16;
-    HGDIOBJ old = SelectObject(dc, font);
-    TEXTMETRICW metrics{};
-    GetTextMetricsW(dc, &metrics);
-    SelectObject(dc, old);
-    return metrics.tmHeight > 0 ? metrics.tmHeight : 16;
-}
+// 排版本身的行高兜底值
+int fontHeight(HDC dc, HFONT font) { return textHeight(dc, font, 16); }
 
 HFONT fontFor(const Style& style, const Run& run, HFONT overrideFont) {
     if (run.code) return style.mono ? style.mono : style.normal;
@@ -33,26 +25,20 @@ HFONT fontFor(const Style& style, const Run& run, HFONT overrideFont) {
     return style.normal;
 }
 
-// 在 maxWidth 内最多能放几个字符。
-// 用 GetTextExtentExPointW 一次问出来（原来的二分要调 10 次左右，
-// 中文长段落里这一项就是排版的大头）。
+// 在 maxWidth 内最多能放几个字符。测量在 ui::textFitCount：一次 GetTextExtentExPointW
+// 问出来（原来的二分要调 10 次左右，中文长段落里这一项就是排版的大头），
+// 并且不会把代理对劈成两半。
 int fitChars(HDC dc, const std::wstring& text, std::size_t start, int maxWidth, HFONT font) {
-    if (start >= text.size() || maxWidth <= 0) return 0;
-    const int len = static_cast<int>(text.size() - start);
-    HGDIOBJ old = SelectObject(dc, font);
-    int fit = 0;
-    SIZE size{};
-    const BOOL ok =
-        GetTextExtentExPointW(dc, text.data() + start, len, maxWidth, &fit, nullptr, &size);
-    SelectObject(dc, old);
-    if (!ok) {
-        // 极端情况（字体没选上）退回逐字判断，至少不崩
-        fit = std::min(len, 1);
-    }
-    if (fit <= 0) fit = 1;  // 至少放一个字符，避免死循环
-    if (start + static_cast<std::size_t>(fit) < text.size()) {
-        const wchar_t next = text[start + static_cast<std::size_t>(fit)];
-        if (next >= 0xDC00 && next <= 0xDFFF && fit > 1) --fit;  // 别切开代理对
+    return static_cast<int>(textFitCount(dc, text, start, text.size(), maxWidth, font));
+}
+
+// 断行位置：拉丁文优先落在空格之后，CJK 没有空格就逐字断；
+// 单词比整行还长（长 URL、长标识符）才从中间硬切，避免一行只剩一个词根。
+std::size_t wrapCount(const std::wstring& text, std::size_t start, std::size_t fit) {
+    const std::size_t end = start + fit;
+    if (end >= text.size()) return fit;
+    for (std::size_t i = end; i > start + 1; --i) {
+        if (text[i - 1] == L' ') return i - start;
     }
     return fit;
 }
@@ -127,8 +113,9 @@ int emitInline(HDC dc, int x, int y, int width, const std::vector<Run>& runs, co
                 cx = x;
                 continue;
             }
-            const int count = fitChars(dc, run.text, pos, avail, font);
+            int count = fitChars(dc, run.text, pos, avail, font);
             if (count <= 0) break;
+            count = static_cast<int>(wrapCount(run.text, pos, static_cast<std::size_t>(count)));
             if (emit)
                 emitText(out, cx, cy, run.text.substr(pos, static_cast<std::size_t>(count)), font,
                          runColor);

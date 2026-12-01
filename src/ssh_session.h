@@ -11,6 +11,8 @@
 
 namespace rshell {
 
+bool sshTransportError(int code);
+
 struct ConnectionOptions {
     std::string host;
     int port = 22;
@@ -60,6 +62,8 @@ public:    explicit SshSession(ConnectionOptions options);
     // 建立 TCP 连接 -> 握手 -> 校验主机密钥 -> 认证
     void connect();
     void disconnect();
+    void enableTransportKeepAlive();
+    bool socketClosed() const;
 
     // 执行远端命令，转发 stdout/stderr，stdin 非终端时透传其内容。
     // 返回远端进程退出码；协议错误抛 Error。

@@ -2,7 +2,7 @@
 #include "progress.h"
 
 #include <cstdio>
-#include <iostream>
+#include <string>
 
 #include "util.h"
 
@@ -24,6 +24,15 @@ bool stderrIsTty() {
 #endif
 }
 
+// 进度条只是往 stderr 写一段文本。走 std::cerr 的话，凡是链上 progress.obj 的
+// 程序（GUI 也链它）都得连带链上 iostream。
+void emit(const std::string& text) {
+    std::fwrite(text.data(), 1, text.size(), stderr);
+    std::fflush(stderr);
+}
+
+std::string clearLine() { return std::string("\r") + std::string(96, ' ') + "\r"; }
+
 }  // namespace
 
 ProgressBar::ProgressBar(std::string label, std::uint64_t total, bool enabled)
@@ -34,9 +43,7 @@ ProgressBar::ProgressBar(std::string label, std::uint64_t total, bool enabled)
 }
 
 ProgressBar::~ProgressBar() {
-    if (enabled_ && drawn_ && !finished_) {
-        std::cerr << "\r" << std::string(96, ' ') << "\r" << std::flush;
-    }
+    if (enabled_ && drawn_ && !finished_) emit(clearLine());
 }
 
 std::string ProgressBar::line(std::uint64_t done) const {
@@ -44,10 +51,11 @@ std::string ProgressBar::line(std::uint64_t done) const {
 }
 
 void ProgressBar::render(std::uint64_t done, bool newline) {
-    std::string text = line(done);
-    std::cerr << "\r" << text;
-    if (text.size() < 96) std::cerr << std::string(96 - text.size(), ' ');
-    std::cerr << (newline ? "\n" : "") << std::flush;
+    // 原来分三次写 cerr；拼成一个串一次写完，少两次流操作
+    std::string painted = "\r" + line(done);
+    if (painted.size() < 96) painted.append(96 - painted.size(), ' ');
+    if (newline) painted += '\n';
+    emit(painted);
     drawn_ = true;
 }
 
@@ -72,7 +80,7 @@ void ProgressBar::finish(std::uint64_t done, bool success) {
     if (success) {
         render(done, true);
     } else {
-        std::cerr << "\r" << std::string(96, ' ') << "\r" << std::flush;
+        emit(clearLine());
         drawn_ = false;
     }
 }

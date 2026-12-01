@@ -3,6 +3,8 @@
 
 #include <algorithm>
 
+#include "util.h"
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -41,79 +43,9 @@ bool unprotect(wchar_t* data, std::size_t bytes) {
 #endif
 }
 
-// 把一段字节清零（长度按字节）
-void wipeBytes(wchar_t* data, std::size_t bytes) {
-    if (!data || bytes == 0) return;
-#ifdef _WIN32
-    SecureZeroMemory(data, bytes);
-#else
-    std::fill_n(data, bytes / sizeof(wchar_t), L'\0');
-#endif
-}
-
-// 锁进工作集：被锁的页不会被写进 pagefile，也不会被换出
-bool lockPages(const wchar_t* data, std::size_t bytes) {
-#ifdef _WIN32
-    if (!data || bytes == 0) return false;
-    return VirtualLock(const_cast<wchar_t*>(data), bytes) != FALSE;
-#else
-    (void)data;
-    (void)bytes;
-    return false;
-#endif
-}
-
-void unlockPages(const wchar_t* data, std::size_t bytes) {
-#ifdef _WIN32
-    if (!data || bytes == 0) return;
-    VirtualUnlock(const_cast<wchar_t*>(data), bytes);
-#else
-    (void)data;
-    (void)bytes;
-#endif
-}
-
-// UTF-8 <-> UTF-16LE；非 Windows 上按字节直通（GUI 只在 Windows 构建）
-std::wstring widen(const std::string& utf8) {
-#ifdef _WIN32
-    if (utf8.empty()) return std::wstring();
-    const int len = MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
-                                        static_cast<int>(utf8.size()), nullptr, 0);
-    if (len <= 0) return std::wstring();
-    std::wstring out(static_cast<std::size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), len);
-    return out;
-#else
-    return std::wstring(utf8.begin(), utf8.end());
-#endif
-}
-
-std::string narrow(const std::wstring& wide) {
-#ifdef _WIN32
-    if (wide.empty()) return std::string();
-    const int len = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
-                                        nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return std::string();
-    std::string out(static_cast<std::size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), len,
-                        nullptr, nullptr);
-    return out;
-#else
-    return std::string(wide.begin(), wide.end());
-#endif
-}
-
 }  // namespace
 
-void wipeWideString(std::wstring& text) {
-    if (text.empty()) return;
-#ifdef _WIN32
-    SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t));
-#else
-    std::fill(text.begin(), text.end(), L'\0');
-#endif
-    text.clear();
-}
+// 清零与锁页都在 secret.h：这里只负责 CryptProtectMemory 那一层
 
 ProtectedSecret::~ProtectedSecret() { clear(); }
 
@@ -196,14 +128,14 @@ std::wstring ProtectedSecret::reveal() const {
 }
 
 void ProtectedSecret::assignUtf8(const std::string& utf8) {
-    std::wstring plain = widen(utf8);
+    std::wstring plain = toWide(utf8);
     assign(plain);
     wipeWideString(plain);
 }
 
 std::string ProtectedSecret::revealUtf8() const {
     std::wstring plain = reveal();
-    std::string utf8 = narrow(plain);
+    std::string utf8 = toUtf8(plain);
     wipeWideString(plain);
     return utf8;
 }

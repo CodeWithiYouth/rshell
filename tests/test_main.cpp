@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -156,6 +157,156 @@ void testFormatting() {
     CHECK_EQ(formatMode(0120777), std::string("lrwxrwxrwx"));
     CHECK_EQ(formatMode(0104755), std::string("-rwsr-xr-x"));
     CHECK_EQ(formatMode(0), std::string("----------"));
+}
+
+// 这次瘦身换掉的几件标准库工具，都拿它们原来的参照实现当对照跑一遍
+void testFileIoAndSearchHelpers() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "rshell_fileio_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const std::string base = pathToUtf8(dir);
+
+    // --- 定长字符集查找：和 string 自己的 find_*_of 逐一对齐
+    const char* samples[] = {
+        "", "a", "/", "//", "/a/b", "a/b/", "C:\\dir\\file.txt", " \t= ", "0123456789",
+        "1.9-rc1", "  \r\n  ", "a,b,c", "\r\n\x1b[2J", "中文/路径",
+    };
+    const char* sets[] = {"/", "/\\", "/\\:", " \t=", "0123456789", " \t\r", " \t*", "\r\n\x1b", "."};
+    for (const char* sample : samples) {
+        const std::string text(sample);
+        for (const char* set : sets) {
+            const std::string chars(set);
+            CHECK_EQ(findFirstOf(text, chars), text.find_first_of(chars));
+            CHECK_EQ(findFirstOf(text, chars, 2), text.find_first_of(chars, 2));
+            CHECK_EQ(findFirstNotOf(text, chars), text.find_first_not_of(chars));
+            CHECK_EQ(findFirstNotOf(text, chars, 1), text.find_first_not_of(chars, 1));
+            CHECK_EQ(findLastOf(text, chars), text.find_last_of(chars));
+            CHECK_EQ(findLastNotOf(text, chars), text.find_last_not_of(chars));
+        }
+    }
+    CHECK_EQ(findLastOfW(std::wstring(L"archive.tar.gz"), L"."),
+             std::wstring(L"archive.tar.gz").find_last_of(L"."));
+    CHECK_EQ(findLastOfW(std::wstring(L"C:\\dir\\f"), L"\\/"),
+             std::wstring(L"C:\\dir\\f").find_last_of(L"\\/"));
+    CHECK_EQ(findLastOfW(std::wstring(L"no-dot"), L"."), std::string::npos);
+
+    // --- splitFields：和 istringstream >> 的切法对齐（原来 config 用的就是它）
+    const char* splits[] = {"", " ", "a", "a b", "  a  b  ", "a\tb\nc", "a\t\tb", "\ta\n",
+                            "中文 路径 x"};
+    for (const char* input : splits) {
+        std::istringstream iss(input);
+        std::vector<std::string> want;
+        std::string word;
+        while (iss >> word) want.push_back(word);
+        const std::vector<std::string> got = splitFields(input);
+        CHECK_EQ(got.size(), want.size());
+        for (std::size_t i = 0; i < want.size() && i < got.size(); ++i) CHECK_EQ(got[i], want[i]);
+    }
+
+    // --- BinaryFile：打开 / 读写 / 追加 / 截断 / 定位 / 出错
+    std::string all;
+    char buf[8] = {0};
+    {
+        const std::string file = base + "/roundtrip.bin";
+        BinaryFile out;
+        CHECK(out.openWrite(file));
+        CHECK(out.write("abc", 3));
+        CHECK(out.flush());
+        out.close();
+        CHECK(!out.open());
+
+        BinaryFile in;
+        CHECK(in.openRead(file));
+        std::uint64_t size = 0;
+        CHECK(in.size(size));
+        CHECK_EQ(size, 3ull);
+        CHECK_EQ(in.read(buf, sizeof(buf)), 3u);
+        CHECK_EQ(std::string(buf, 3), std::string("abc"));
+        CHECK_EQ(in.read(buf, sizeof(buf)), 0u);  // 到文件尾，不是错误
+        CHECK(!in.error());
+
+        CHECK(out.openWrite(file, true));  // 追加
+        CHECK(out.writeText("def"));
+        out.close();
+        CHECK(readFileBytes(file, all));
+        CHECK_EQ(all, std::string("abcdef"));
+
+        CHECK(out.openWrite(file));  // 默认截断
+        CHECK(out.writeText("x"));
+        out.close();
+        CHECK(readFileBytes(file, all));
+        CHECK_EQ(all, std::string("x"));
+
+        CHECK(in.openRead(file));
+        CHECK(in.seek(0));
+        CHECK_EQ(in.read(buf, 1), 1u);
+        CHECK_EQ(buf[0], 'x');
+        CHECK(in.seek(1 << 20));  // 续传用的大偏移：越过文件尾不报错，读到 0
+        CHECK_EQ(in.read(buf, 4), 0u);
+
+        CHECK(writeFileBytes(file, std::string()));  // 空内容 = 空文件，不是失败
+        CHECK(readFileBytes(file, all));
+        CHECK(all.empty());
+
+        CHECK(!readFileBytes(base + "/missing.bin", all));      // 不存在：返回 false
+        CHECK(!writeFileBytes(base + "/nope/deep.bin", "x"));   // 目录不存在：返回 false
+    }
+
+    // --- readFileLines：和「while (getline) 再剥行尾 \r」对齐（ini / config 原来就这么读）
+    const char* contents[] = {"",   "\n",     "a",          "a\n",        "a\nb",
+                              "a\nb\n", "a\r\nb\r\n", "a\r\n\r\nb",  "\n\n",
+                              "a\n\n",     "中文\n第二行\r\n", "no-newline-at-end"};
+    for (const char* content : contents) {
+        const std::string file = base + "/lines.txt";
+        CHECK(writeFileBytes(file, std::string(content)));
+        std::vector<std::string> got;
+        CHECK(readFileLines(file, got));
+
+        std::vector<std::string> want;
+        std::istringstream iss(content);
+        std::string raw;
+        while (std::getline(iss, raw)) {
+            if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+            want.push_back(raw);
+        }
+        CHECK_EQ(got.size(), want.size());
+        for (std::size_t i = 0; i < want.size() && i < got.size(); ++i) CHECK_EQ(got[i], want[i]);
+    }
+
+    // --- writeFileAtomic：写、覆盖、不留 .tmp、父目录自己建
+    {
+        const std::string file = base + "/atomic.cfg";
+        std::string error;
+        CHECK(writeFileAtomic(utf8ToPath(file), "first", &error));
+        CHECK(error.empty());
+        CHECK(readFileBytes(file, all));
+        CHECK_EQ(all, std::string("first"));
+        CHECK(writeFileAtomic(utf8ToPath(file), "second", &error));
+        CHECK(readFileBytes(file, all));
+        CHECK_EQ(all, std::string("second"));
+        CHECK(!fs::exists(utf8ToPath(file + ".tmp")));
+        CHECK(writeFileAtomic(utf8ToPath(base + "/sub/dir/x.cfg"), "y", &error));
+        CHECK(readFileBytes(base + "/sub/dir/x.cfg", all));
+        CHECK_EQ(all, std::string("y"));
+    }
+
+    // --- 时间文本：和 strftime 的 %Y-%m-%d %H:%M 对齐（含 1970 之前）
+    const std::int64_t epochs[] = {0, 1, 951782400, 1700000000, 2147483647, 9999999999, -1, -86400};
+    for (const std::int64_t epoch : epochs) {
+        std::time_t t = static_cast<std::time_t>(epoch);
+        std::tm tm{};
+#ifdef _WIN32
+        if (localtime_s(&tm, &t) != 0) continue;
+#else
+        if (localtime_r(&t, &tm) == nullptr) continue;
+#endif
+        char want[32];
+        std::strftime(want, sizeof(want), "%Y-%m-%d %H:%M", &tm);
+        CHECK_EQ(formatTimestamp(epoch), std::string(want));
+    }
+    CHECK_EQ(isoNow().size(), 19u);  // YYYY-MM-DD HH:MM:SS
 }
 
 void testRemoteTarget() {
@@ -2096,11 +2247,11 @@ void testAiToolPolicy() {
     // UTF-8 边界截断：不能把「中」劈成半个字符
     bool truncated = false;
     const std::string chinese = "中文测试";
-    const std::string cut = ai::truncateUtf8(chinese, 4, truncated);
+    const std::string cut = truncateUtf8(chinese, 4, truncated);
     CHECK(truncated);
     CHECK_EQ(cut, std::string("中"));
     truncated = false;
-    CHECK_EQ(ai::truncateUtf8("abc", 10, truncated), std::string("abc"));
+    CHECK_EQ(truncateUtf8("abc", 10, truncated), std::string("abc"));
     CHECK(!truncated);
 }
 
@@ -3100,6 +3251,60 @@ void testMarkdownParse() {
     CHECK(!parse(L"```\nabc").empty());
     CHECK(parse(L"").empty());
     CHECK(!parse(L"| a | b |\n| 不是分隔行 |\n").empty());
+
+    // 未闭合的行内标记当字面字符：流式中途的半截 ** 不该把后半段染成粗体
+    std::wstring flat;
+    bool leaked = false;
+    for (const Run& run : parseInline(L"a **b c")) {
+        if (run.bold) leaked = true;
+        flat += run.text;
+    }
+    CHECK(!leaked);
+    CHECK(flat == L"a **b c");
+
+    flat.clear();
+    leaked = false;
+    for (const Run& run : parseInline(L"a `b")) {
+        if (run.code) leaked = true;
+        flat += run.text;
+    }
+    CHECK(!leaked);
+    CHECK(flat == L"a `b");
+
+    // 嵌套：* 里的 ** 各自成对
+    bool nestedBold = false, nestedItalic = false;
+    for (const Run& run : parseInline(L"*a **b** c*")) {
+        if (run.bold && run.text == L"b") nestedBold = true;
+        if (run.italic) nestedItalic = true;
+    }
+    CHECK(nestedBold);
+    CHECK(nestedItalic);
+
+    // 段落合并：模型自己折出来的软换行不该变成硬换行，也不该每行带一份块间距
+    const std::vector<Block> merged = parse(L"first line\nsecond line\nthird\n\nnew para");
+    CHECK_EQ(merged.size(), static_cast<std::size_t>(2));
+    flat.clear();
+    for (const Run& run : merged[0].runs) flat += run.text;
+    CHECK(flat == L"first line second line third");
+    CHECK(merged[1].runs.front().text == L"new para");
+
+    // 列表 / 引用 / 代码块 / 标题都会把段落切断
+    int paras = 0, listItems = 0, quoted = 0, fenced = 0, titled = 0;
+    for (const Block& block : parse(L"para\n- a\n- b\n> q\n```\nx\n```\n# h")) {
+        switch (block.kind) {
+            case BlockKind::Paragraph: ++paras; break;
+            case BlockKind::Bullet: ++listItems; break;
+            case BlockKind::Quote: ++quoted; break;
+            case BlockKind::Code: ++fenced; break;
+            case BlockKind::Heading: ++titled; break;
+            default: break;
+        }
+    }
+    CHECK_EQ(paras, 1);
+    CHECK_EQ(listItems, 2);
+    CHECK_EQ(quoted, 1);
+    CHECK_EQ(fenced, 1);
+    CHECK_EQ(titled, 1);
 }
 void testAiSettings() {
     const fs::path dir =
@@ -3185,6 +3390,7 @@ int main() {
     testRemotePaths();
     testGlob();
     testFormatting();
+    testFileIoAndSearchHelpers();
     testRemoteTarget();
     testModeParsing();
     testSshConfig();

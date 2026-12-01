@@ -169,7 +169,4 @@ bool readPathDenied(const std::string& path, const std::vector<std::string>& pat
 // 替换疑似凭据，返回替换处数。不会改变文本长度以外的语义，只用于回灌模型的内容。
 std::size_t redactSecrets(std::string& text);
 
-// 按 UTF-8 边界截断到 maxBytes 以内；发生截断时 truncated 置 true
-std::string truncateUtf8(const std::string& text, std::size_t maxBytes, bool& truncated);
-
 }  // namespace rshell::ai

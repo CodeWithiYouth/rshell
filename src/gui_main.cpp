@@ -14,13 +14,7 @@
 #include <shellapi.h>
 #include <windowsx.h>
 
-// GDI+ 只用来画抗锯齿圆角/圆点：系统自带 gdiplus.dll，编译期多出十几 KB，
-// 换来卡片、按钮的平滑边缘（纯 GDI 的 RoundRect 台阶很明显）。
-// gdiplus.h 依赖 COM 接口声明，windows.h 在 WIN32_LEAN_AND_MEAN 下不包含，需显式引入。
-#include <objidl.h>
-#include <ole2.h>
 #include <shlobj.h>
-#include <gdiplus.h>
 #include <libssh2_sftp.h>
 
 #include <algorithm>
@@ -33,11 +27,10 @@
 #include <cstring>
 #include <cwchar>
 #include <deque>
-#include <fstream>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -48,17 +41,23 @@
 #include "ai_ssh_backend.h"
 #include "ai_tab.h"
 #include "dnd_virtual_file.h"
+#include "ini.h"
 #include "mcp_server.h"
 #include "protected_secret.h"
 #include "remote_fs.h"
 #include "reconnect.h"
 #include "resource.h"
+#include "secret.h"
 #include "session_store.h"
 #include "ssh_session.h"
 #include "ssh_shell.h"
 #include "shell_output_buffer.h"
 #include "terminal.h"
 #include "update_check.h"
+#include "ui_gdi.h"
+#include "ui_gdiplus.h"
+#include "ui_fonts.h"
+#include "ui_post.h"
 #include "ui_theme.h"
 #include "ui_animation.h"
 #include "util.h"
@@ -97,10 +96,17 @@ constexpr UINT_PTR kCwdHookTimer1 = 2;
 constexpr UINT_PTR kCwdHookTimer2 = 3;
 constexpr UINT_PTR kCwdHookTimer3 = 4;
 constexpr UINT_PTR kCwdHookTimer4 = 5;
-// 定时器 id 与 tabId 一起编码成 tabId*8+id（见 mainProc 的 WM_TIMER 分发）
+// 每个会话一组定时器，共用主窗口的 WM_TIMER：Win32 只给一个数字，
+// 于是标签号和槽位挤在同一个 id 里（槽位见上，编码见 sessionTimerId，
+// 解码见 mainProc 的 WM_TIMER 分发）。两边必须用同一套算法，所以只留这一处写法。
+constexpr UINT_PTR kTimerSlots = 8;  // 每个标签最多 8 个定时器
 constexpr UINT_PTR kReconnectTimer = 6;
 constexpr UINT_PTR kUpdateCheckTimer = 7;
 constexpr UINT_PTR kShellFlushTimer = 0;
+
+inline UINT_PTR sessionTimerId(UINT_PTR tabId, UINT_PTR slot) {
+    return tabId * kTimerSlots + slot;
+}
 
 enum : int {
     ID_LIST = 1001,
@@ -193,6 +199,7 @@ struct SessionState {
     int statusFontSize = 16;
     bool connecting = false;
     UINT_PTR connectionId = 0;
+    std::optional<Session> connectionConfig; // 自动重连沿用本轮连接的目标
     bool searchOpen = false;
     bool searchDirty = false;
     std::vector<TerminalMatch> searchMatches;
@@ -219,8 +226,8 @@ struct SessionState {
     int reconnectAttempt = 0;        // 已经排过几次（0 表示还没开始）
     bool reconnectTimerSet = false;
     std::string reconnectSession;    // 掉线时的会话名
-    bool fsRecoveryPending = false;   // 终端已恢复，独立文件连接仍在恢复
-    int fsRecoveryAttempt = 0;
+    bool fsRecoveryPending = false;   // 独立文件连接正在恢复，队列仍可用
+    UINT_PTR fsConnectionId = 0;
     bool fsFailed = false;       // 独立连接失败（左侧显示原因）
     std::string fsPath;          // 当前远端目录
     std::string fsHome;          // 登录后的 home
@@ -363,10 +370,8 @@ struct App : SessionState {
     int ascent = 14;
     int uiTextH = 16;  // 界面字体一行的高度：单行输入框按它做垂直居中
 
-    HDC memDC = nullptr;
-    HBITMAP memBmp = nullptr;
-    int bmpW = 0;
-    int bmpH = 0;
+    // 终端双缓冲（ui_gdi.h）：尺寸不变时复用同一块位图
+    ui::BackBuffer termBackBuffer;
 
     // 字形回退：主字体缺字时按 Unicode 码点挑选回退字体（避免 TUI 边框/CJK 错位）
     std::vector<HFONT> fallbackFonts;
@@ -466,29 +471,8 @@ struct UiMotion {
     bool enabled = true, timerArmed = false, connectionRepaint = false;
 } g_uiMotion;
 
-struct MainBackBuffer {
-    HDC dc = nullptr;
-    HBITMAP bitmap = nullptr;
-    HGDIOBJ original = nullptr;
-    int width = 0, height = 0;
-    void reset() {
-        if (dc && original) SelectObject(dc, original);
-        if (bitmap) DeleteObject(bitmap);
-        if (dc) DeleteDC(dc);
-        dc = nullptr; bitmap = nullptr; original = nullptr;
-        width = height = 0;
-    }
-    bool ensure(HDC reference, int w, int h) {
-        if (dc && width == w && height == h) return true;
-        reset();
-        dc = CreateCompatibleDC(reference);
-        bitmap = CreateCompatibleBitmap(reference, w, h);
-        if (!dc || !bitmap) { reset(); return false; }
-        original = SelectObject(dc, bitmap);
-        width = w; height = h;
-        return true;
-    }
-} g_mainBackBuffer;
+// 主窗口双缓冲（与终端各一份：两者尺寸不同，共用一个会来回重建）
+ui::BackBuffer g_mainBackBuffer;
 
 // 活动标签的状态放在 App 的基类中，以复用现有终端/SFTP 绘制代码；
 // 其余标签保存在各自的堆对象中。后端本体不随状态移动，工作线程始终持有原连接。
@@ -501,6 +485,32 @@ std::atomic<bool> g_applicationClosing{false};
 
 bool foregroundSession() { return g_app.tabId == g_selectedTabId; }
 
+// 自绘窗口类的注册只差 style / 光标 / 背景 / 是否带程序图标
+bool registerWindowClass(WNDPROC proc, const wchar_t* name, UINT style = 0,
+                         LPCWSTR cursor = IDC_ARROW, HBRUSH background = nullptr,
+                         bool appIcon = false) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = style;
+    wc.lpfnWndProc = proc;
+    wc.hInstance = g_app.inst;
+    wc.hCursor = LoadCursorW(nullptr, cursor);
+    wc.hbrBackground = background;
+    wc.lpszClassName = name;
+    if (appIcon) {
+        wc.hIcon = g_app.appIcon;
+        wc.hIconSm = g_app.appIconSmall;
+    }
+    return RegisterClassExW(&wc) != 0;
+}
+
+// 某个屏幕点所在显示器的工作区；拿不到监视器时退回整块屏幕
+RECT workAreaAt(POINT pt) {
+    MONITORINFO info{sizeof(MONITORINFO)};
+    if (GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &info)) return info.rcWork;
+    return RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+}
+
 void initializeSessionTabs() {
     if (!g_tabs.empty()) return;
     g_app.tabId = g_nextTabId++;
@@ -510,16 +520,27 @@ void initializeSessionTabs() {
     g_tabs.emplace_back(nullptr);
 }
 
-SessionState* findSessionState(UINT_PTR id, bool connection) {
-    if ((connection ? g_app.connectionId : g_app.tabId) == id) return &g_app;
+SessionState* findSessionState(UINT_PTR id, bool connection, bool fileChannel = false) {
+    auto matches = [&](const SessionState& state) {
+        return (connection ? state.connectionId : state.tabId) == id ||
+               (fileChannel && id != 0 && state.fsConnectionId == id);
+    };
+    if (matches(g_app)) return &g_app;
     for (auto& state : g_tabs)
-        if (state && (connection ? state->connectionId : state->tabId) == id) return state.get();
+        if (state && matches(*state)) return state.get();
     return nullptr;
+}
+
+bool fsAcceptsOperations() {
+    return g_app.fsReady ||
+           (g_app.fsRecoveryPending && !g_app.fsPath.empty() && g_app.fs->running());
 }
 
 void renameSessionTabs(const std::string& from, const std::string& to) {
     auto rename = [&](SessionState& state) {
         if (state.currentSession == from) state.currentSession = to;
+        if (state.connectionConfig && state.connectionConfig->name == from)
+            state.connectionConfig->name = to;
         if (state.pendingCredentialSession == from) {
             state.pendingCredentialSession = to;
             state.pendingCredentialTarget = credentialTarget(to);
@@ -550,10 +571,10 @@ private:
 };
 
 void setCwdTimer(UINT_PTR timer, UINT delay) {
-    SetTimer(g_app.main, g_app.tabId * 8 + timer, delay, nullptr);
+    SetTimer(g_app.main, sessionTimerId(g_app.tabId, timer), delay, nullptr);
 }
 void killCwdTimer(UINT_PTR timer) {
-    KillTimer(g_app.main, g_app.tabId * 8 + timer);
+    KillTimer(g_app.main, sessionTimerId(g_app.tabId, timer));
 }
 
 void newSessionTab();
@@ -579,6 +600,13 @@ bool armAutoReconnect();
 void runAutoReconnectAttempt();
 void messageWarn(const std::wstring& title, const std::wstring& text);
 void stopRemoteFs();
+
+// 文件通道没连上时统一给同一句提示，调用方只需要处理「没就绪」这一支
+bool requireFsReady() {
+    if (fsAcceptsOperations()) return true;
+    messageWarn(L"SFTP 未就绪", L"文件通道还没连上，请稍后再试。");
+    return false;
+}
 struct TransferConflictRequest {
     std::string path;
     std::atomic<int> decision{-1};
@@ -629,31 +657,6 @@ bool scrollDownloadPanel(POINT screen, int delta);
 void clearFinishedDownloads();
 int downloadsPanelHeight();
 void syncDownloadLayout();
-
-// ---------------------------------------------------------------- 辅助
-
-std::wstring toWide(const std::string& utf8) {
-    if (utf8.empty()) return std::wstring();
-    int len = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    std::wstring out(static_cast<std::size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), len);
-    return out;
-}
-
-std::string toUtf8(const std::wstring& wide) {
-    if (wide.empty()) return std::string();
-    int len = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0,
-                                  nullptr, nullptr);
-    std::string out(static_cast<std::size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), len,
-                        nullptr, nullptr);
-    return out;
-}
-
-std::string toUtf8(const wchar_t* text) { return text ? toUtf8(std::wstring(text)) : std::string(); }
-
-// 宽字符串清零后再释放：密码用完别留在堆里等下次分配捡到
-void wipeWide(std::wstring& text) { wipeWideString(text); }
 
 // ---------------------------------------------------------------- 口令存放位置
 //
@@ -731,56 +734,35 @@ void expireStatusNotices(ULONGLONG now) {
 }
 
 // 调试用：设置 RSHELL_TERM_DUMP=<文件> 可把远端原始输出保存下来，便于排查渲染问题
-std::ofstream* terminalDump() {
-    static std::ofstream out;
+BinaryFile* terminalDump() {
+    static BinaryFile out;
     static bool initialized = false;
     if (!initialized) {
         initialized = true;
         const char* path = std::getenv("RSHELL_TERM_DUMP");
-        if (path && *path) {
-            out.open(utf8ToPath(path), std::ios::binary | std::ios::trunc);
-        }
+        if (path && *path) out.openWrite(path);
     }
-    return out.is_open() ? &out : nullptr;
+    return out.open() ? &out : nullptr;
 }
 
 // 轻量日志：~/.rshell/gui.log（便于排查连接问题，不含密码）
 void guiLog(const std::string& text) {
-    std::ofstream out(utf8ToPath(homeDirectory() + "/.rshell/gui.log"),
-                      std::ios::binary | std::ios::app);
-    if (out) out << isoNow() << "  " << text << "\n";
+    appendFileBytes(homeDirectory() + "/.rshell/gui.log", isoNow() + "  " + text + "\n");
 }
 
 // ---------------------------------------------------------------- 字体与绘制
 
-// 按当前 DPI 缩放逻辑像素
-int dp(int value) { return MulDiv(value, g_app.dpi > 0 ? g_app.dpi : 96, 96); }
+// 按当前 DPI 缩放逻辑像素（缩放算法在 ui_gdi.h，AI 标签页用同一份）
+int dp(int value) { return ui::scaleDpi(value, g_app.dpi); }
 
-// 枚举回调：只要命中一次就够
-int CALLBACK foundFontProc(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lParam) {
-    *reinterpret_cast<int*>(lParam) = 1;
-    return 0;
-}
-
-// 字体是否真的装在系统里。
-// 不能用 GetTextFaceW 比较名字：中文系统上会返回本地化名（Microsoft YaHei -> 微软雅黑），
-// 直接比较会把明明存在的字体误判成缺失。EnumFontFamiliesEx 走字体映射，能吃别名。
-bool fontFaceAvailable(HDC dc, const wchar_t* face) {
-    LOGFONTW filter{};
-    filter.lfCharSet = DEFAULT_CHARSET;
-    wcscpy_s(filter.lfFaceName, face);
-    int found = 0;
-    EnumFontFamiliesExW(dc, &filter, foundFontProc, reinterpret_cast<LPARAM>(&found), 0);
-    return found != 0;
-}
-
-// 创建回退字体：字体没装就返回 nullptr（CreateFontIndirect 会静默换成别的字体）
-HFONT createFontChecked(const LOGFONTW& lf, const wchar_t* face) {
-    HDC dc = GetDC(g_app.term ? g_app.term : g_app.main);
-    const bool available = fontFaceAvailable(dc, face);
-    ReleaseDC(g_app.term ? g_app.term : g_app.main, dc);
-    if (!available) return nullptr;
-    return CreateFontIndirectW(&lf);
+// 创建回退字体：字体没装就返回 nullptr（CreateFontIndirect 会静默换成别的字体）。
+// 「字体到底装没装」的探测在 ui_fonts.cpp（中文系统的本地化名靠 EnumFontFamiliesEx 吃别名）。
+HFONT createFontChecked(int pixelSize, int weight, const wchar_t* face) {
+    HWND probe = g_app.term ? g_app.term : g_app.main;
+    HDC dc = GetDC(probe);
+    const bool available = ui::faceAvailable(dc, face);
+    ReleaseDC(probe, dc);
+    return available ? ui::makeFont(pixelSize, weight, face) : nullptr;
 }
 
 void createFonts() {
@@ -798,49 +780,26 @@ void createFonts() {
     g_app.glyphFontCache.clear();
     g_app.glyphRanges.clear();
 
-    LOGFONTW lf{};
-    lf.lfHeight = -dp(g_app.fontSize);
-    lf.lfWeight = FW_NORMAL;
-    lf.lfCharSet = DEFAULT_CHARSET;
-    lf.lfQuality = CLEARTYPE_QUALITY;
-    lf.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
-    wcscpy_s(lf.lfFaceName, L"Consolas");
-    g_app.font = CreateFontIndirectW(&lf);
-    lf.lfWeight = FW_BOLD;
-    g_app.fontBold = CreateFontIndirectW(&lf);
+    // 终端主字体：Consolas，固定字宽（列对齐靠它）
+    g_app.font = ui::makeFont(dp(g_app.fontSize), FW_NORMAL, L"Consolas", true);
+    g_app.fontBold = ui::makeFont(dp(g_app.fontSize), FW_BOLD, L"Consolas", true);
 
     // 回退字体链：符号 → emoji → 中日韩。Consolas 缺 ❯▶⏵ 之类的 dingbat，
     // 缺字形时若仍用主字体绘制，GDI 只会画 .notdef 方框（看起来像“？”）。
     static const wchar_t* kFallbacks[] = {
         L"Segoe UI Symbol", L"Segoe UI Emoji", L"Microsoft YaHei", L"MS Gothic", L"SimSun"};
     for (const wchar_t* face : kFallbacks) {
-        LOGFONTW fb = lf;
-        fb.lfWeight = FW_NORMAL;
-        fb.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
-        wcscpy_s(fb.lfFaceName, face);
-        HFONT normal = createFontChecked(fb, face);
-        fb.lfWeight = FW_BOLD;
-        HFONT boldFace = createFontChecked(fb, face);
-        g_app.fallbackFonts.push_back(normal);
-        g_app.fallbackFontsBold.push_back(boldFace);
+        g_app.fallbackFonts.push_back(createFontChecked(dp(g_app.fontSize), FW_NORMAL, face));
+        g_app.fallbackFontsBold.push_back(createFontChecked(dp(g_app.fontSize), FW_BOLD, face));
         g_app.fallbackNames.emplace_back(face);
     }
 
     // 界面字体：Segoe UI（中文自动落到系统字体链接的雅黑），
     // 另外两份用于标题与次级说明，避免所有文字一个粗细没有层次。
-    auto makeUiFont = [](int size, int weight, LPCWSTR face) {
-        LOGFONTW lf{};
-        lf.lfHeight = -dp(size);
-        lf.lfWeight = weight;
-        lf.lfCharSet = DEFAULT_CHARSET;
-        lf.lfQuality = CLEARTYPE_QUALITY;
-        wcscpy_s(lf.lfFaceName, face);
-        return CreateFontIndirectW(&lf);
-    };
-    g_app.uiFont = makeUiFont(13, FW_NORMAL, L"Segoe UI");
-    g_app.uiFontBold = makeUiFont(13, FW_SEMIBOLD, L"Segoe UI");
-    g_app.titleFont = makeUiFont(14, FW_SEMIBOLD, L"Segoe UI");
-    g_app.tinyFont = makeUiFont(11, FW_NORMAL, L"Segoe UI");
+    g_app.uiFont = ui::makeFont(dp(13), FW_NORMAL, L"Segoe UI");
+    g_app.uiFontBold = ui::makeFont(dp(13), FW_SEMIBOLD, L"Segoe UI");
+    g_app.titleFont = ui::makeFont(dp(14), FW_SEMIBOLD, L"Segoe UI");
+    g_app.tinyFont = ui::makeFont(dp(11), FW_NORMAL, L"Segoe UI");
 
     HDC dc = GetDC(g_app.term ? g_app.term : g_app.main);
     HGDIOBJ old = SelectObject(dc, g_app.font);
@@ -853,10 +812,7 @@ void createFonts() {
     g_app.cellW = sz.cx > 0 ? sz.cx : g_app.fontSize / 2;
 
     // 界面字体的行高：对话框里的单行输入框用它算垂直居中位置
-    SelectObject(dc, g_app.uiFont);
-    TEXTMETRICW uiTm{};
-    GetTextMetricsW(dc, &uiTm);
-    g_app.uiTextH = uiTm.tmHeight > 0 ? static_cast<int>(uiTm.tmHeight) : dp(16);
+    g_app.uiTextH = ui::textHeight(dc, g_app.uiFont, dp(16));
 
     SelectObject(dc, old);
     ReleaseDC(g_app.term ? g_app.term : g_app.main, dc);
@@ -922,212 +878,25 @@ HFONT fontForChar(HDC dc, char32_t ch, bool bold) {
     return chosen;
 }
 
-void destroyBackBuffer() {
-    if (g_app.memDC) {
-        DeleteDC(g_app.memDC);
-        g_app.memDC = nullptr;
-    }
-    if (g_app.memBmp) {
-        DeleteObject(g_app.memBmp);
-        g_app.memBmp = nullptr;
-    }
-    g_app.bmpW = 0;
-    g_app.bmpH = 0;
-}
-
-bool ensureBackBuffer(HDC ref, int width, int height) {
-    if (width <= 0 || height <= 0) return false;
-    if (g_app.memDC && g_app.bmpW == width && g_app.bmpH == height) return true;
-    destroyBackBuffer();
-    g_app.memDC = CreateCompatibleDC(ref);
-    g_app.memBmp = CreateCompatibleBitmap(ref, width, height);
-    if (!g_app.memDC || !g_app.memBmp) {
-        destroyBackBuffer();
-        return false;
-    }
-    SelectObject(g_app.memDC, g_app.memBmp);
-    g_app.bmpW = width;
-    g_app.bmpH = height;
-    return true;
-}
-
 // ---------------------------------------------------------------- 主题与绘制原语
 //
-// 配色常量已抽到 ui_theme.h，GUI 与 AI 面板共用同一份。
+// 配色常量在 ui_theme.h；填充、描边、文字度量、省略号、离屏位图在 ui_gdi.cpp。
+// 主窗口、AI 面板、AI 标签页、Markdown 排版共用同一份实现，改一处就全界面生效。
+using rshell::ui::drawHLine;
+using rshell::ui::drawText;
+using rshell::ui::ellipsize;
+using rshell::ui::ellipsizePath;
+using rshell::ui::fillCircle;
+using rshell::ui::fillRect;
+using rshell::ui::fillRoundRect;
+using rshell::ui::postPayload;
+using rshell::ui::takePayload;
+using rshell::ui::textWidth;
+using rshell::ui::wrappedHeight;
 
-ULONG_PTR g_gdiplusToken = 0;
-bool g_gdiplusReady = false;
-
-void startGdiplus() {
-    if (g_gdiplusReady) return;
-    Gdiplus::GdiplusStartupInput input;
-    g_gdiplusReady = Gdiplus::GdiplusStartup(&g_gdiplusToken, &input, nullptr) == Gdiplus::Ok;
-}
-
-void stopGdiplus() {
-    if (!g_gdiplusReady) return;
-    Gdiplus::GdiplusShutdown(g_gdiplusToken);
-    g_gdiplusReady = false;
-}
-
-inline Gdiplus::Color gpColor(std::uint32_t c, int alpha = 255) {
-    return Gdiplus::Color(static_cast<BYTE>(alpha), static_cast<BYTE>((c >> 16) & 0xFF),
-                          static_cast<BYTE>((c >> 8) & 0xFF), static_cast<BYTE>(c & 0xFF));
-}
-
-// 抗锯齿圆角矩形。纯 GDI 的 RoundRect 边缘是硬台阶，DPI 一高就很脏，
-// 所以卡片、按钮、胶囊标签统一走 GDI+ 路径。
-void fillRoundRect(HDC dc, const RECT& rc, int radius, std::uint32_t color,
-                   std::uint32_t borderColor = 0) {
-    const int w = rc.right - rc.left;
-    const int h = rc.bottom - rc.top;
-    if (w <= 0 || h <= 0) return;
-    const float fw = static_cast<float>(w);
-    const float fh = static_cast<float>(h);
-    const float r = static_cast<float>(std::min(radius, std::min(w, h) / 2));
-    if (!g_gdiplusReady) {
-        HBRUSH brush = CreateSolidBrush(toColorRef(color));
-        HGDIOBJ oldBrush = SelectObject(dc, brush);
-        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, static_cast<int>(r * 2),
-                  static_cast<int>(r * 2));
-        SelectObject(dc, oldPen);
-        SelectObject(dc, oldBrush);
-        DeleteObject(brush);
-        if (borderColor) {
-            HPEN pen = CreatePen(PS_SOLID, 1, toColorRef(borderColor));
-            HGDIOBJ oldPen2 = SelectObject(dc, pen);
-            HGDIOBJ oldBrush2 = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, static_cast<int>(r * 2),
-                      static_cast<int>(r * 2));
-            SelectObject(dc, oldBrush2);
-            SelectObject(dc, oldPen2);
-            DeleteObject(pen);
-        }
-        return;
-    }
-    Gdiplus::Graphics g(dc);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    Gdiplus::GraphicsPath path;
-    const float d = r * 2.0f;
-    const float x = static_cast<float>(rc.left);
-    const float y = static_cast<float>(rc.top);
-    if (r <= 0.0f) {
-        path.AddRectangle(Gdiplus::RectF(x, y, fw, fh));
-    } else {
-        path.AddArc(x, y, d, d, 180.0f, 90.0f);
-        path.AddArc(x + fw - d, y, d, d, 270.0f, 90.0f);
-        path.AddArc(x + fw - d, y + fh - d, d, d, 0.0f, 90.0f);
-        path.AddArc(x, y + fh - d, d, d, 90.0f, 90.0f);
-        path.CloseFigure();
-    }
-    Gdiplus::SolidBrush brush(gpColor(color));
-    g.FillPath(&brush, &path);
-    if (borderColor) {
-        Gdiplus::Pen pen(gpColor(borderColor), 1.0f);
-        g.DrawPath(&pen, &path);
-    }
-}
-
-void fillCircle(HDC dc, int centerX, int centerY, int radius, std::uint32_t color) {
-    if (radius <= 0) return;
-    if (!g_gdiplusReady) {
-        HBRUSH brush = CreateSolidBrush(toColorRef(color));
-        HGDIOBJ oldBrush = SelectObject(dc, brush);
-        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        Ellipse(dc, centerX - radius, centerY - radius, centerX + radius + 1, centerY + radius + 1);
-        SelectObject(dc, oldPen);
-        SelectObject(dc, oldBrush);
-        DeleteObject(brush);
-        return;
-    }
-    Gdiplus::Graphics g(dc);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    Gdiplus::SolidBrush brush(gpColor(color));
-    g.FillEllipse(&brush, static_cast<float>(centerX - radius), static_cast<float>(centerY - radius),
-                  static_cast<float>(radius * 2), static_cast<float>(radius * 2));
-}
-
-void fillRect(HDC dc, const RECT& rc, std::uint32_t color) {
-    HBRUSH brush = CreateSolidBrush(toColorRef(color));
-    FillRect(dc, &rc, brush);
-    DeleteObject(brush);
-}
-
-// 1px 分隔线（用填充而非 LineTo，避免画笔对齐抖动）
-void drawHLine(HDC dc, int x1, int x2, int y, std::uint32_t color) {
-    RECT r{x1, y, x2, y + 1};
-    fillRect(dc, r, color);
-}
-
-int textWidth(HDC dc, const std::wstring& text, HFONT font) {
-    if (text.empty()) return 0;
-    HGDIOBJ old = SelectObject(dc, font ? font : g_app.uiFont);
-    SIZE sz{};
-    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &sz);
-    SelectObject(dc, old);
-    return sz.cx;
-}
-
-void drawText(HDC dc, const std::wstring& text, RECT rc, std::uint32_t color, HFONT font,
-              UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE) {
-    if (text.empty()) return;
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, toColorRef(color));
-    HGDIOBJ old = SelectObject(dc, font ? font : g_app.uiFont);
-    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rc, flags | DT_NOPREFIX);
-    SelectObject(dc, old);
-}
-
-// 省略号截断：长会话名不能撑破卡片
-std::wstring ellipsize(HDC dc, const std::wstring& text, HFONT font, int maxWidth) {
-    if (text.empty() || maxWidth <= 0) return std::wstring();
-    if (textWidth(dc, text, font) <= maxWidth) return text;
-    const std::wstring dots = L"…";
-    int lo = 0;
-    int hi = static_cast<int>(text.size());
-    while (lo < hi) {
-        const int mid = (lo + hi + 1) / 2;
-        if (textWidth(dc, text.substr(0, static_cast<std::size_t>(mid)) + dots, font) <= maxWidth)
-            lo = mid;
-        else
-            hi = mid - 1;
-    }
-    return text.substr(0, static_cast<std::size_t>(lo)) + dots;
-}
-
-// 路径的中间省略：尾部（目录名本身）最有信息量，所以从右往左保留，
-// 前面补一个省略号。DT_PATH_ELLIPSIS 只按反斜杠切，Linux 路径用不上。
-std::wstring pathEllipsize(HDC dc, const std::wstring& text, HFONT font, int maxWidth) {
-    if (text.empty() || maxWidth <= 0) return std::wstring();
-    if (textWidth(dc, text, font) <= maxWidth) return text;
-    const std::wstring dots = L"…";
-    const std::wstring tail = L"/";
-    int lo = 0;
-    int hi = static_cast<int>(text.size());
-    while (lo < hi) {
-        const int mid = (lo + hi + 1) / 2;
-        std::wstring candidate = dots + tail +
-                                 text.substr(text.size() - static_cast<std::size_t>(mid));
-        if (textWidth(dc, candidate, font) <= maxWidth)
-            lo = mid;
-        else
-            hi = mid - 1;
-    }
-    if (lo <= 0) return dots;
-    std::size_t from = text.size() - static_cast<std::size_t>(lo);
-    // 尽量从一个目录分隔符之后开始，免得半截名字；整段都没有分隔符时保持现状
-    std::size_t cut = from;
-    while (cut > 0 && cut < text.size() && text[cut - 1] != L'/') ++cut;
-    if (cut < text.size()) from = cut;
-    return dots + tail + text.substr(from);
-}
-
-inline std::uint32_t dimColor(std::uint32_t fg, std::uint32_t bg) {
-    auto mix = [](std::uint32_t a, std::uint32_t b) { return std::uint32_t((a + b) / 2) & 0xFF; };
-    return (mix((fg >> 16) & 0xFF, (bg >> 16) & 0xFF) << 16) |
-           (mix((fg >> 8) & 0xFF, (bg >> 8) & 0xFF) << 8) | mix(fg & 0xFF, bg & 0xFF);
-}
+// GDI+ 的开关仍由主窗口掌握（退出前必须 shutdown），实现搬到 ui_gdi.cpp。
+void startGdiplus() { rshell::ui::initGdiplus(); }
+void stopGdiplus() { rshell::ui::shutdownGdiplus(); }
 
 bool isSelectedLine(std::size_t line, int col) {
     if (!g_app.hasSelection) return false;
@@ -1476,15 +1245,16 @@ void paintTerminal(HWND hwnd) {
     GetClientRect(hwnd, &client);
     const int width = client.right;
     const int height = client.bottom;
-    if (width <= 0 || height <= 0 || !ensureBackBuffer(dc, width, height)) {
+    ui::BackBuffer& back = g_app.termBackBuffer;
+    if (width <= 0 || height <= 0 || !back.ensure(dc, width, height)) {
         EndPaint(hwnd, &ps);
         return;
     }
 
-    const int paintState = SaveDC(g_app.memDC);
-    IntersectClipRect(g_app.memDC, ps.rcPaint.left, ps.rcPaint.top,
+    const int paintState = SaveDC(back.dc());
+    IntersectClipRect(back.dc(), ps.rcPaint.left, ps.rcPaint.top,
                       ps.rcPaint.right, ps.rcPaint.bottom);
-    drawTerminalGrid(g_app.memDC, width, height, GetFocus() == hwnd, true, &ps.rcPaint);
+    drawTerminalGrid(back.dc(), width, height, GetFocus() == hwnd, true, &ps.rcPaint);
     // 仅在首次打开的空终端显示引导，保留断开后的全部输出。
     if (g_app.currentSession.empty() && !g_app.connecting && !g_app.shell->running() &&
         g_app.termData.scrollbackCount() == 0 && width >= dp(320) && height >= dp(220)) {
@@ -1492,7 +1262,7 @@ void paintTerminal(HWND hwnd) {
         for (int row = 0; row < g_app.termData.rows() && blank; ++row)
             blank = g_app.termData.plainLine(static_cast<std::size_t>(row)).empty();
         if (blank) {
-            HDC mem = g_app.memDC;
+            HDC mem = back.dc();
             const int saved = SaveDC(mem);
             SetTextAlign(mem, TA_LEFT | TA_TOP);
             fillRoundRect(mem, RECT{0, 0, width - 1, height - 1}, dp(10),
@@ -1515,9 +1285,8 @@ void paintTerminal(HWND hwnd) {
             RestoreDC(mem, saved);
         }
     }
-    RestoreDC(g_app.memDC, paintState);
-    BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
-           ps.rcPaint.bottom - ps.rcPaint.top, g_app.memDC, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+    RestoreDC(back.dc(), paintState);
+    back.blit(dc, ps.rcPaint.left, ps.rcPaint.top, &ps.rcPaint);
     EndPaint(hwnd, &ps);
 }
 
@@ -1535,10 +1304,8 @@ std::wstring faceOfFont(HDC dc, HFONT font) {
 // 离屏渲染：把抓到的原始输出画成 BMP，用于核对渲染结果（含下划线等属性）
 bool renderDumpToBmp(const std::wstring& dumpPath, const std::wstring& outPath, int cols,
                      int rows) {
-    std::ifstream in(dumpPath, std::ios::binary);
-    if (!in) return false;
-    const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (data.empty()) return false;
+    std::string data;
+    if (!readFileBytes(toUtf8(dumpPath), data) || data.empty()) return false;
 
     if (g_app.dpi <= 0) g_app.dpi = wincompat::systemDpi();
     createFonts();
@@ -1586,7 +1353,7 @@ bool renderDumpToBmp(const std::wstring& dumpPath, const std::wstring& outPath, 
                 }
             }
         }
-        std::ofstream report(std::wstring(outPath) + L".fonts.txt", std::ios::binary | std::ios::trunc);
+        std::string report;
         for (const auto& entry : used) {
             char buf[64] = {0};
             std::snprintf(buf, sizeof(buf), "U+%04X -> ", entry.first);
@@ -1600,8 +1367,11 @@ bool renderDumpToBmp(const std::wstring& dumpPath, const std::wstring& outPath, 
                                     static_cast<int>(entry.second.size()), face.data(), need,
                                     nullptr, nullptr);
             }
-            report << buf << face << "\n";
+            report += buf;
+            report += face;
+            report += '\n';
         }
+        writeFileBytes(toUtf8(std::wstring(outPath) + L".fonts.txt"), report);
     }
 
 
@@ -1611,13 +1381,13 @@ bool renderDumpToBmp(const std::wstring& dumpPath, const std::wstring& outPath, 
         fh.bfType = 0x4D42;  // 'BM'
         fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
         fh.bfSize = fh.bfOffBits + static_cast<DWORD>(width) * 4u * static_cast<DWORD>(height);
-        std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
-        if (out) {
+        BinaryFile out;
+        if (out.openWrite(toUtf8(outPath))) {
             out.write(reinterpret_cast<const char*>(&fh), sizeof(fh));
             out.write(reinterpret_cast<const char*>(&bi.bmiHeader), sizeof(BITMAPINFOHEADER));
             out.write(static_cast<const char*>(bits),
-                      static_cast<std::streamsize>(width) * 4 * height);
-            ok = static_cast<bool>(out);
+                      static_cast<std::size_t>(width) * 4 * height);
+            ok = out.flush() && !out.error();
         }
     }
 
@@ -1759,48 +1529,10 @@ int scrollbarTargetOffset(HWND hwnd, int y) {
     return std::clamp(pos * history / travel, 0, history);
 }
 
-// 剪贴板常被别的程序短暂占用（刚在别处复制过就会这样），OpenClipboard 会直接失败，
-// 所以这里重试几次；返回 false 让调用方给用户一个明确提示，而不是静默失败。
-bool copyTextToClipboard(const std::wstring& text) {
-    const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        if (OpenClipboard(g_app.main)) {
-            EmptyClipboard();
-            bool ok = false;
-            if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-                if (void* dst = GlobalLock(mem)) {
-                    std::memcpy(dst, text.c_str(), bytes);
-                    GlobalUnlock(mem);
-                    ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
-                }
-                if (!ok) GlobalFree(mem);  // 成功时所有权已交给系统，不能再释放
-            }
-            CloseClipboard();
-            return ok;
-        }
-        Sleep(12);
-    }
-    return false;
-}
+// 剪贴板本身在 ui_gdi.h（占用时的重试也在那边）；这里只固定「以主窗口为 owner」
+bool copyTextToClipboard(const std::wstring& text) { return ui::clipboardWriteText(g_app.main, text); }
 
-bool clipboardText(std::wstring& out) {
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        if (OpenClipboard(g_app.main)) {
-            bool ok = false;
-            if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
-                if (const wchar_t* src = static_cast<const wchar_t*>(GlobalLock(data))) {
-                    out = src;
-                    GlobalUnlock(data);
-                    ok = true;
-                }
-            }
-            CloseClipboard();
-            return ok;
-        }
-        Sleep(12);
-    }
-    return false;
-}
+bool clipboardText(std::wstring& out) { return ui::clipboardReadText(g_app.main, out); }
 
 // 复制 / 粘贴 / 全选都是对终端做的：做完把键盘焦点交回终端。
 // 从菜单（☰ 或右键）触发时，弹窗关闭后焦点落在主窗口上，
@@ -1870,6 +1602,35 @@ std::string modifierSequence(int mod, char finalChar) {
 std::string modifierSequence(int mod, int code) {
     return "\x1b[" + std::to_string(code) + ";" + std::to_string(mod) + "~";
 }
+
+// 无修饰时走 ESC[1;mod<字母>（F1-F4 用 P/Q/R/S）；光标键还要区分 normal / SS3 两套
+struct LetterKey {
+    WORD vk;
+    char finalChar;
+    const char* normal;
+    const char* application;
+};
+constexpr LetterKey kLetterKeys[] = {
+    {VK_UP, 'A', "\x1b[A", "\x1bOA"},     {VK_DOWN, 'B', "\x1b[B", "\x1bOB"},
+    {VK_RIGHT, 'C', "\x1b[C", "\x1bOC"},  {VK_LEFT, 'D', "\x1b[D", "\x1bOD"},
+    {VK_HOME, 'H', "\x1b[H", "\x1bOH"},   {VK_END, 'F', "\x1b[F", "\x1bOF"},
+    {VK_F1, 'P', "\x1bOP", "\x1bOP"},     {VK_F2, 'Q', "\x1bOQ", "\x1bOQ"},
+    {VK_F3, 'R', "\x1bOR", "\x1bOR"},     {VK_F4, 'S', "\x1bOS", "\x1bOS"},
+};
+
+// 无修饰时走 ESC[<code>~
+struct TildeKey {
+    WORD vk;
+    int code;
+    const char* plain;
+};
+constexpr TildeKey kTildeKeys[] = {
+    {VK_INSERT, 2, "\x1b[2~"},  {VK_DELETE, 3, "\x1b[3~"},
+    {VK_F5, 15, "\x1b[15~"},   {VK_F6, 17, "\x1b[17~"},
+    {VK_F7, 18, "\x1b[18~"},   {VK_F8, 19, "\x1b[19~"},
+    {VK_F9, 20, "\x1b[20~"},   {VK_F10, 21, "\x1b[21~"},
+    {VK_F11, 23, "\x1b[23~"},  {VK_F12, 24, "\x1b[24~"},
+};
 
 int modifierCode(bool shift, bool alt, bool ctrl) {
     int mod = 1;
@@ -1963,31 +1724,19 @@ bool handleKeyDown(HWND hwnd, WPARAM key, bool alt) {
         return true;
     }
 
+    for (const LetterKey& k : kLetterKeys) {
+        if (k.vk != key) continue;
+        sendInput(modified ? modifierSequence(mod, k.finalChar)
+                           : cursorSequence(k.normal, k.application));
+        return true;
+    }
+    for (const TildeKey& k : kTildeKeys) {
+        if (k.vk != key) continue;
+        sendInput(modified ? modifierSequence(mod, k.code) : std::string(k.plain));
+        return true;
+    }
+
     switch (key) {
-        case VK_UP:
-            sendInput(modified ? modifierSequence(mod, 'A') : cursorSequence("\x1b[A", "\x1bOA"));
-            return true;
-        case VK_DOWN:
-            sendInput(modified ? modifierSequence(mod, 'B') : cursorSequence("\x1b[B", "\x1bOB"));
-            return true;
-        case VK_RIGHT:
-            sendInput(modified ? modifierSequence(mod, 'C') : cursorSequence("\x1b[C", "\x1bOC"));
-            return true;
-        case VK_LEFT:
-            sendInput(modified ? modifierSequence(mod, 'D') : cursorSequence("\x1b[D", "\x1bOD"));
-            return true;
-        case VK_HOME:
-            sendInput(modified ? modifierSequence(mod, 'H') : cursorSequence("\x1b[H", "\x1bOH"));
-            return true;
-        case VK_END:
-            sendInput(modified ? modifierSequence(mod, 'F') : cursorSequence("\x1b[F", "\x1bOF"));
-            return true;
-        case VK_INSERT:
-            sendInput(modified ? modifierSequence(mod, 2) : std::string("\x1b[2~"));
-            return true;
-        case VK_DELETE:
-            sendInput(modified ? modifierSequence(mod, 3) : std::string("\x1b[3~"));
-            return true;
         case VK_BACK:
             return false;  // 由 WM_CHAR 处理（区分 Backspace / Ctrl+Backspace）
         case VK_TAB:
@@ -2021,42 +1770,6 @@ bool handleKeyDown(HWND hwnd, WPARAM key, bool alt) {
                 g_app.termData.scrollView(-(g_app.termData.rows() - 1));
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            return true;
-        case VK_F1:
-            sendInput(modified ? modifierSequence(mod, 'P') : std::string("\x1bOP"));
-            return true;
-        case VK_F2:
-            sendInput(modified ? modifierSequence(mod, 'Q') : std::string("\x1bOQ"));
-            return true;
-        case VK_F3:
-            sendInput(modified ? modifierSequence(mod, 'R') : std::string("\x1bOR"));
-            return true;
-        case VK_F4:
-            sendInput(modified ? modifierSequence(mod, 'S') : std::string("\x1bOS"));
-            return true;
-        case VK_F5:
-            sendInput(modified ? modifierSequence(mod, 15) : std::string("\x1b[15~"));
-            return true;
-        case VK_F6:
-            sendInput(modified ? modifierSequence(mod, 17) : std::string("\x1b[17~"));
-            return true;
-        case VK_F7:
-            sendInput(modified ? modifierSequence(mod, 18) : std::string("\x1b[18~"));
-            return true;
-        case VK_F8:
-            sendInput(modified ? modifierSequence(mod, 19) : std::string("\x1b[19~"));
-            return true;
-        case VK_F9:
-            sendInput(modified ? modifierSequence(mod, 20) : std::string("\x1b[20~"));
-            return true;
-        case VK_F10:
-            sendInput(modified ? modifierSequence(mod, 21) : std::string("\x1b[21~"));
-            return true;
-        case VK_F11:
-            sendInput(modified ? modifierSequence(mod, 23) : std::string("\x1b[23~"));
-            return true;
-        case VK_F12:
-            sendInput(modified ? modifierSequence(mod, 24) : std::string("\x1b[24~"));
             return true;
         default:
             return false;
@@ -2482,7 +2195,7 @@ const Session* selectedSession() { return g_app.store.find(g_app.currentSession)
 // 自绘按钮的可用状态由按钮自己算，这里只负责触发重绘
 void updateButtons() {
     if (!foregroundSession()) return;
-    if (!g_app.fsReady && g_app.fsPathEdit) ShowWindow(g_app.fsPathEdit, SW_HIDE);
+    if (!fsAcceptsOperations() && g_app.fsPathEdit) ShowWindow(g_app.fsPathEdit, SW_HIDE);
     if (g_app.main) InvalidateRect(g_app.main, nullptr, FALSE);
     if (g_app.list) InvalidateRect(g_app.list, nullptr, FALSE);
 }
@@ -2628,6 +2341,7 @@ void disconnectSession() {
     stopRemoteFs();
     g_app.currentPassword.clear();
     g_app.currentKeyPassphrase.clear();
+    g_app.connectionConfig.reset();
     g_app.pendingCredentialTarget.clear();
     g_app.pendingCredentialSession.clear();
     g_app.pendingKeyCredentialTarget.clear();
@@ -2663,10 +2377,17 @@ void connectToSession(const Session& session, const std::wstring& password,
     stopCwdHook();
     g_app.shellGotOutput = false;
     g_app.lastShellOutputTick = g_app.lastKeyTick = 0;
-    // 上一轮连接可能还留着编辑跟踪；新连接不一定还是同一台主机
-    dropEditedFiles(g_app.connectionId);
+    const UINT_PTR previousConnection = g_app.connectionId;
+    if (!autoRetry) {
+        dropEditedFiles(previousConnection);
+        if (g_app.fsConnectionId) stopRemoteFs();
+    }
     g_app.connectionId = g_nextConnectionId++;
     const UINT_PTR connectionId = g_app.connectionId;
+    if (autoRetry) {
+        for (auto& edit : g_app.editedFiles)
+            if (edit.connectionId == previousConnection) edit.connectionId = connectionId;
+    }
     g_app.shellOutput->close();
     g_app.shell->close();  // 等旧工作线程结束后才能替换回调。
     g_app.shellOutput = std::make_shared<ShellOutputBuffer>();
@@ -2723,13 +2444,13 @@ void connectToSession(const Session& session, const std::wstring& password,
             });
         },
         [mainWindow, connectionId, source = shell.get()]() {
-            auto* reason = new std::string(source->closedReason());
-            if (!PostMessageW(mainWindow, WM_SHELL_CLOSED, connectionId, reinterpret_cast<LPARAM>(reason)))
-                delete reason;
+            postPayload(mainWindow, WM_SHELL_CLOSED, connectionId,
+                        new std::string(source->closedReason()));
         }});
 
     g_app.connecting = true;
     g_app.currentSession = session.name;
+    if (!autoRetry) g_app.connectionConfig = session;
     g_app.currentPassword.assign(password);
     g_app.currentKeyPassphrase.assign(keyPassphrase);
     if (preserveTerminal) {
@@ -2760,10 +2481,7 @@ void connectToSession(const Session& session, const std::wstring& password,
             PostMessageW(mainWindow, WM_CONNECT_OK, connectionId, 0);
         } catch (const std::exception& ex) {
             guiLog(std::string("连接失败：") + ex.what());
-            auto* message = new std::string(ex.what());
-            if (!PostMessageW(mainWindow, WM_CONNECT_FAIL, connectionId, reinterpret_cast<LPARAM>(message))) {
-                delete message;
-            }
+            postPayload(mainWindow, WM_CONNECT_FAIL, connectionId, new std::string(ex.what()));
         }
         shell.reset();  // 在 runtime 的生命周期内释放可能已被关闭标签放弃的连接。
     }).detach();
@@ -2773,7 +2491,7 @@ void connectToSession(const Session& session, const std::wstring& password,
 
 namespace {
 UINT_PTR reconnectTimerId(const SessionState& state) {
-    return static_cast<UINT_PTR>(state.tabId * 8) + kReconnectTimer;
+    return sessionTimerId(state.tabId, kReconnectTimer);
 }
 }  // namespace
 
@@ -2785,8 +2503,6 @@ void cancelAutoReconnect(bool dropCredentials) {
     g_app.reconnectPending = false;
     g_app.reconnectAttempt = 0;
     g_app.reconnectSession.clear();
-    g_app.fsRecoveryPending = false;
-    g_app.fsRecoveryAttempt = 0;
     if (dropCredentials) {
         g_app.currentPassword.clear();
         g_app.currentKeyPassphrase.clear();
@@ -2856,16 +2572,11 @@ void runAutoReconnectAttempt() {
             loadCredential(credentialTarget(session->name), saved, &error)) {
             password = toWide(saved);
             wipeString(saved);
-        } else {
-            guiLog("自动重连取消：没有可用凭据");
-            cancelAutoReconnect(true);
-            setStatus(L"自动重连失败：需要重新输入密码", true);
-            layoutMain(g_app.main);
-            updateButtons();
-            return;
         }
     }
-    connectToSession(*session, password, passphrase, /*preserveTerminal=*/true,
+    // 没有密码仍可用 agent 或默认密钥；重连过程中不能把旧队列切到新配置的主机。
+    const Session& target = g_app.connectionConfig ? *g_app.connectionConfig : *session;
+    connectToSession(target, password, passphrase, /*preserveTerminal=*/true,
                      /*autoRetry=*/true);
     wipeWideString(password);
     wipeWideString(passphrase);
@@ -3127,12 +2838,7 @@ HWND createDialogWindow(const wchar_t* className, const std::wstring& title, int
         anchor.y = GetSystemMetrics(SM_CYSCREEN) / 2;
     }
 
-    MONITORINFO monitorInfo{};
-    monitorInfo.cbSize = sizeof(monitorInfo);
-    RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    if (GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &monitorInfo)) {
-        work = monitorInfo.rcWork;
-    }
+    const RECT work = workAreaAt(anchor);
 
     // 尺寸也收进工作区：过高的详情/审批内容会把按钮顶到屏幕外。
     width = std::max(dp(240), std::min(width, static_cast<int>(work.right - work.left) - dp(24)));
@@ -3173,6 +2879,14 @@ bool isOnCloseButton(HWND hwnd, POINT pt) {
     RECT closeRc{closeButtonLeft(rc), closeButtonTop(), rc.right - dp(10),
                  closeButtonTop() + closeButtonSize()};
     return PtInRect(&closeRc, pt) != 0;
+}
+
+// 自绘对话框统一的命中测试：顶部 50dp 当标题栏可拖动，但关闭按钮留在客户区
+LRESULT hitTestDialog(HWND hwnd, LPARAM lp) {
+    POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    ScreenToClient(hwnd, &pt);
+    if (isOnCloseButton(hwnd, pt)) return HTCLIENT;
+    return pt.y < dp(50) ? HTCAPTION : HTCLIENT;
 }
 
 // 追踪关闭按钮 hover
@@ -3474,18 +3188,16 @@ void openSubmenu(int index) {
 
     RECT parent{};
     GetWindowRect(g_popup.hwnd, &parent);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT work = workAreaAt(pt);
 
     // 和父菜单重叠 1dp，不留缝隙：鼠标从菜单项划向二级菜单时不会掉进空隙。
     const int overlap = dp(1);
     int x = parent.right - overlap;
-    if (x + width > mi.rcWork.right) x = parent.left - width + overlap;
+    if (x + width > work.right) x = parent.left - width + overlap;
     int y = pt.y;
-    if (y + height > mi.rcWork.bottom) y = mi.rcWork.bottom - height;
-    x = std::max<int>(x, mi.rcWork.left);
-    y = std::max<int>(y, mi.rcWork.top);
+    if (y + height > work.bottom) y = work.bottom - height;
+    x = std::max<int>(x, work.left);
+    y = std::max<int>(y, work.top);
 
     g_popup.child = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                                     kSubmenuClass, L"", WS_POPUP, x, y, width, height,
@@ -3709,18 +3421,8 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int run(HWND owner, POINT screenPt, const std::vector<Item>& items) {
     static bool registered = false;
     if (!registered) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = popupProc;
-        wc.hInstance = g_app.inst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = kPopupClass;
-        wc.style = CS_DROPSHADOW;
-        RegisterClassExW(&wc);
-        wc.lpfnWndProc = submenuProc;
-        wc.lpszClassName = kSubmenuClass;
-        RegisterClassExW(&wc);
+        registerWindowClass(popupProc, kPopupClass, CS_DROPSHADOW);
+        registerWindowClass(submenuProc, kSubmenuClass, CS_DROPSHADOW);
         registered = true;
     }
     if (items.empty()) return 0;
@@ -3737,15 +3439,13 @@ int run(HWND owner, POINT screenPt, const std::vector<Item>& items) {
     ReleaseDC(owner, dc);
     const int height = contentHeight(items);
 
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(MonitorFromPoint(screenPt, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT work = workAreaAt(screenPt);
     int x = screenPt.x;
     int y = screenPt.y;
-    if (x + width > mi.rcWork.right) x = mi.rcWork.right - width;
-    if (y + height > mi.rcWork.bottom) y = screenPt.y - height;  // 放不下就向上展开
-    x = std::max<int>(x, mi.rcWork.left);
-    y = std::max<int>(y, mi.rcWork.top);
+    if (x + width > work.right) x = work.right - width;
+    if (y + height > work.bottom) y = screenPt.y - height;  // 放不下就向上展开
+    x = std::max<int>(x, work.left);
+    y = std::max<int>(y, work.top);
 
     HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kPopupClass, L"", WS_POPUP, x,
                                   y, width, height, owner, nullptr, g_app.inst, nullptr);
@@ -3954,13 +3654,7 @@ LRESULT CALLBACK messageDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         }
-        case WM_NCHITTEST: {
-            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            ScreenToClient(hwnd, &pt);
-            if (isOnCloseButton(hwnd, pt)) return HTCLIENT;
-            if (pt.y < dp(50)) return HTCAPTION;
-            return HTCLIENT;
-        }
+        case WM_NCHITTEST: return hitTestDialog(hwnd, lp);
         case WM_CLOSE:
             finishMessage(-1);
             return 0;
@@ -3979,15 +3673,7 @@ void runModalLoop(HWND dlg);
 int showMessage(const MessageSpec& spec) {
     static bool registered = false;
     if (!registered) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = messageDialogProc;
-        wc.hInstance = g_app.inst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = L"RshellMessageDialog";
-        wc.style = CS_DROPSHADOW;
-        RegisterClassExW(&wc);
+        registerWindowClass(messageDialogProc, L"RshellMessageDialog", CS_DROPSHADOW);
         registered = true;
     }
 
@@ -4001,25 +3687,16 @@ int showMessage(const MessageSpec& spec) {
     }
 
     // 正文高度（DT_CALCRECT 会按给定宽度折行）
-    RECT calcText{0, 0, width - dp(kMsgPad) * 2 - dp(46), 0};
-    HGDIOBJ oldFont = SelectObject(dc, g_app.uiFont);
-    if (!spec.text.empty()) {
-        DrawTextW(dc, spec.text.c_str(), static_cast<int>(spec.text.size()), &calcText,
-                  DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
-    }
-    const int textHeight = std::max<int>(dp(22), calcText.bottom);
+    const int textHeight = std::max<int>(
+        dp(22), wrappedHeight(dc, spec.text, g_app.uiFont, width - dp(kMsgPad) * 2 - dp(46)));
 
     int detailHeight = 0;
     int height = dp(54) + textHeight + dp(80);
     if (!spec.detail.empty()) {
-        RECT calcDetail{0, 0, width - dp(kMsgPad) * 2 - dp(66), 0};
-        SelectObject(dc, g_app.font);
-        DrawTextW(dc, spec.detail.c_str(), static_cast<int>(spec.detail.size()), &calcDetail,
-                  DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
-        detailHeight = std::max<int>(dp(28), calcDetail.bottom);
+        detailHeight = std::max<int>(
+            dp(28), wrappedHeight(dc, spec.detail, g_app.font, width - dp(kMsgPad) * 2 - dp(66)));
         height += detailHeight + dp(10);
     }
-    SelectObject(dc, oldFont);
     ReleaseDC(g_app.main ? g_app.main : nullptr, dc);
 
     g_message = MessageState();
@@ -4123,7 +3800,7 @@ std::wstring textOf(HWND control) {
     std::wstring text(buf.data(), len > 0 ? static_cast<std::size_t>(len) : 0);
     // 密码框（ES_PASSWORD）也走这条路径，缓冲里是明文口令：
     // 拷进返回值之后立刻清零，别把副本留在栈/堆上。
-    SecureZeroMemory(buf.data(), buf.size() * sizeof(wchar_t));
+    wipeBytes(buf.data(), buf.size() * sizeof(wchar_t));
     return text;
 }
 
@@ -4770,6 +4447,21 @@ void mgrSelect(HWND hwnd, int index) {
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+// 会话改名后把已保存口令搬到新条目名下；搬不动就按调用方的意思决定旧条目留不留。
+bool migrateCredential(const std::string& from, const std::string& to, const char* what,
+                       bool dropSourceOnFailure = true) {
+    std::string value, error;
+    const bool ok = loadCredential(from, value, &error) && saveCredential(to, value, &error);
+    wipeString(value);
+    if (ok) {
+        deleteCredential(from);
+        return true;
+    }
+    guiLog(std::string("迁移已保存的") + what + "失败：" + error);
+    if (dropSourceOnFailure) deleteCredential(from);
+    return false;
+}
+
 // 会话被编辑时同步密码保险库里的条目：
 //   - 只改了名字：把密码搬到新条目名下
 //   - 改了主机/端口/用户/私钥：旧口令不再适用，直接删掉
@@ -4788,21 +4480,11 @@ bool syncSavedPasswordOnEdit(const Session& old, Session& updated) {
         return true;
     }
     if (old.name != updated.name) {
-        const std::string from = credentialTarget(old.name);
-        const std::string to = credentialTarget(updated.name);
-        std::string password;
-        std::string error;
-        if (loadCredential(from, password, &error) &&
-            saveCredential(to, password, &error)) {
-            deleteCredential(from);
+        if (migrateCredential(credentialTarget(old.name), credentialTarget(updated.name), "密码")) {
             updated.savePassword = true;
-            wipeString(password);
             return false;
         }
-        guiLog("迁移已保存的密码失败：" + error);
-        deleteCredential(from);
         updated.savePassword = false;
-        wipeString(password);
         return true;
     }
     updated.savePassword = true;
@@ -4872,19 +4554,9 @@ bool mgrSave(HWND hwnd) {
                 s.saveKeyPassphrase = false;
                 passwordDropped = true;
             } else if (old.name != s.name) {
-                std::string passphrase;
-                std::string error;
-                const std::string from = keyPassphraseTarget(old.name);
-                const std::string to = keyPassphraseTarget(s.name);
-                if (loadCredential(from, passphrase, &error) &&
-                    saveCredential(to, passphrase, &error)) {
-                    deleteCredential(from);
-                    wipeString(passphrase);
-                } else {
-                    guiLog("迁移已保存的私钥口令失败：" + error);
-                    deleteCredential(from);
+                if (!migrateCredential(keyPassphraseTarget(old.name), keyPassphraseTarget(s.name),
+                                       "私钥口令")) {
                     s.saveKeyPassphrase = false;
-                    wipeString(passphrase);
                     passwordDropped = true;
                 }
             } else {
@@ -4902,18 +4574,13 @@ bool mgrSave(HWND hwnd) {
                 proxyPasswordDropped = true;
                 s.saveProxyPassword = false;
             } else if (old.name != s.name) {
-                std::string stored;
-                std::string error;
-                if (loadCredential(proxyPasswordTarget(old.name), stored, &error) &&
-                    saveCredential(proxyPasswordTarget(s.name), stored, &error)) {
-                    deleteCredential(proxyPasswordTarget(old.name));
+                if (migrateCredential(proxyPasswordTarget(old.name), proxyPasswordTarget(s.name),
+                                      "代理密码", false)) {
                     s.saveProxyPassword = true;
                 } else {
-                    guiLog("迁移已保存的代理密码失败：" + error);
                     s.saveProxyPassword = false;
                     proxyPasswordDropped = true;
                 }
-                wipeString(stored);
             } else {
                 s.saveProxyPassword = true;
             }
@@ -5259,12 +4926,7 @@ LRESULT CALLBACK sessionMgrProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        case WM_NCHITTEST: {
-            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            ScreenToClient(hwnd, &pt);
-            if (dlg::isOnCloseButton(hwnd, pt)) return HTCLIENT;
-            return pt.y < dp(50) ? HTCAPTION : HTCLIENT;
-        }
+        case WM_NCHITTEST: return dlg::hitTestDialog(hwnd, lp);
         case WM_CLOSE:
             DestroyWindow(hwnd);
             return 0;
@@ -5287,15 +4949,7 @@ LRESULT CALLBACK sessionMgrProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 void openSessionManager(bool startBlank) {
     static bool registered = false;
     if (!registered) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = sessionMgrProc;
-        wc.hInstance = g_app.inst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = L"RshellSessionMgr";
-        wc.style = CS_DROPSHADOW | CS_DBLCLKS;
-        RegisterClassExW(&wc);
+        registerWindowClass(sessionMgrProc, L"RshellSessionMgr", CS_DROPSHADOW | CS_DBLCLKS);
         registered = true;
     }
 
@@ -5324,6 +4978,40 @@ void openSessionManager(bool startBlank) {
     connectStoredSession(name);
 }
 
+// 已保存口令只有一处来源：密码保险库。保险库锁着时就地请求解锁、成功后重试一次；
+// 取消或仍读不到时把原因写进日志和状态栏，调用方退回到手输。what 是"密码"/"私钥口令"。
+bool loadStoredCredential(const std::string& entry, const std::string& sessionName,
+                          const char* what, std::string& out) {
+    std::string error;
+    if (loadCredential(entry, out, &error)) {
+        guiLog(std::string("使用已保存的") + what + "连接 " + sessionName);
+        return true;
+    }
+    if (!g_app.vault.unlocked() && vaultFilePresent()) {
+        guiLog(std::string("已保存的") + what + "在锁着的保险库里（" + sessionName + "）：" + error);
+        setStatus(std::wstring(L"已保存的") + toWide(what) + L"在密码保险库里，请先解锁");
+        SendMessageW(g_app.main, WM_COMMAND, MAKEWPARAM(IDM_VAULT, 0), 0);
+        if (g_app.vault.unlocked() && loadCredential(entry, out, &error)) {
+            guiLog(std::string("使用密码保险库里的") + what + "连接 " + sessionName);
+            return true;
+        }
+    }
+    guiLog(std::string("读取已保存的") + what + "失败（" + sessionName + "）：" + error);
+    setStatus(std::wstring(L"已保存的") + toWide(what) + L"不可用，请重新输入");
+    out.clear();
+    return false;
+}
+
+// 「记住口令」只写保险库：还没解锁就就地新建/解锁；用户在对话框里取消时本次连接照常进行，
+// 只是不落盘。
+bool vaultReadyForSave(const char* what) {
+    if (g_app.vault.unlocked()) return true;
+    vaultCommand();
+    if (g_app.vault.unlocked()) return true;
+    setStatus(std::wstring(L"密码保险库未解锁，本次不会保存") + toWide(what));
+    return false;
+}
+
 void connectStoredSession(const std::string& name) {
     const Session* session = g_app.store.find(name);
     if (!session) return;
@@ -5334,51 +5022,17 @@ void connectStoredSession(const std::string& name) {
     bool remember = target.savePassword;
 
     if (target.keyPath.empty()) {
-        bool reused = false;
-        if (target.savePassword) {
-            // 口令只可能保存在密码保险库里
-            std::string saved;
-            std::string error;
-            if (loadCredential(credentialTarget(target.name), saved, &error)) {
-                password = toWide(saved);
-                wipeString(saved);
-                reused = true;
-                guiLog("使用已保存的密码连接 " + target.name);
-            } else if (!g_app.vault.unlocked() && vaultFilePresent()) {
-                // 保险库锁着：就地请求解锁（取消也没关系，下面会退回到手输密码），
-                // 解锁成功后重试一次。
-                guiLog("已保存的密码在锁着的保险库里（" + target.name + "）：" + error);
-                setStatus(L"已保存的密码在密码保险库里，请先解锁");
-                SendMessageW(g_app.main, WM_COMMAND, MAKEWPARAM(IDM_VAULT, 0), 0);
-                if (g_app.vault.unlocked() &&
-                    loadCredential(credentialTarget(target.name), saved, &error)) {
-                    password = toWide(saved);
-                    wipeString(saved);
-                    reused = true;
-                    guiLog("使用密码保险库里的密码连接 " + target.name);
-                } else {
-                    guiLog("读取已保存的密码失败（" + target.name + "）：" + error);
-                    setStatus(L"已保存的密码不可用，请重新输入");
-                }
-            } else {
-                guiLog("读取已保存的密码失败（" + target.name + "）：" + error);
-                setStatus(L"已保存的密码不可用，请重新输入");
-            }
-        }
-        if (!reused) {
+        std::string saved;
+        if (target.savePassword &&
+            loadStoredCredential(credentialTarget(target.name), target.name, "密码", saved)) {
+            password = toWide(saved);
+            wipeString(saved);
+        } else {
             if (!promptPassword(L"连接 " + toWide(target.host), password, &remember,
                                 target.savePassword))
                 return;
             if (remember) {
-                // 「记住密码」只写密码保险库：还没解锁就就地新建/解锁。
-                // 用户在保险库对话框里取消时，本次连接照常进行，只是不落盘。
-                if (!g_app.vault.unlocked()) {
-                    vaultCommand();
-                    if (!g_app.vault.unlocked()) {
-                        remember = false;
-                        setStatus(L"密码保险库未解锁，本次不会保存密码");
-                    }
-                }
+                remember = vaultReadyForSave("密码");
                 if (remember) {
                     // 等连接成功再写：口令刚被服务器拒绝的话不该被保存
                     g_app.pendingCredentialTarget = credentialTarget(target.name);
@@ -5396,49 +5050,20 @@ void connectStoredSession(const std::string& name) {
     std::wstring keyPassphrase;
     bool rememberKey = target.saveKeyPassphrase;
     if (!target.keyPath.empty() && privateKeyNeedsPassphrase(target.keyPath)) {
-        bool reused = false;
-        if (target.saveKeyPassphrase) {
-            std::string saved;
-            std::string error;
-            if (loadCredential(keyPassphraseTarget(target.name), saved, &error)) {
-                keyPassphrase = toWide(saved);
-                wipeString(saved);
-                reused = true;
-                guiLog("使用已保存的私钥口令连接 " + target.name);
-            } else if (!g_app.vault.unlocked() && vaultFilePresent()) {
-                guiLog("已保存的私钥口令在锁着的保险库里（" + target.name + "）：" + error);
-                setStatus(L"已保存的私钥口令在密码保险库里，请先解锁");
-                SendMessageW(g_app.main, WM_COMMAND, MAKEWPARAM(IDM_VAULT, 0), 0);
-                if (g_app.vault.unlocked() &&
-                    loadCredential(keyPassphraseTarget(target.name), saved, &error)) {
-                    keyPassphrase = toWide(saved);
-                    wipeString(saved);
-                    reused = true;
-                    guiLog("使用密码保险库里的私钥口令连接 " + target.name);
-                } else {
-                    guiLog("读取已保存的私钥口令失败（" + target.name + "）：" + error);
-                    setStatus(L"已保存的私钥口令不可用，请重新输入");
-                }
-            } else {
-                guiLog("读取已保存的私钥口令失败（" + target.name + "）：" + error);
-                setStatus(L"已保存的私钥口令不可用，请重新输入");
-            }
-        }
-        if (!reused) {
+        std::string saved;
+        if (target.saveKeyPassphrase &&
+            loadStoredCredential(keyPassphraseTarget(target.name), target.name, "私钥口令", saved)) {
+            keyPassphrase = toWide(saved);
+            wipeString(saved);
+        } else {
             if (!promptKeyPassphrase(L"私钥口令 - " + toWide(target.host), keyPassphrase,
                                      &rememberKey, target.saveKeyPassphrase)) {
-                wipeWide(password);
-                wipeWide(keyPassphrase);
+                wipeWideString(password);
+                wipeWideString(keyPassphrase);
                 return;
             }
             if (rememberKey) {
-                if (!g_app.vault.unlocked()) {
-                    vaultCommand();
-                    if (!g_app.vault.unlocked()) {
-                        rememberKey = false;
-                        setStatus(L"密码保险库未解锁，本次不会保存私钥口令");
-                    }
-                }
+                rememberKey = vaultReadyForSave("私钥口令");
                 if (rememberKey) {
                     g_app.pendingKeyCredentialTarget = keyPassphraseTarget(target.name);
                     g_app.pendingKeyCredentialSession = target.name;
@@ -5453,8 +5078,8 @@ void connectStoredSession(const std::string& name) {
     }
 
     connectToSession(target, password, keyPassphrase);
-    wipeWide(password);
-    wipeWide(keyPassphrase);
+    wipeWideString(password);
+    wipeWideString(keyPassphrase);
 }
 
 // ---------------------------------------------------------------- 密码对话框
@@ -5585,12 +5210,7 @@ LRESULT CALLBACK passwordDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        case WM_NCHITTEST: {
-            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            ScreenToClient(hwnd, &pt);
-            if (dlg::isOnCloseButton(hwnd, pt)) return HTCLIENT;
-            return pt.y < dp(50) ? HTCAPTION : HTCLIENT;
-        }
+        case WM_NCHITTEST: return dlg::hitTestDialog(hwnd, lp);
         case WM_CLOSE:
             scrubPasswordEdit();
             DestroyWindow(hwnd);
@@ -5611,15 +5231,7 @@ bool promptSecret(const std::wstring& title, const std::wstring& label,
                   bool* remember, bool savedBefore) {
     static bool registered = false;
     if (!registered) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = passwordDialogProc;
-        wc.hInstance = g_app.inst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = L"RshellPasswordDialog";
-        wc.style = CS_DROPSHADOW;
-        RegisterClassExW(&wc);
+        registerWindowClass(passwordDialogProc, L"RshellPasswordDialog", CS_DROPSHADOW);
         registered = true;
     }
     g_passwordDialog = PasswordDialogState();
@@ -5765,10 +5377,7 @@ void vaultPromptStartTpm(HWND hwnd) {
         attempt->error = error;
         attempt->vault = std::move(opened);
         attempt->ready.store(true, std::memory_order_release);
-        auto* payload = new std::shared_ptr<TpmAttempt>(attempt);
-        if (!PostMessageW(g_app.main, WM_VAULT_TPM_DONE, 0, reinterpret_cast<LPARAM>(payload))) {
-            delete payload;
-        }
+        postPayload(g_app.main, WM_VAULT_TPM_DONE, 0, new std::shared_ptr<TpmAttempt>(attempt));
     }).detach();
 }
 
@@ -5807,22 +5416,22 @@ void vaultPromptSubmit(HWND hwnd) {
         std::wstring confirm = textOf(g_vaultPrompt.confirm);
         // 第一次回车：主密码填了、确认框还空着，就把焦点挪过去（不算提交）
         if (confirm.empty()) {
-            wipeWide(password);
+            wipeWideString(password);
             SetFocus(g_vaultPrompt.confirm);
             return;
         }
         if (confirm != password) {
-            wipeWide(confirm);
-            wipeWide(password);
+            wipeWideString(confirm);
+            wipeWideString(password);
             SetWindowTextW(g_vaultPrompt.confirm, L"");
             vaultPromptSetNote(hwnd, L"两次输入的主密码不一致", true);
             SetFocus(g_vaultPrompt.confirm);
             return;
         }
-        wipeWide(confirm);
+        wipeWideString(confirm);
         // 界面上的下限；Vault::create 本身只拒绝空口令
         if (password.size() < 8) {
-            wipeWide(password);
+            wipeWideString(password);
             vaultPromptSetNote(hwnd, L"主密码至少 8 个字符（建议 12 个以上）", true);
             SetFocus(g_vaultPrompt.password);
             SendMessageW(g_vaultPrompt.password, EM_SETSEL, 0, -1);
@@ -5837,7 +5446,7 @@ void vaultPromptSubmit(HWND hwnd) {
     const bool success =
         creating ? Vault::create(path, password, opened, kVaultDefaultIterations, &error)
                  : Vault::open(path, password, opened, &error);
-    wipeWide(password);  // 已交给 Vault，本地这份明文不再需要
+    wipeWideString(password);  // 已交给 Vault，本地这份明文不再需要
 
     if (!success) {
         vaultPromptSetBusy(hwnd, false, L"");
@@ -5975,12 +5584,7 @@ LRESULT CALLBACK vaultDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        case WM_NCHITTEST: {
-            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            ScreenToClient(hwnd, &pt);
-            if (dlg::isOnCloseButton(hwnd, pt)) return HTCLIENT;
-            return pt.y < dp(50) ? HTCAPTION : HTCLIENT;
-        }
+        case WM_NCHITTEST: return dlg::hitTestDialog(hwnd, lp);
         case WM_CLOSE:
             // 正在算 PBKDF2 / 等 TPM 时不让关：这时口令已经交出去，关掉也没意义
             if (!g_vaultPrompt.busy) vaultPromptClose(hwnd);
@@ -6008,15 +5612,7 @@ struct VaultPromptResult {
 VaultPromptResult promptVault(VaultPromptMode mode) {
     static bool registered = false;
     if (!registered) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = vaultDialogProc;
-        wc.hInstance = g_app.inst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = L"RshellVaultDialog";
-        wc.style = CS_DROPSHADOW;
-        RegisterClassExW(&wc);
+        registerWindowClass(vaultDialogProc, L"RshellVaultDialog", CS_DROPSHADOW);
         registered = true;
     }
 
@@ -6196,7 +5792,7 @@ const RemoteEntry* selectedFileEntry() {
 }
 
 void fsRefresh() {
-    if (g_app.fsPath.empty()) return;
+    if (!fsAcceptsOperations() || g_app.fsPath.empty()) return;
     g_app.fsLoading = true;
     g_app.fs->listDir(g_app.fsPath, ++g_app.fsRequestId);
     if (g_app.list) InvalidateRect(g_app.list, nullptr, FALSE);
@@ -6259,7 +5855,7 @@ LRESULT CALLBACK pathEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // 先退出编辑，再提交，避免异步刷新或错误弹窗覆盖输入状态。
                 SetFocus(g_app.list);
                 ShowWindow(hwnd, SW_HIDE);
-                if (wp == VK_RETURN && g_app.fsReady) {
+                if (wp == VK_RETURN && fsAcceptsOperations()) {
                     const std::string target = resolveFsInput(toUtf8(value));
                     if (!target.empty() && target != g_app.fsPath) fsNavigate(target);
                 }
@@ -6281,10 +5877,7 @@ LRESULT CALLBACK pathEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void focusFsPath() {
-    if (!g_app.fsReady) {
-        messageWarn(L"SFTP 未就绪", L"文件通道还没连上，请稍后再试。");
-        return;
-    }
+    if (!requireFsReady()) return;
     if (!g_app.fsPathEdit) {
         g_app.fsPathEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL,
                                           0, 0, 0, 0, g_app.main, nullptr, g_app.inst, nullptr);
@@ -6301,7 +5894,7 @@ void focusFsPath() {
 }
 
 void fsGoUp() {
-    if (g_app.fsPath.empty() || g_app.fsPath == "/") return;
+    if (!fsAcceptsOperations() || g_app.fsPath.empty() || g_app.fsPath == "/") return;
     const std::string parent = remoteDirName(g_app.fsPath);
     if (parent.empty() || parent == g_app.fsPath) return;
     fsNavigate(parent);
@@ -6336,10 +5929,7 @@ void fsOpenEntry(int index, bool resume = false) {
 
 // 上传：支持多选，逐个排队（RemoteFs 内部串行执行）
 void fsUploadFiles(bool resume = false) {
-    if (!g_app.fsReady) {
-        messageWarn(L"SFTP 未就绪", L"文件通道还没连上，请稍后再试。");
-        return;
-    }
+    if (!requireFsReady()) return;
     std::vector<wchar_t> buffer(64 * 1024, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -6394,7 +5984,7 @@ bool confirmTransferResume() {
 }
 
 void fsUploadDirectory(bool resume) {
-    if (!g_app.fsReady || (resume && !confirmTransferResume())) return;
+    if (!fsAcceptsOperations() || (resume && !confirmTransferResume())) return;
     const std::wstring folder = chooseTransferFolder(L"选择要上传的文件夹");
     if (folder.empty()) return;
     const std::string local = toUtf8(folder);
@@ -6408,7 +5998,7 @@ void fsUploadDirectory(bool resume) {
 
 void fsDownloadSelected(bool resume) {
     const RemoteEntry* selected = selectedFileEntry();
-    if (!selected || !g_app.fsReady || (resume && !confirmTransferResume())) return;
+    if (!selected || !fsAcceptsOperations() || (resume && !confirmTransferResume())) return;
     const RemoteEntry entry = *selected;
     if (!entry.isDir()) { fsOpenEntry(g_app.fsSel, resume); return; }
     const std::wstring folder = chooseTransferFolder(L"选择保存文件夹的位置");
@@ -6472,7 +6062,7 @@ std::wstring editLocalName(const std::string& remotePath) {
         }
     }
     if (name.size() > 96) {
-        const std::size_t dot = name.find_last_of(L'.');
+        const std::size_t dot = findLastOfW(name, L".");
         const std::wstring ext =
             (dot != std::wstring::npos && name.size() - dot <= 12) ? name.substr(dot) : L"";
         name = name.substr(0, 96 - ext.size()) + ext;
@@ -6500,21 +6090,20 @@ bool readLocalFileState(const std::wstring& path, std::uint64_t& size, FILETIME&
 
 // 下载完成后的粗判：开头一小段有 NUL 就当二进制，别把它塞进文本编辑器
 bool looksLikeTextFile(const fs::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return false;
+    BinaryFile in;
+    if (!in.openRead(pathToUtf8(path))) return false;
     char buffer[8192];
-    in.read(buffer, sizeof(buffer));
-    const std::streamsize count = in.gcount();
-    if (count <= 0) return true;
+    const std::size_t count = in.read(buffer, sizeof(buffer));  // 只看开头 8 KB
+    if (count == 0) return true;
     const auto* bytes = reinterpret_cast<const unsigned char*>(buffer);
     if (count >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) ||
                        (bytes[0] == 0xFE && bytes[1] == 0xFF))) {
         return true;  // UTF-16 BOM：NUL 是正常的
     }
     if (count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
-        return std::memchr(buffer + 3, '\0', static_cast<std::size_t>(count - 3)) == nullptr;
+        return std::memchr(buffer + 3, '\0', count - 3) == nullptr;
     }
-    return std::memchr(buffer, '\0', static_cast<std::size_t>(count)) == nullptr;
+    return std::memchr(buffer, '\0', count) == nullptr;
 }
 
 std::wstring editorDisplayName() {
@@ -6612,9 +6201,14 @@ bool finishEditDownload(const std::string& remote, bool ok) {
 }
 
 // 回传结束：成功就把当前状态记成新基线；失败保留本地修改并延后重试
-bool finishEditUpload(const std::string& remote, bool ok) {
+bool finishEditUpload(const std::string& remote, bool ok, bool outcomeUnknown = false) {
     App::EditedFile* edit = findEditedFile(g_app.connectionId, remote);
     if (!edit || !edit->uploading) return false;
+    if (outcomeUnknown) {
+        // 远端可能已改动；保留本地副本，停止这个编辑任务的自动回传。
+        g_app.editedFiles.erase(g_app.editedFiles.begin() + (edit - g_app.editedFiles.data()));
+        return true;
+    }
     edit->uploading = false;
     edit->cancel.reset();
     if (!ok) {
@@ -6681,7 +6275,7 @@ void pollEditedFiles() {
                 it->dirty = false;
             }
         }
-        if (!it->dirty || now - it->changedAt < kEditQuietMs || now < it->retryAt) {
+        if (!remote->running() || !it->dirty || now - it->changedAt < kEditQuietMs || now < it->retryAt) {
             ++it;
             continue;
         }
@@ -6814,12 +6408,7 @@ LRESULT CALLBACK textPromptProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (dlg::isOnCloseButton(hwnd, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}))
                 DestroyWindow(hwnd);
             return 0;
-        case WM_NCHITTEST: {
-            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            ScreenToClient(hwnd, &pt);
-            if (dlg::isOnCloseButton(hwnd, pt)) return HTCLIENT;
-            return pt.y < dp(50) ? HTCAPTION : HTCLIENT;
-        }
+        case WM_NCHITTEST: return dlg::hitTestDialog(hwnd, lp);
         case WM_COMMAND:
             if (LOWORD(wp) == IDOK) {
                 g_textPromptValue = textOf(g_textPrompt.edit);
@@ -6854,15 +6443,7 @@ bool promptTextDialog(const std::wstring& title, const std::wstring& label,
                       std::wstring& value) {
     static bool registered = false;
     if (!registered) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = textPromptProc;
-        wc.hInstance = g_app.inst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = L"RshellTextPrompt";
-        wc.style = CS_DROPSHADOW;
-        RegisterClassExW(&wc);
+        registerWindowClass(textPromptProc, L"RshellTextPrompt", CS_DROPSHADOW);
         registered = true;
     }
     g_textPrompt = TextPromptState();
@@ -6899,10 +6480,7 @@ bool readNewEntryName(const wchar_t* title, const wchar_t* label, std::wstring& 
 }
 
 void fsMkdirDialog() {
-    if (!g_app.fsReady) {
-        messageWarn(L"SFTP 未就绪", L"文件通道还没连上，请稍后再试。");
-        return;
-    }
+    if (!requireFsReady()) return;
     std::wstring name;
     if (!readNewEntryName(L"新建目录", L"在当前目录下创建的目录名", name)) return;
     g_app.fs->mkdir(remoteJoin(g_app.fsPath, toUtf8(name)));
@@ -6910,10 +6488,7 @@ void fsMkdirDialog() {
 }
 
 void fsNewFileDialog() {
-    if (!g_app.fsReady) {
-        messageWarn(L"SFTP 未就绪", L"文件通道还没连上，请稍后再试。");
-        return;
-    }
+    if (!requireFsReady()) return;
     std::wstring name;
     if (!readNewEntryName(L"新建文件", L"在当前目录下创建的文件名", name)) return;
     g_app.fs->createFile(remoteJoin(g_app.fsPath, toUtf8(name)));
@@ -6931,7 +6506,7 @@ void fsNewFileDialog() {
 enum class FileKind { Folder, Link, Code, Exec, Image, Video, Audio, Archive, Doc, Pdf, Data, Other };
 
 std::wstring lowerExtOf(const std::wstring& name) {
-    const std::size_t dot = name.find_last_of(L'.');
+    const std::size_t dot = findLastOfW(name, L".");
     if (dot == std::wstring::npos || dot == 0 || dot + 1 >= name.size()) return std::wstring();
     std::wstring ext = name.substr(dot + 1);
     for (wchar_t& ch : ext) {
@@ -7014,7 +6589,7 @@ std::uint32_t fileKindColor(FileKind kind) {
 void strokePoints(HDC dc, const std::vector<Gdiplus::PointF>& points, float width,
                   std::uint32_t color) {
     if (points.size() < 2 || width <= 0.0f) return;
-    if (!g_gdiplusReady) {
+    if (!ui::gdiplusAvailable()) {
         HPEN pen = CreatePen(PS_SOLID, std::max(1, static_cast<int>(width + 0.5f)),
                              toColorRef(color));
         HGDIOBJ oldPen = SelectObject(dc, pen);
@@ -7027,8 +6602,8 @@ void strokePoints(HDC dc, const std::vector<Gdiplus::PointF>& points, float widt
         return;
     }
     Gdiplus::Graphics g(dc);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    Gdiplus::Pen pen(gpColor(color), width);
+    ui::antiAlias(g);
+    Gdiplus::Pen pen(ui::gpColor(color), width);
     pen.SetStartCap(Gdiplus::LineCapRound);
     pen.SetEndCap(Gdiplus::LineCapRound);
     pen.SetLineJoin(Gdiplus::LineJoinRound);
@@ -7037,7 +6612,7 @@ void strokePoints(HDC dc, const std::vector<Gdiplus::PointF>& points, float widt
 
 void fillPoints(HDC dc, const std::vector<Gdiplus::PointF>& points, std::uint32_t color) {
     if (points.size() < 3) return;
-    if (!g_gdiplusReady) {
+    if (!ui::gdiplusAvailable()) {
         HBRUSH brush = CreateSolidBrush(toColorRef(color));
         HGDIOBJ oldBrush = SelectObject(dc, brush);
         HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
@@ -7053,8 +6628,8 @@ void fillPoints(HDC dc, const std::vector<Gdiplus::PointF>& points, std::uint32_
         return;
     }
     Gdiplus::Graphics g(dc);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    Gdiplus::SolidBrush brush(gpColor(color));
+    ui::antiAlias(g);
+    Gdiplus::SolidBrush brush(ui::gpColor(color));
     g.FillPolygon(&brush, points.data(), static_cast<INT>(points.size()));
 }
 
@@ -7076,10 +6651,10 @@ void addPagePath(Gdiplus::GraphicsPath& path, float l, float t, float r, float b
 }
 
 void fillGraphicsPath(HDC dc, Gdiplus::GraphicsPath& path, std::uint32_t color) {
-    if (!g_gdiplusReady) return;
+    if (!ui::gdiplusAvailable()) return;
     Gdiplus::Graphics g(dc);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    Gdiplus::SolidBrush brush(gpColor(color));
+    ui::antiAlias(g);
+    Gdiplus::SolidBrush brush(ui::gpColor(color));
     g.FillPath(&brush, &path);
 }
 
@@ -7087,7 +6662,7 @@ void fillGraphicsPath(HDC dc, Gdiplus::GraphicsPath& path, std::uint32_t color) 
 void paintFileIcon(HDC dc, const RECT& box, FileKind kind) {
     const int side = std::min(box.right - box.left, box.bottom - box.top);
     if (side <= 0) return;
-    if (!g_gdiplusReady) {
+    if (!ui::gdiplusAvailable()) {
         fillRoundRect(dc, box, std::max(1, side / 5), fileKindColor(kind));
         return;
     }
@@ -7266,8 +6841,8 @@ bool renderIconSheet(const std::wstring& outPath) {
 
     // 存 32bpp BMP：DIB 是自上而下，BMP 文件要求自下而上，逐行倒着写
     bool ok = false;
-    std::ofstream out(outPath, std::ios::binary);
-    if (out) {
+    BinaryFile out;
+    if (out.openWrite(toUtf8(outPath))) {
         const int rowBytes = width * 4;
         BITMAPFILEHEADER fileHeader{};
         fileHeader.bfType = 0x4D42;  // "BM"
@@ -7287,7 +6862,7 @@ bool renderIconSheet(const std::wstring& outPath) {
         for (int row = height - 1; row >= 0; --row) {
             out.write(pixels + static_cast<std::size_t>(row) * rowBytes, rowBytes);
         }
-        ok = out.good();
+        ok = out.flush() && !out.error();
     }
 
     SelectObject(mem, oldBmp);
@@ -7334,9 +6909,7 @@ void postDndEvent(HWND mainWindow, UINT_PTR connectionId, const dnd::Event& even
     message->bytes = event.done;
     message->total = event.total;
     message->cancel = event.cancel;
-    if (!PostMessageW(mainWindow, WM_FS_EVENT, connectionId, reinterpret_cast<LPARAM>(message))) {
-        delete message;
-    }
+    postPayload(mainWindow, WM_FS_EVENT, connectionId, message);
 }
 
 // 拖动源：Esc 取消、松手放下；光标用系统默认样式（拖影由目标自己画）
@@ -7401,7 +6974,7 @@ void beginDragOut(HWND hwnd) {
     };
 
     const HWND mainWindow = g_app.main;
-    const UINT_PTR connectionId = g_app.connectionId;
+    const UINT_PTR connectionId = g_app.fsConnectionId;
     auto* data = new dnd::VirtualFileData(std::move(files), std::move(factory),
         [mainWindow, connectionId](const dnd::Event& event) { postDndEvent(mainWindow, connectionId, event); });
     // 「下载不卡 UI」的关键：先声明允许目标后台取数，放置目标才会自己起线程读流
@@ -7435,9 +7008,9 @@ void beginDragOut(HWND hwnd) {
 // 文件面板右键菜单：上传 ▸ / 续传 ▸ / 新建 ▸ / 下载 / 编辑 / 删除 / 复制路径 / 刷新 / 断开
 std::vector<popup::Item> buildFileContextMenu() {
     const RemoteEntry* entry = selectedFileEntry();
-    const bool ready = g_app.fsReady;
-    const bool connected = g_app.shell->running() || g_app.connecting;
-    const bool editable = ready && entry != nullptr && entry->isFile();
+    const bool ready = fsAcceptsOperations();
+    const bool connected = g_app.shell->running() || g_app.connecting || g_app.fs->running();
+    const bool editable = g_app.fsReady && entry != nullptr && entry->isFile();
 
     std::vector<popup::Item> items;
     auto add = [&items](int id, const wchar_t* text, const wchar_t* shortcut = L"",
@@ -7545,7 +7118,7 @@ void paintFileList(HWND hwnd) {
     HGDIOBJ oldBmp = SelectObject(mem, bmp);
     fillRect(mem, rc, ui::bgPanel);
 
-    if (!g_app.fsReady) {
+    if (!fsAcceptsOperations()) {
         const int top = std::max(dp(10), std::min(dp(72), static_cast<int>(rc.bottom) / 5));
         const int center = rc.right / 2;
         paintFileIcon(mem, RECT{center - dp(16), top, center + dp(16), top + dp(32)},
@@ -7683,7 +7256,7 @@ ConnectionOptions makeRemoteOptions(const Session& session, const std::wstring& 
     if (options.user.empty()) {
         if (const char* env = std::getenv("USERNAME")) options.user = env;
     }
-    const UINT_PTR connectionId = g_app.connectionId;
+    const UINT_PTR connectionId = g_app.fsConnectionId;
     options.confirmHostKey = [connectionId](const std::string& hostField, const std::string& fingerprint,
                                 const std::string& keyType) {
         return askHostKey(hostField, keyType, fingerprint, connectionId);
@@ -7700,10 +7273,17 @@ void presentTransferConflict(const std::shared_ptr<TransferConflictRequest>& req
     request->decision.compare_exchange_strong(pending, skip ? 1 : 0);
 }
 
+void retireRemoteFs(SessionState& state) {
+    state.fsConnectionId = 0;
+    auto fs = std::exchange(state.fs, std::make_shared<RemoteFs>());
+    fs->requestStop();
+    std::thread([fs = std::move(fs), runtime = g_app.runtime]() { fs->stop(); }).detach();
+}
+
 void startRemoteFs(const Session& session, const std::wstring& password,
                    const std::wstring& keyPassphrase) {
-    // 先结束旧工作线程，避免它在替换回调时仍然访问回调对象。
-    g_app.fs->stop();
+    if (g_app.fsConnectionId) retireRemoteFs(g_app);
+    g_app.fsConnectionId = g_nextConnectionId++;
     g_app.fsReady = false;
     g_app.fsFailed = false;
     g_app.fsError.clear();
@@ -7715,26 +7295,20 @@ void startRemoteFs(const Session& session, const std::wstring& password,
     g_app.fsPendingUploads = 0;
     g_app.stats = RemoteStats();
 
-    const UINT_PTR connectionId = g_app.connectionId;
+    const UINT_PTR connectionId = g_app.fsConnectionId;
     g_app.fs->setCallbacks(RemoteFsCallbacks{
         [connectionId](const FsEvent& event) {
-            auto* copy = new FsEvent(event);
-            if (!PostMessageW(g_app.main, WM_FS_EVENT, connectionId, reinterpret_cast<LPARAM>(copy)))
-                delete copy;
+            postPayload(g_app.main, WM_FS_EVENT, connectionId, new FsEvent(event));
         },
         [connectionId](const RemoteStats& stats) {
-            auto* copy = new RemoteStats(stats);
-            if (!PostMessageW(g_app.main, WM_FS_STATS, connectionId, reinterpret_cast<LPARAM>(copy)))
-                delete copy;
+            postPayload(g_app.main, WM_FS_STATS, connectionId, new RemoteStats(stats));
         },
         [connectionId, remote = std::weak_ptr<RemoteFs>(g_app.fs)](const std::string& path) {
             auto request = std::make_shared<TransferConflictRequest>();
             request->path = path;
-            auto* payload = new std::shared_ptr<TransferConflictRequest>(request);
-            if (!PostMessageW(g_app.main, WM_FS_CONFLICT, connectionId, reinterpret_cast<LPARAM>(payload))) {
-                delete payload;
+            if (!postPayload(g_app.main, WM_FS_CONFLICT, connectionId,
+                             new std::shared_ptr<TransferConflictRequest>(request)))
                 return false;
-            }
             while (request->decision.load() < 0 && !g_applicationClosing.load()) {
                 auto fs = remote.lock();
                 if (!fs || !fs->running()) { request->decision.store(0); return false; }
@@ -7744,6 +7318,7 @@ void startRemoteFs(const Session& session, const std::wstring& password,
         }});
     g_app.fs->setSampleInterval(5);
     g_app.fs->start(makeRemoteOptions(session, password, keyPassphrase));
+    if (g_app.aiTab && foregroundSession()) g_app.aiTab->refreshHost();
 
     layoutMain(g_app.main);
     updateButtons();
@@ -7756,8 +7331,7 @@ void retryFileChannel() {
     std::wstring password = g_app.currentPassword.reveal();
     std::wstring passphrase = g_app.currentKeyPassphrase.reveal();
     g_app.fsRecoveryPending = true;
-    g_app.fsRecoveryAttempt = 0;
-    startRemoteFs(*session, password, passphrase);
+    startRemoteFs(g_app.connectionConfig ? *g_app.connectionConfig : *session, password, passphrase);
     wipeWideString(password);
     wipeWideString(passphrase);
     setStatus(L"正在重试文件通道…");
@@ -7915,7 +7489,7 @@ void clearFinishedDownloads() {
 void stopRemoteFs() {
     for (auto& task : g_app.downloads)
         if (downloadActive(task) && task.cancel) task.cancel->store(true);
-    g_app.fs->stop();
+    if (g_app.fsConnectionId) retireRemoteFs(g_app);
     // 连接没了，还在跑的下载不可能继续：全部标成失败，避免列表里挂着永远不会动的项
     for (auto& task : g_app.downloads) {
         if (!downloadActive(task)) continue;
@@ -7924,6 +7498,8 @@ void stopRemoteFs() {
     }
     g_app.fsReady = false;
     g_app.fsFailed = false;
+    g_app.fsRecoveryPending = false;
+    g_app.fsLoading = false;
     g_app.fsEntries.clear();
     g_app.fsError.clear();
     g_app.fsPath.clear();
@@ -7945,7 +7521,7 @@ void handleFsEvent(const FsEvent& event) {
     if (event.requestId && event.requestId != g_app.fsRequestId) return;
     // ---- 传输任务（上传 + 下载）----
     if (event.kind == FsEventKind::Started) {
-        if (!g_app.fsReady && !event.localPath.empty()) return;
+        if (!fsAcceptsOperations() && !event.localPath.empty() && event.queued) return;
         if (event.cancel) {
             if (App::DownloadTask* existing = findDownloadTask(event.path, event.upload, true, event.cancel)) {
                 existing->waiting = event.queued;
@@ -7979,7 +7555,7 @@ void handleFsEvent(const FsEvent& event) {
     }
     if (event.kind == FsEventKind::Cancelled) {
         if (event.upload && g_app.fsPendingUploads > 0) --g_app.fsPendingUploads;
-        if (event.upload) finishEditUpload(event.path, false);
+        if (event.upload) finishEditUpload(event.path, false, event.outcomeUnknown);
         else finishEditDownload(event.path, false);
         if (App::DownloadTask* task = findDownloadTask(event.path, event.upload, true, event.cancel)) {
             task->state = App::DownloadState::Cancelled;
@@ -7993,26 +7569,26 @@ void handleFsEvent(const FsEvent& event) {
         case FsEventKind::Progress:  // 上面已处理
         case FsEventKind::Cancelled:
             break;
+        case FsEventKind::Reconnecting:
+            g_app.fsReady = false;
+            g_app.fsFailed = false;
+            g_app.fsRecoveryPending = true;
+            g_app.stats = RemoteStats();
+            setStatus(L"文件连接中断，任务等待重连…");
+            if (g_app.aiTab && foregroundSession()) g_app.aiTab->refreshHost();
+            break;
         case FsEventKind::Ready:
             g_app.fsReady = event.message.empty();
             g_app.fsFailed = !event.message.empty();
             g_app.fsHome = event.path;  // 路径框里的 ~ 展开用
-            if (!event.message.empty() && g_app.fsRecoveryPending &&
-                ReconnectPolicy::retryableError(event.message) &&
-                ReconnectPolicy::shouldRetry(g_app.fsRecoveryAttempt)) {
-                const int delay = ReconnectPolicy::delayMs(g_app.fsRecoveryAttempt++);
-                SetTimer(g_app.main, reconnectTimerId(g_app), static_cast<UINT>(delay), nullptr);
-                g_app.reconnectTimerSet = true;
-                g_app.fsFailed = false;
-                setStatus(L"文件通道连接失败，正在准备重试…");
-                break;
-            }
+            if (g_app.fsRecoveryPending && g_app.fsReady) setStatus(L"文件连接已恢复");
             g_app.fsRecoveryPending = false;
-            g_app.fsRecoveryAttempt = 0;
             if (g_app.aiTab && foregroundSession()) g_app.aiTab->refreshHost();
             if (!event.message.empty()) {
                 g_app.fsError = event.message;
                 setStatus(L"文件通道连接失败，可在文件面板重试", true);
+            } else if (!g_app.fsPath.empty()) {
+                if (!g_app.fsLoading) fsRefresh();
             } else if (!event.path.empty()) {
                 // shell 通道可能比 SFTP 先连上（并且已经上报过 OSC 7），
                 // 这种情况下起点直接对齐终端所在的目录
@@ -8025,17 +7601,16 @@ void handleFsEvent(const FsEvent& event) {
             g_app.fsReady = false;
             g_app.fsFailed = true;
             g_app.fsError = event.message;
-            if (g_app.fsRecoveryPending && ReconnectPolicy::retryableError(event.message) &&
-                ReconnectPolicy::shouldRetry(g_app.fsRecoveryAttempt)) {
-                const int delay = ReconnectPolicy::delayMs(g_app.fsRecoveryAttempt++);
-                SetTimer(g_app.main, reconnectTimerId(g_app), static_cast<UINT>(delay), nullptr);
-                g_app.reconnectTimerSet = true;
-                g_app.fsFailed = false;
-                setStatus(L"文件通道连接失败，正在准备重试…");
-                break;
-            }
             g_app.fsRecoveryPending = false;
-            g_app.fsRecoveryAttempt = 0;
+            g_app.fsPendingUploads = 0;
+            for (auto& task : g_app.downloads) {
+                if (!downloadActive(task)) continue;
+                task.state = task.cancel && task.cancel->load() ? App::DownloadState::Cancelled
+                                                               : App::DownloadState::Failed;
+                task.error = event.message;
+                if (task.upload) finishEditUpload(task.remote, false);
+                else finishEditDownload(task.remote, false);
+            }
             if (g_app.aiTab && foregroundSession()) g_app.aiTab->refreshHost();
             setStatus(L"文件通道连接失败，可在文件面板重试", true);
             break;
@@ -8082,12 +7657,14 @@ void handleFsEvent(const FsEvent& event) {
             break;
         }
         case FsEventKind::Error: {
-            g_app.fsLoading = false;
+            if (event.requestId) g_app.fsLoading = false;
             if (event.upload && g_app.fsPendingUploads > 0) --g_app.fsPendingUploads;
-            const bool editFailed = event.upload ? finishEditUpload(event.path, false)
-                                                 : finishEditDownload(event.path, false);
+            const bool editFailed = event.upload ? finishEditUpload(event.path, false, event.outcomeUnknown)
+                                                  : finishEditDownload(event.path, false);
             const std::wstring retryHint =
-                editFailed && event.upload ? L"；本地修改已保留，15 秒后自动重试" : L"";
+                editFailed && event.upload ? (event.outcomeUnknown ? L"；本地修改已保留，已停止自动回传"
+                                                                  : L"；本地修改已保留，15 秒后自动重试")
+                                           : L"";
             if (App::DownloadTask* task = findDownloadTask(event.path, event.upload, true, event.cancel)) {
                 task->state = App::DownloadState::Failed;
                 task->error = event.message;
@@ -8104,7 +7681,8 @@ void handleFsEvent(const FsEvent& event) {
                 if (g_app.list) InvalidateRect(g_app.list, nullptr, FALSE);
                 break;
             }
-            if (foregroundSession()) messageError(L"远端操作失败", L"操作没有完成。", toWide(event.message));
+            if (!g_app.fsRecoveryPending && foregroundSession())
+                messageError(L"远端操作失败", L"操作没有完成。", toWide(event.message));
             break;
         }
     }
@@ -8118,10 +7696,7 @@ void handleFsEvent(const FsEvent& event) {
 
 std::string uiIniPath() {
     // 回归测试可用环境变量指向临时文件，避免读写用户真实布局
-    if (const char* custom = std::getenv("RSHELL_UI_CONFIG")) {
-        if (*custom) return custom;
-    }
-    return homeDirectory() + "/.rshell/ui.ini";
+    return settingsPath("RSHELL_UI_CONFIG", ".rshell/ui.ini");
 }
 
 // 解析窗口几何 "left,top,width,height"（位置物理像素，尺寸 96dpi 逻辑像素）
@@ -8220,16 +7795,11 @@ bool resolveWindowPlacement(const SavedWindowPlacement& saved, RECT& rect) {
 // 窗口尺寸也要按保存的显示器 DPI 还原，不能等 WM_CREATE。
 void loadWindowPlacement() {
     if (std::getenv("RSHELL_NO_UI_SAVE")) return;
-    std::ifstream in(utf8ToPath(uiIniPath()));
-    if (!in) return;
-    std::string line;
-    while (std::getline(in, line)) {
-        const auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        const std::string key = trim(line.substr(0, eq));
-        const std::string raw = line.substr(eq + 1);
-        if (key == "window") parseWindowGeometry(raw, g_app.windowPlacement);
-        else if (key == "windowmax") g_app.windowPlacement.maximized = std::atoi(raw.c_str()) != 0;
+    const IniDoc doc = IniDoc::fromFile(uiIniPath());
+    for (const IniEntry& entry : doc.entries()) {
+        if (entry.key == "window") parseWindowGeometry(entry.value, g_app.windowPlacement);
+        else if (entry.key == "windowmax")
+            g_app.windowPlacement.maximized = parseBoolFlag(entry.value, false);
     }
 }
 
@@ -8261,60 +7831,61 @@ void rememberWindowPlacement() {
 void loadUiLayout() {
     // 回归测试里也不读用户真实布局，避免测试结果依赖本机状态
     const bool ignoreFile = std::getenv("RSHELL_NO_UI_SAVE") != nullptr;
-    std::ifstream in(utf8ToPath(uiIniPath()));
-    if (in && !ignoreFile) {
+    const IniDoc doc = IniDoc::fromFile(uiIniPath());
+    if (doc.loaded() && !ignoreFile) {
         const double scale = g_app.dpi > 0 ? g_app.dpi / 96.0 : 1.0;
-        std::string line;
-        while (std::getline(in, line)) {
-            const auto eq = line.find('=');
-            if (eq == std::string::npos) continue;
-            const std::string key = trim(line.substr(0, eq));
-            const std::string raw = line.substr(eq + 1);
-            // 编辑器/令牌是字符串（可能带中文或十六进制），不能走下面的 atoi
+        for (const IniEntry& entry : doc.entries()) {
+            const std::string& key = entry.key;
+            const std::string& value = entry.value;
+            // 编辑器/令牌是字符串（可能带中文或十六进制），不能走数字解析
             if (key == "editor") {
-                const std::string path = trim(raw);
-                if (!path.empty()) g_app.editorPath = toWide(path);
+                if (!value.empty()) g_app.editorPath = toWide(value);
                 continue;
             }
             if (key == "mcptoken") {
-                g_app.mcpToken = trim(raw);
+                g_app.mcpToken = value;
                 continue;
             }
-            const int value = std::atoi(raw.c_str());
+            // 开关一律按开关读：写成 0 就是关，不能因为「0 就当没写」又变回开
             if (key == "mcp") {
-                g_app.mcpEnabled = value != 0;
+                g_app.mcpEnabled = parseBoolFlag(value, g_app.mcpEnabled);
                 continue;
             }
             if (key == "mcpwrite") {
-                g_app.mcpAllowWrite = value != 0;
+                g_app.mcpAllowWrite = parseBoolFlag(value, g_app.mcpAllowWrite);
                 continue;
             }
             if (key == "mcpcommand") {
-                g_app.mcpAllowCommand = value != 0;
+                g_app.mcpAllowCommand = parseBoolFlag(value, g_app.mcpAllowCommand);
                 continue;
             }
             if (key == "mcpport") {
-                if (value > 0 && value < 65536) g_app.mcpPort = value;
+                g_app.mcpPort = parseIntRange(value, g_app.mcpPort, 1, 65535);
                 continue;
             }
-            if (value <= 0) continue;
-            if (key == "sidebar") g_app.sidebarWanted = static_cast<int>(value * scale);
-            else if (key == "aidock") g_app.aiDockWanted = static_cast<int>(value * scale);
-            else if (key == "fscollapsed") g_app.fsCollapsed = value != 0;
-            else if (key == "updatecheck") g_app.updateCheckOnStart = value != 0;
+            if (key == "fscollapsed") {
+                g_app.fsCollapsed = parseBoolFlag(value, g_app.fsCollapsed);
+                continue;
+            }
+            if (key == "updatecheck") {
+                g_app.updateCheckOnStart = parseBoolFlag(value, g_app.updateCheckOnStart);
+                continue;
+            }
+            const int width = parseIntRange(value, 0, 1, 1 << 24);
+            if (key == "sidebar") g_app.sidebarWanted = static_cast<int>(width * scale);
+            else if (key == "aidock") g_app.aiDockWanted = static_cast<int>(width * scale);
         }
     }
 
     // 自动化 / 便携场景可以用环境变量覆盖，不写入文件。
     auto envFlag = [](const char* name, bool& target) {
-        if (const char* raw = std::getenv(name)) target = std::atoi(raw) != 0;
+        if (const char* raw = std::getenv(name)) target = parseBoolFlag(raw, target);
     };
     envFlag("RSHELL_MCP", g_app.mcpEnabled);
     envFlag("RSHELL_MCP_WRITE", g_app.mcpAllowWrite);
     envFlag("RSHELL_MCP_COMMAND", g_app.mcpAllowCommand);
     if (const char* raw = std::getenv("RSHELL_MCP_PORT")) {
-        const int port = std::atoi(raw);
-        if (port > 0 && port < 65536) g_app.mcpPort = port;
+        g_app.mcpPort = parseIntRange(raw, g_app.mcpPort, 1, 65535);
     }
     if (const char* raw = std::getenv("RSHELL_MCP_TOKEN")) {
         if (*raw) g_app.mcpToken = raw;
@@ -8325,35 +7896,35 @@ void saveUiLayout() {
     // 回归测试里不要改用户真实的布局文件
     if (std::getenv("RSHELL_NO_UI_SAVE")) return;
     rememberWindowPlacement();  // 窗口还活着时抓一次几何，退出前也能写到最新位置
-    const fs::path target = utf8ToPath(uiIniPath());
-    std::error_code ec;
-    std::filesystem::create_directories(target.parent_path(), ec);
-    std::ofstream out(target, std::ios::trunc);
-    if (!out) return;
     const double scale = g_app.dpi > 0 ? 96.0 / g_app.dpi : 1.0;
+
+    IniWriter out;
+    out.comment("rshell 界面布局（96dpi 逻辑像素）");
     // 只记住「用户设过的」宽度：0 表示还是自动，不要把手动布局算出来的值写进去
     const int sidebarLogical =
         g_app.sidebarWanted > 0 ? static_cast<int>(g_app.sidebarWanted * scale) : 0;
     const int aiLogical =
         g_app.aiDockWanted > 0 ? static_cast<int>(g_app.aiDockWanted * scale) : 0;
-    out << "# rshell 界面布局（96dpi 逻辑像素）\n";
-    out << "sidebar=" << sidebarLogical << "\n";
-    out << "aidock=" << aiLogical << "\n";
-    out << "fscollapsed=" << (g_app.fsCollapsed ? 1 : 0) << "\n";
-    out << "updatecheck=" << (g_app.updateCheckOnStart ? 1 : 0) << "\n";
-    out << "mcp=" << (g_app.mcpEnabled ? 1 : 0) << "\n";
-    out << "mcpport=" << g_app.mcpPort << "\n";
-    out << "mcpwrite=" << (g_app.mcpAllowWrite ? 1 : 0) << "\n";
-    out << "mcpcommand=" << (g_app.mcpAllowCommand ? 1 : 0) << "\n";
-    if (!g_app.mcpToken.empty()) out << "mcptoken=" << g_app.mcpToken << "\n";
-    if (!g_app.editorPath.empty()) out << "editor=" << toUtf8(g_app.editorPath) << "\n";
+    out.number("sidebar", sidebarLogical);
+    out.number("aidock", aiLogical);
+    out.flag("fscollapsed", g_app.fsCollapsed);
+    out.flag("updatecheck", g_app.updateCheckOnStart);
+    out.flag("mcp", g_app.mcpEnabled);
+    out.number("mcpport", g_app.mcpPort);
+    out.flag("mcpwrite", g_app.mcpAllowWrite);
+    out.flag("mcpcommand", g_app.mcpAllowCommand);
+    if (!g_app.mcpToken.empty()) out.entry("mcptoken", g_app.mcpToken);
+    if (!g_app.editorPath.empty()) out.entry("editor", toUtf8(g_app.editorPath));
     // 位置为物理像素，尺寸为 96dpi 逻辑像素；读取时按目标显示器 DPI 折算
     if (g_app.windowPlacement.valid) {
         const auto& placement = g_app.windowPlacement;
-        out << "window=" << placement.pos.x << "," << placement.pos.y << ","
-            << placement.size.cx << "," << placement.size.cy << "\n";
-        out << "windowmax=" << (placement.maximized ? 1 : 0) << "\n";
+        out.entry("window", std::to_string(placement.pos.x) + "," +
+                                std::to_string(placement.pos.y) + "," +
+                                std::to_string(placement.size.cx) + "," +
+                                std::to_string(placement.size.cy));
+        out.flag("windowmax", placement.maximized);
     }
+    out.writeToFile(uiIniPath(), nullptr);
 }
 
 // 拖拽中的分隔条：1=文件面板 2=AI 面板 0=没有
@@ -8381,12 +7952,13 @@ void beginUpdateDownload() {
     g_app.updateDownloading = true;
     setStatus(L"正在下载并校验 " + toWide(release.tag) + L" …");
     std::thread([window, release, path]() {
-        auto* result = new UpdateDownload(downloadRelease(release, path));
-        if (g_applicationClosing.load() ||
-            !PostMessageW(window, WM_UPDATE_DOWNLOADED, 0, reinterpret_cast<LPARAM>(result))) {
-            if (!result->stagedPath.empty()) DeleteFileW(result->stagedPath.c_str());
-            delete result;
-        }
+        std::unique_ptr<UpdateDownload> result(new UpdateDownload(downloadRelease(release, path)));
+        // 交出去之后就读不到 stagedPath 了，先把半截文件的路径记下来
+        const std::wstring staged = result->stagedPath;
+        const bool delivered = g_applicationClosing.load()
+                                   ? false
+                                   : postPayload(window, WM_UPDATE_DOWNLOADED, 0, result.release());
+        if (!delivered && !staged.empty()) DeleteFileW(staged.c_str());
     }).detach();
 }
 
@@ -8415,9 +7987,7 @@ void startUpdateCheck(bool manual) {
     std::thread([window]() {
         ReleaseInfo info = fetchLatestRelease(appVersion());
         if (g_applicationClosing.load()) return;
-        auto* payload = new ReleaseInfo(std::move(info));
-        if (!PostMessageW(window, WM_UPDATE_AVAILABLE, 0, reinterpret_cast<LPARAM>(payload)))
-            delete payload;
+        postPayload(window, WM_UPDATE_AVAILABLE, 0, new ReleaseInfo(std::move(info)));
     }).detach();
 }
 
@@ -8796,7 +8366,7 @@ LRESULT CALLBACK fileListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 paths.push_back(path);
             }
             DragFinish(drop);
-            if (!g_app.fsReady) {
+            if (!fsAcceptsOperations()) {
                 messageWarn(L"SFTP 未就绪", L"文件通道还没连上，暂时不能上传。");
                 return 0;
             }
@@ -8839,9 +8409,9 @@ bool buttonEnabled(int id) {
         case IDM_RECONNECT:
             return !connected && !busy && selectedSession();
         case ID_BTN_FS_UP:
-            return g_app.fsReady && !g_app.fsPath.empty() && g_app.fsPath != "/";
+            return fsAcceptsOperations() && !g_app.fsPath.empty() && g_app.fsPath != "/";
         case ID_BTN_FS_REFRESH:
-            return g_app.fsReady;
+            return fsAcceptsOperations();
         default:
             return true;
     }
@@ -9881,13 +9451,10 @@ void showStatusHint(HWND owner, POINT point) {
     MONITORINFO monitor{sizeof(MONITORINFO)};
     if (!GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &monitor)) return;
     const int width = std::min<int>(dp(400), monitor.rcWork.right - monitor.rcWork.left - dp(20));
-    RECT textRc{0, 0, width - dp(24), 0};
     HDC dc = GetDC(owner);
-    HGDIOBJ old = SelectObject(dc, g_app.uiFont);
-    DrawTextW(dc, g_app.statusHintText.c_str(), -1, &textRc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-    SelectObject(dc, old);
+    const int textHeight = wrappedHeight(dc, g_app.statusHintText, g_app.uiFont, width - dp(24));
     ReleaseDC(owner, dc);
-    const int height = std::min<int>(textRc.bottom + dp(20), monitor.rcWork.bottom - monitor.rcWork.top - dp(20));
+    const int height = std::min<int>(textHeight + dp(20), monitor.rcWork.bottom - monitor.rcWork.top - dp(20));
     const int x = std::clamp<int>(anchor.x, monitor.rcWork.left + dp(10), monitor.rcWork.right - width - dp(10));
     const int y = std::max<int>(monitor.rcWork.top + dp(10), anchor.y - height);
     SetWindowPos(g_app.statusHint, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -9942,7 +9509,7 @@ void drawMain(HDC mem, const RECT& rc) {
     // 分栏标题：路径条（显示当前远端目录，点一下可以输入新路径）
     if (g_app.contentTop > 0 && g_app.fsPathRect.right > g_app.fsPathRect.left) {
         const RECT box = g_app.fsPathRect;
-        const bool canEdit = g_app.fsReady;
+        const bool canEdit = fsAcceptsOperations();
         // 凹槽样式：比侧栏底色深半档，hover 时描边转为主色，暗示「可以点」
         fillRoundRect(mem, box, dp(5),
                       canEdit ? dlg::bgInput : ui::bgPanel,
@@ -9951,7 +9518,7 @@ void drawMain(HDC mem, const RECT& rc) {
         std::wstring path = toWide(g_app.fsPath);
         if (path.empty()) path = g_app.fsReady ? L"/" : L"未连接";
         int textRight = box.right - dp(7);
-        if (g_app.fsReady) {
+        if (canEdit) {
             const std::wstring count = g_app.fsLoading ? L"加载中"
                                        : std::to_wstring(g_app.fsEntries.size()) + L" 项";
             const int countW = textWidth(mem, count, g_app.tinyFont);
@@ -9960,7 +9527,7 @@ void drawMain(HDC mem, const RECT& rc) {
                      g_app.tinyFont, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             textRight -= countW + dp(6);
         }
-        drawText(mem, pathEllipsize(mem, path, g_app.tinyFont, textRight - box.left - dp(14)),
+        drawText(mem, ellipsizePath(mem, path, g_app.tinyFont, textRight - box.left - dp(14)),
                  RECT{box.left + dp(7), box.top, textRight, box.bottom},
                  canEdit ? ui::text : ui::textDim, g_app.tinyFont,
                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -9985,7 +9552,7 @@ void paintMain(HWND hwnd) {
         return;
     }
     syncUiAnimationTargets(GetTickCount64(), uiMotionAllowed());
-    HDC mem = g_mainBackBuffer.ensure(dc, rc.right, rc.bottom) ? g_mainBackBuffer.dc : dc;
+    HDC mem = g_mainBackBuffer.ensure(dc, rc.right, rc.bottom) ? g_mainBackBuffer.dc() : dc;
     const int saved = SaveDC(mem);
     if (dirtyType != ERROR) SelectClipRgn(mem, dirty);
     else IntersectClipRect(mem, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
@@ -10437,15 +10004,16 @@ void newSessionTab() {
 std::vector<ai::AiHostInfo> aiHostList() {
     std::vector<ai::AiHostInfo> hosts;
     auto add = [&hosts](SessionState& state) {
-        if (!state.shell->running() && !state.fs->ready()) return;
+        if (!state.shell->running() && !state.fs->running()) return;
         ai::AiHostInfo info;
         info.id = state.tabId;  // 用 tabId 对应，标签增减时不会串台
         info.label = state.currentSession.empty() ? L"未命名会话" : toWide(state.currentSession);
-        if (state.fs->ready()) {
+        if (state.fs->running()) {
             info.backend = state.fs.get();
             // 后台读写会话历史时用它们：keepAlive 防标签关掉后 RemoteFs 提前析构
             info.keepAlive = state.fs;
-            info.store = std::make_shared<ai::SshToolBackend>(*state.fs);
+            if (state.fs->sftpReady() || !state.fs->homePath().empty())
+                info.store = std::make_shared<ai::SshToolBackend>(*state.fs);
         }
         hosts.push_back(std::move(info));
     };
@@ -10658,15 +10226,7 @@ void showMcpApprovalCard(McpApprovalPayload* payload) {
 
     static bool registered = false;
     if (!registered) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = mcpApprovalCardProc;
-        wc.hInstance = g_app.inst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = L"RshellMcpApprovalCard";
-        wc.style = CS_DROPSHADOW;
-        RegisterClassExW(&wc);
+        registerWindowClass(mcpApprovalCardProc, L"RshellMcpApprovalCard", CS_DROPSHADOW);
         registered = true;
     }
 
@@ -10680,7 +10240,7 @@ void showMcpApprovalCard(McpApprovalPayload* payload) {
     state->header = L"目标主机：" + host;
     if (!payload->intent.empty()) {
         bool intentTruncated = false;
-        const std::string intent = ai::truncateUtf8(payload->intent, 200, intentTruncated);
+        const std::string intent = truncateUtf8(payload->intent, 200, intentTruncated);
         state->header += L"\n操作意图：" + toWide(intent + (intentTruncated ? "…" : ""));
     }
     // run_command 的 detail 就是完整命令，不再重复显示「执行命令：首行」。
@@ -10710,13 +10270,9 @@ void showMcpApprovalCard(McpApprovalPayload* payload) {
     const int textWidthPx = clampedWidth - dp(40);
     HDC dc = GetDC(g_app.main);
     HFONT font = g_app.uiFont ? g_app.uiFont : g_app.font;
-    RECT calc{0, 0, textWidthPx, 0};
-    HGDIOBJ oldFont = SelectObject(dc, font);
-    DrawTextW(dc, state->header.c_str(), static_cast<int>(state->header.size()), &calc,
-              DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
-    SelectObject(dc, oldFont);
+    const int measured = wrappedHeight(dc, state->header, font, textWidthPx);
     ReleaseDC(g_app.main, dc);
-    state->headerHeight = std::min<int>(std::max<int>(dp(22), calc.bottom), dp(170));
+    state->headerHeight = std::min<int>(std::max<int>(dp(22), measured), dp(170));
 
     int height = std::max(dp(360), dp(56) + state->headerHeight + dp(170));
     height = std::min(height, dp(560));
@@ -10749,11 +10305,8 @@ bool approveMcpOperation(const ai::ToolRequestInfo& info, const std::string& hos
                          const std::string& intent) {
     if (!g_app.main) return false;
     auto wait = std::make_shared<McpApprovalWait>();
-    auto* payload = new McpApprovalPayload{info, hostLabel, intent, wait};
-    if (!PostMessageW(g_app.main, WM_MCP_APPROVE, 0, reinterpret_cast<LPARAM>(payload))) {
-        delete payload;
+    if (!postPayload(g_app.main, WM_MCP_APPROVE, 0, new McpApprovalPayload{info, hostLabel, intent, wait}))
         return false;
-    }
     std::unique_lock<std::mutex> lock(wait->mutex);
     wait->cv.wait(lock, [&wait]() { return wait->decided; });
     return wait->approved;
@@ -10841,13 +10394,7 @@ LRESULT CALLBACK mcpApprovalCardProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             return 0;
         }
-        case WM_NCHITTEST: {
-            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            ScreenToClient(hwnd, &pt);
-            if (isOnCloseButton(hwnd, pt)) return HTCLIENT;
-            if (pt.y < dp(50)) return HTCAPTION;
-            return HTCLIENT;
-        }
+        case WM_NCHITTEST: return hitTestDialog(hwnd, lp);
         case WM_CLOSE:
             finishMcpApprovalCard(false);
             return 0;
@@ -10863,7 +10410,7 @@ LRESULT CALLBACK mcpApprovalCardProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (!g_mcpApprovalQueue.empty()) {
                 McpApprovalPayload* next = g_mcpApprovalQueue.front();
                 g_mcpApprovalQueue.pop_front();
-                PostMessageW(g_app.main, WM_MCP_APPROVE, 0, reinterpret_cast<LPARAM>(next));
+                postPayload(g_app.main, WM_MCP_APPROVE, 0, next);
             }
             return 0;
         }
@@ -11031,18 +10578,15 @@ void setAiPanelFull(bool full) {
 }
 
 void disposeSessionState(SessionState& state) {
-    KillTimer(g_app.main, state.tabId * 8 + kShellFlushTimer);
+    KillTimer(g_app.main, sessionTimerId(state.tabId, kShellFlushTimer));
     for (UINT_PTR timer = kCwdHookTimer1; timer <= kCwdHookTimer4; ++timer)
-        KillTimer(g_app.main, state.tabId * 8 + timer);
+        KillTimer(g_app.main, sessionTimerId(state.tabId, timer));
     KillTimer(g_app.main, reconnectTimerId(state));
     dropEditedFiles(state.connectionId);
     state.connectionId = g_nextConnectionId++;
     state.shellOutput->close();
     for (auto& task : state.downloads) if (task.cancel) task.cancel->store(true);
-    // Handshakes may still be waiting on the network. Retire that backend without
-    // holding the UI; both the backend and libssh2 runtime outlive the cleanup.
-    state.fs->requestStop();
-    std::thread([fs = state.fs, runtime = g_app.runtime]() { fs->stop(); }).detach();
+    retireRemoteFs(state);
     if (!state.connecting) state.shell->close();
     state.currentPassword.clear(); state.currentKeyPassphrase.clear();
 }
@@ -11109,8 +10653,8 @@ std::wstring aboutText() {
 }
 
 void applyShellOutput(const std::string& data) {
-    if (std::ofstream* dump = terminalDump()) {
-        dump->write(data.data(), static_cast<std::streamsize>(data.size()));
+    if (BinaryFile* dump = terminalDump()) {
+        dump->writeText(data);
         dump->flush();
     }
     g_app.shellGotOutput = true;
@@ -11134,13 +10678,13 @@ void applyShellOutput(const std::string& data) {
 
 void flushShellOutput() {
     // Bound each message's parsing work; other tabs and input get a turn between batches.
-    KillTimer(g_app.main, g_app.tabId * 8 + kShellFlushTimer);
+    KillTimer(g_app.main, sessionTimerId(g_app.tabId, kShellFlushTimer));
     const std::string data = g_app.shellOutput->take(256u * 1024u);
     if (!data.empty()) applyShellOutput(data);
     if (g_app.shellOutput->finishBatch()) {
         // Timer messages yield to input/paint instead of keeping the posted-message
         // queue permanently nonempty during an unbounded stream of remote output.
-        if (!SetTimer(g_app.main, g_app.tabId * 8 + kShellFlushTimer, 16, nullptr))
+        if (!SetTimer(g_app.main, sessionTimerId(g_app.tabId, kShellFlushTimer), 16, nullptr))
             g_app.shellOutput->notificationFailed();
     } else if (g_app.pendingShellClose) {
         if (PostMessageW(g_app.main, WM_SHELL_CLOSED, g_app.connectionId,
@@ -11164,23 +10708,27 @@ void blinkTerminalCursor() {
 }
 
 LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    const bool fileMessage = msg == WM_FS_EVENT || msg == WM_FS_STATS || msg == WM_FS_CONFLICT;
     const bool sessionMessage = msg == WM_SHELL_DATA || msg == WM_SHELL_FLUSH || msg == WM_SHELL_CLOSED ||
-        msg == WM_CONNECT_OK || msg == WM_CONNECT_FAIL || msg == WM_FS_EVENT || msg == WM_FS_STATS ||
-        msg == WM_FS_CONFLICT;
-    SessionState* target = sessionMessage ? findSessionState(wp, true) : findSessionState(g_selectedTabId, false);
-    if (msg == WM_TIMER && wp >= 8 && wp != kUiAnimationTimer) {
-        target = findSessionState(wp / 8, false);
+        msg == WM_CONNECT_OK || msg == WM_CONNECT_FAIL || fileMessage;
+    SessionState* target = sessionMessage ? findSessionState(wp, true, fileMessage)
+                                          : findSessionState(g_selectedTabId, false);
+    if (msg == WM_TIMER && wp >= kTimerSlots && wp != kUiAnimationTimer) {
+        target = findSessionState(wp / kTimerSlots, false);
         if (!target) return 0;
-        wp %= 8;
+        wp %= kTimerSlots;
     }
     if (sessionMessage && (!target || g_applicationClosing.load())) {
+        // 这些消息带着工作线程 new 出来的数据。窗口不收，就得在这里回收，
+        // 否则每投递一次漏一份。
         if (msg == WM_SHELL_DATA || msg == WM_SHELL_CLOSED || msg == WM_CONNECT_FAIL)
-            delete reinterpret_cast<std::string*>(lp);
-        else if (msg == WM_FS_EVENT) delete reinterpret_cast<FsEvent*>(lp);
-        else if (msg == WM_FS_STATS) delete reinterpret_cast<RemoteStats*>(lp);
+            takePayload<std::string>(lp);
+        else if (msg == WM_FS_EVENT) takePayload<FsEvent>(lp);
+        else if (msg == WM_FS_STATS) takePayload<RemoteStats>(lp);
         else if (msg == WM_FS_CONFLICT) {
-            std::unique_ptr<std::shared_ptr<TransferConflictRequest>> conflict(
-                reinterpret_cast<std::shared_ptr<TransferConflictRequest>*>(lp));
+            auto conflict = takePayload<std::shared_ptr<TransferConflictRequest>>(lp);
+            // 传输入正在等用户回答「覆盖还是保留」：窗口没了就把答案定为「不覆盖」，
+            // 否则那一侧会一直等下去
             if (conflict && *conflict) (*conflict)->decision.store(0);
         }
         return 0;
@@ -11319,7 +10867,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const DownloadHit downloadHit = hitDownloadUi(hwnd, pt);
             const bool chipHover = downloadHit.chip;
             const int cancelHover = downloadHit.cancelIndex >= 0 ? downloadHit.cancelIndex : downloadHit.detailsIndex;
-            const bool pathHover = g_app.fsReady && PtInRect(&g_app.fsPathRect, pt) != FALSE;
+            const bool pathHover = fsAcceptsOperations() && PtInRect(&g_app.fsPathRect, pt) != FALSE;
             if (button != g_app.hoverButton || titleButton != g_app.hoverTitleBtn ||
                 aiHover != g_app.hoverTitleAi ||
                 chipHover != g_app.hoverDownloadChip ||
@@ -11439,7 +10987,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
 
             // 路径条：点一下输入新路径（SFTP 没连上时不可编辑）
-            if (g_app.fsReady && PtInRect(&g_app.fsPathRect, pt)) {
+            if (fsAcceptsOperations() && PtInRect(&g_app.fsPathRect, pt)) {
                 focusFsPath();
                 return 0;
             }
@@ -11523,7 +11071,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (hitButton(pt) >= 0 || hitTitleButton(pt) >= 0 || hitAiButton(pt) || downloadHit.chip ||
                     downloadHit.close || downloadHit.clear || downloadHit.cancelIndex >= 0 ||
                     PtInRect(&status.reconnect, pt) || PtInRect(&status.dismiss, pt) ||
-                    PtInRect(&g_app.tabsRect, pt) || (g_app.fsReady && PtInRect(&g_app.fsPathRect, pt))) {
+                    PtInRect(&g_app.tabsRect, pt) || (fsAcceptsOperations() && PtInRect(&g_app.fsPathRect, pt))) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;
                 }
@@ -11548,7 +11096,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!g_message.dlg && !g_transferConflicts.empty()) {
                     auto conflict = g_transferConflicts.front();
                     g_transferConflicts.erase(g_transferConflicts.begin());
-                    SessionState* owner = findSessionState(conflict.first, true);
+                    SessionState* owner = findSessionState(conflict.first, true, true);
                     if (owner) {
                         SessionStateScope scope(owner);
                         presentTransferConflict(conflict.second);
@@ -11576,27 +11124,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(hwnd, kUpdateCheckTimer);
                 startUpdateCheck(false);
             } else if (wp == kReconnectTimer) {
-                if (g_app.main) KillTimer(hwnd,
-                    static_cast<UINT_PTR>(g_app.tabId * 8) + kReconnectTimer);
-                if (g_app.fsRecoveryPending) {
-                    g_app.reconnectTimerSet = false;
-                    if (g_app.shell->running()) {
-                        if (const Session* session = g_app.store.find(g_app.currentSession)) {
-                            std::wstring password = g_app.currentPassword.reveal();
-                            std::wstring passphrase = g_app.currentKeyPassphrase.reveal();
-                            startRemoteFs(*session, password, passphrase);
-                            wipeWideString(password);
-                            wipeWideString(passphrase);
-                        } else {
-                            g_app.fsRecoveryPending = false;
-                            setStatus(L"文件通道重连失败：会话配置已删除", true);
-                        }
-                    } else {
-                        g_app.fsRecoveryPending = false;
-                    }
-                } else {
-                    runAutoReconnectAttempt();
-                }
+                if (g_app.main) KillTimer(hwnd, sessionTimerId(g_app.tabId, kReconnectTimer));
+                runAutoReconnectAttempt();
             } else if (wp == kCwdHookTimer1) {
                 killCwdTimer(kCwdHookTimer1);
                 if (!g_app.shell->running()) return 0;
@@ -11780,7 +11309,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     fsGoUp();
                     return 0;
                 case ID_BTN_FS_REFRESH:
-                    if (g_app.fsReady) {
+                    if (fsAcceptsOperations()) {
                         fsRefresh();
                         setStatus(L"正在刷新文件列表…");
                     }
@@ -11886,7 +11415,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SHELL_DATA: {
-            std::unique_ptr<std::string> payload(reinterpret_cast<std::string*>(lp));
+            auto payload = takePayload<std::string>(lp);
             if (wp != g_app.connectionId) return 0;
             if (payload) applyShellOutput(*payload);
             return 0;
@@ -11899,14 +11428,13 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_app.connecting = false;
             if (!g_app.shell->running()) { layoutMain(hwnd); updateButtons(); return 0; }
             // 自动重连成功：收掉重连状态，并在终端里留一行痕迹
-            if (g_app.reconnectPending) {
+            const bool reconnected = g_app.reconnectPending;
+            if (reconnected) {
                 g_app.reconnectPending = false;
                 g_app.reconnectAttempt = 0;
                 g_app.reconnectSession.clear();
-                g_app.fsRecoveryPending = true;
-                g_app.fsRecoveryAttempt = 0;
                 if (g_app.reconnectTimerSet && g_app.main) {
-                    KillTimer(g_app.main, static_cast<UINT_PTR>(g_app.tabId * 8) + kReconnectTimer);
+                    KillTimer(g_app.main, sessionTimerId(g_app.tabId, kReconnectTimer));
                     g_app.reconnectTimerSet = false;
                 }
                 guiLog("自动重连成功");
@@ -11985,8 +11513,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(g_app.term, nullptr, FALSE);
 
             // 左侧切到远端文件树，并开始采集机器状态
-            if (const Session* session = g_app.store.find(g_app.currentSession)) {
-                startRemoteFs(*session, plainPassword, plainKeyPassphrase);
+            if (!reconnected || !g_app.fsConnectionId ||
+                (g_app.fsFailed && !g_app.fs->running() && ReconnectPolicy::retryableError(g_app.fsError))) {
+                if (g_app.connectionConfig)
+                    startRemoteFs(*g_app.connectionConfig, plainPassword, plainKeyPassphrase);
             }
 
             // 等 rc / motd 输出得差不多了，再往 shell 里注入 OSC 7 钩子，
@@ -12000,7 +11530,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CONNECT_FAIL: {
-            std::unique_ptr<std::string> payload(reinterpret_cast<std::string*>(lp));
+            auto payload = takePayload<std::string>(lp);
             if (wp != g_app.connectionId) return 0;
             stopCwdHook();
             g_app.connecting = false;
@@ -12047,17 +11577,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SHELL_CLOSED: {
-            std::unique_ptr<std::string> reason(reinterpret_cast<std::string*>(lp));
+            auto reason = takePayload<std::string>(lp);
             if (wp != g_app.connectionId) return 0;
             if (g_app.shellOutput->pendingBytes()) {
                 g_app.pendingShellClose = std::move(reason);
                 return 0;
-            }
-            if (g_app.fsRecoveryPending) {
-                if (g_app.reconnectTimerSet) KillTimer(hwnd, reconnectTimerId(g_app));
-                g_app.reconnectTimerSet = false;
-                g_app.fsRecoveryPending = false;
-                g_app.fsRecoveryAttempt = 0;
             }
             // 会话结束：注入钩子的定时器可能还在排队，先撤掉
             stopCwdHook();
@@ -12073,10 +11597,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 setStatus(toWide(detail), !cleanExit);
                 guiLog("会话结束：" + detail);
                 if (foregroundSession()) SetWindowTextW(hwnd, L"rshell");
-                stopRemoteFs();
-                if (!cleanExit && armAutoReconnect()) {
+                if (!cleanExit && (g_app.reconnectPending || armAutoReconnect())) {
                     // 凭据留到重连窗口结束（成功后照常使用，失败再抹）
                 } else {
+                    stopRemoteFs();
                     g_app.currentPassword.clear();
                     g_app.currentKeyPassphrase.clear();
                 }
@@ -12126,14 +11650,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_FS_EVENT: {
-            std::unique_ptr<FsEvent> event(reinterpret_cast<FsEvent*>(lp));
-            if (wp != 0 && wp != g_app.connectionId) return 0;
+            auto event = takePayload<FsEvent>(lp);
             if (event) handleFsEvent(*event);
             return 0;
         }
         case WM_FS_STATS: {
-            std::unique_ptr<RemoteStats> stats(reinterpret_cast<RemoteStats*>(lp));
-            if (wp != 0 && wp != g_app.connectionId) return 0;
+            auto stats = takePayload<RemoteStats>(lp);
             if (stats) {
                 g_app.stats = *stats;
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -12141,13 +11663,13 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_UPDATE_AVAILABLE: {
-            std::unique_ptr<ReleaseInfo> info(reinterpret_cast<ReleaseInfo*>(lp));
+            auto info = takePayload<ReleaseInfo>(lp);
             if (g_applicationClosing.load()) return 0;
             if (info) handleUpdateResult(*info);
             return 0;
         }
         case WM_UPDATE_DOWNLOADED: {
-            std::unique_ptr<UpdateDownload> result(reinterpret_cast<UpdateDownload*>(lp));
+            auto result = takePayload<UpdateDownload>(lp);
             g_app.updateDownloading = false;
             if (!result) return 0;
             if (g_applicationClosing.load()) {
@@ -12175,7 +11697,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ASK_HOSTKEY: {
             auto* request = reinterpret_cast<HostKeyRequest*>(lp);
             if (request && !g_applicationClosing.load() &&
-                (!request->connectionId || findSessionState(request->connectionId, true))) {
+                (!request->connectionId || findSessionState(request->connectionId, true, true))) {
                 request->accepted =
                     runHostKeyDialog(request->host, request->keyType, request->fingerprint);
             }
@@ -12255,7 +11777,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_app.downloads.clear();
             setCredentialVault(nullptr);  // 进程退出前断开后端，别留悬空指针
             g_app.vault.lock();           // 退出前把 DEK 抹掉，别留在进程内存里
-            destroyBackBuffer();
+            g_app.termBackBuffer.reset();
             if (g_app.font) DeleteObject(g_app.font);
             if (g_app.fontBold) DeleteObject(g_app.fontBold);
             if (g_app.uiFont) DeleteObject(g_app.uiFont);
@@ -12437,41 +11959,12 @@ int runGui(HINSTANCE inst, int showCommand) {
     if (!g_app.appIcon) g_app.appIcon = LoadIconW(nullptr, IDI_APPLICATION);
     if (!g_app.appIconSmall) g_app.appIconSmall = g_app.appIcon;
 
-    WNDCLASSEXW listClass{};
-    listClass.cbSize = sizeof(listClass);
-    listClass.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
-    listClass.lpfnWndProc = fileListProc;
-    listClass.hInstance = inst;
-    listClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    listClass.hbrBackground = nullptr;
-    listClass.hIcon = g_app.appIcon;
-    listClass.hIconSm = g_app.appIconSmall;
-    listClass.lpszClassName = kListClass;
-    if (!RegisterClassExW(&listClass)) return 1;
-
-    WNDCLASSEXW termClass{};
-    termClass.cbSize = sizeof(termClass);
-    termClass.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
-    termClass.lpfnWndProc = terminalProc;
-    termClass.hInstance = inst;
-    termClass.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
-    termClass.hbrBackground = nullptr;
-    termClass.hIcon = g_app.appIcon;
-    termClass.hIconSm = g_app.appIconSmall;
-    termClass.lpszClassName = kTermClass;
-    if (!RegisterClassExW(&termClass)) return 1;
-
-    WNDCLASSEXW mainClass{};
-    mainClass.cbSize = sizeof(mainClass);
-    mainClass.style = CS_HREDRAW | CS_VREDRAW;
-    mainClass.lpfnWndProc = mainProc;
-    mainClass.hInstance = inst;
-    mainClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    mainClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    mainClass.hIcon = g_app.appIcon;
-    mainClass.hIconSm = g_app.appIconSmall;
-    mainClass.lpszClassName = kMainClass;
-    if (!RegisterClassExW(&mainClass)) return 1;
+    constexpr UINT redraw = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    if (!registerWindowClass(fileListProc, kListClass, redraw, IDC_ARROW, nullptr, true)) return 1;
+    if (!registerWindowClass(terminalProc, kTermClass, redraw, IDC_IBEAM, nullptr, true)) return 1;
+    if (!registerWindowClass(mainProc, kMainClass, CS_HREDRAW | CS_VREDRAW, IDC_ARROW,
+                             reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1), true))
+        return 1;
 
     // 恢复上次关闭时的窗口几何：位置必须在这里交给 CreateWindowExW，
     // 放进 WM_CREATE 就晚了（窗口已经按默认位置创建出来）。

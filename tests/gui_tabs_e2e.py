@@ -47,19 +47,22 @@ def main():
         key.write_private_key_file(str(key_path))
         client_key_path = directory / "client-key"
         paramiko.RSAKey.generate(2048).write_private_key_file(str(client_key_path))
-        host, port, stop, thread = start_server(str(remote), host_key_path=str(key_path))
+        outage = directory / "disconnect-network"
+        host, port, stop, thread = start_server(str(remote), host_key_path=str(key_path), outage_file=outage)
         (profile / ".ssh" / "known_hosts").write_text(
             f"[{host}]:{port} {key.get_name()} {key.get_base64()}\n", encoding="ascii"
         )
         upload = directory / "upload.bin"
         content = b"multi-tab-upload\n" * (384 * 1024)
         upload.write_bytes(content)
+        reconnect_content = bytes(range(256)) * (8 * 1024)
+        (remote / "reconnect-download.bin").write_bytes(reconnect_content)
         download = directory / "download.txt"
         environment = os.environ.copy()
         environment["USERPROFILE"] = str(profile)
         environment["RSHELL_SESSIONS"] = str(profile / "sessions.ini")
         environment["RSHELL_NO_CWD_SYNC"] = "1"
-        environment["RSHELL_TEST_RECONNECT"] = "1"
+        environment["RSHELL_TEST_OUTAGE_FILE"] = str(outage)
         if args.cwd_hooks:
             environment.pop("RSHELL_NO_CWD_SYNC", None)
             environment["RSHELL_TEST_CWD_HOOKS"] = "1"
@@ -79,6 +82,9 @@ def main():
             assert (remote / "oversized-upload.bin").read_bytes() == b"this-is-longer-than-the-source-file"
             assert (remote / "retry-upload.bin").read_bytes() == b"prefix-data-finished"
             assert (remote / "retry-after-reconnect.bin").read_bytes() == b"prefix-data-finished"
+            assert (directory / "recovered-download.bin").read_bytes() == reconnect_content
+            assert (remote / "command-count.txt").read_text().splitlines() == ["issued"]
+            assert not (remote / "cancelled-ai-write.txt").exists()
             assert (remote / "cancel-preserve.bin").read_bytes() == b"original-must-survive"
             assert (directory / "partial-download.bin").read_bytes() == b"resume-download-complete"
             assert (remote / "folder-copy" / "nested" / "sample.txt").read_bytes() == b"nested-content"

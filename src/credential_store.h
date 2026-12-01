@@ -48,7 +48,6 @@ void setCredentialVault(Vault* vault);
 // 当前是否有已解锁的保险库接管口令读写。
 bool credentialVaultActive();
 
-// 把字符串内容清零（密码用完别留在堆里等下次分配捡到）
-void wipeString(std::string& text);
+// 口令用完请用它擦：secret.h 的 wipeString / wipeWideString
 
 }  // namespace rshell

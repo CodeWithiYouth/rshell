@@ -2323,6 +2323,145 @@ void fileIconKindRegression() {
     check(kind("unknown.zzz") == FileKind::Other, "表外的后缀走通用图标");
 }
 
+// 枚举对不上时，先看清子窗口都叫什么：类名是 ASCII，直接抄成一行窄字符
+static BOOL CALLBACK appendChildClass(HWND child, LPARAM lp) {
+    auto* out = reinterpret_cast<std::string*>(lp);
+    wchar_t cls[64]{};
+    GetClassNameW(child, cls, 64);
+    for (int i = 0; cls[i] && i < 63; ++i) out->push_back(static_cast<char>(cls[i]));
+    out->push_back('#');
+    out->append(std::to_string(GetWindowLongPtrW(child, GWLP_ID)));
+    out->push_back(' ');
+    return TRUE;
+}
+
+static std::string childClassAudit(HWND window) {
+    std::string out;
+    EnumChildWindows(window, appendChildClass, reinterpret_cast<LPARAM>(&out));
+    return out;
+}
+
+void promptDialogRegression() {
+    struct Seen {
+        bool found = false;
+        int buttons = 0;      // 取消/连接 两个，加「记住」勾选框就是三个
+        int height = 0;
+        bool checkboxShown = false;
+        std::string audit;
+    };
+
+    auto drive = [&](const prompt::SecretPrompt& spec, const wchar_t* typed, bool* remember) {
+        Seen seen;
+        std::wstring value;
+        std::thread inspector([&seen, &spec, typed] {
+            HWND dialog = nullptr;
+            for (int attempt = 0; attempt < 250 && !dialog; ++attempt) {
+                dialog = FindWindowW(nullptr, spec.title.c_str());
+                if (!dialog) Sleep(20);
+            }
+            if (!dialog) return;
+            seen.found = true;
+            Sleep(120);  // 让 UI 线程把 WM_CREATE 里的控件全建完，再来数
+            RECT rect{};
+            GetWindowRect(dialog, &rect);
+            seen.height = rect.bottom - rect.top;
+            // 控件是在 WM_CREATE 里一个个建出来的：窗口本身已经能被 FindWindow 找到时，
+            // WM_CREATE 可能还没跑完，这时枚举子窗口会一个都看不到（0 个也是“连着两次一样”）。
+            // BUTTON 只会被建出来、不会被拆掉，所以要读到连着两次同样的非 0 数才算建完。
+            for (int prev = -1, round = 0; round < 25; ++round) {
+                int buttons = 0;
+                bool checkbox = false;
+                for (HWND b = FindWindowExW(dialog, nullptr, L"BUTTON", nullptr); b;
+                     b = FindWindowExW(dialog, b, L"BUTTON", nullptr)) {
+                    ++buttons;
+                    wchar_t text[128]{};
+                    GetWindowTextW(b, text, 128);
+                    if (text[0] && !lstrcmpW(text, spec.rememberLabel.c_str())) checkbox = true;
+                }
+                seen.buttons = buttons;
+                seen.checkboxShown = checkbox;
+                if (buttons > 0 && buttons == prev) break;
+                prev = buttons;
+                Sleep(20);
+            }
+            seen.audit = childClassAudit(dialog);
+            HWND edit = FindWindowExW(dialog, nullptr, L"EDIT", nullptr);
+            if (edit) SetWindowTextW(edit, typed);
+            PostMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
+        });
+        const bool ok = prompt::promptSecret(spec, value, remember);
+        inspector.join();
+        // 等销毁收尾跑完，别让下一个框撞上这一个
+        for (int i = 0; i < 50 && FindWindowW(nullptr, spec.title.c_str()); ++i) Sleep(10);
+        return std::make_tuple(ok, value, seen);
+    };
+
+    // 1) 不给「记住」文案：没有勾选框，窗口矮一档，值取回来
+    prompt::SecretPrompt plain;
+    plain.title = L"探针口令框-无勾选";
+    plain.label = L"密码";
+    plain.subtitle = L"密码只用于本次连接，不会写入配置文件";
+    auto [ok1, value1, seen1] = drive(plain, L"p@ssw0rd-a", nullptr);
+    check(seen1.found, "找到了口令框窗口");
+    check(ok1, "确定之后 promptSecret 返回 true");
+    check(value1 == L"p@ssw0rd-a", "输入的内容交回调用方");
+    check(seen1.buttons == 2,
+          ("没给「记住」文案就只有取消和连接两个按钮（看到 " + std::to_string(seen1.buttons) +
+           " 个 / 子窗口: " + seen1.audit + "）")
+              .c_str());
+    check(!seen1.checkboxShown, "没有勾选框");
+
+    // 2) 给了「记住」文案并且预先勾上：勾选框出现，窗口高一档，勾选状态带回来
+    bool remember = true;
+    prompt::SecretPrompt withRemember;
+    withRemember.title = L"探针口令框-有勾选";
+    withRemember.label = L"私钥口令";
+    withRemember.rememberLabel = L"记住私钥口令（保存到密码保险库）";
+    withRemember.subtitle = L"勾选后存到 密码保险库，下次自动使用";
+    withRemember.rememberChecked = true;
+    auto [ok2, value2, seen2] = drive(withRemember, L"passphrase-b", &remember);
+    check(ok2, "带勾选框时也能正常确定");
+    check(value2 == L"passphrase-b", "口令内容交回调用方");
+    check(seen2.buttons == 3,
+          ("给了「记住」文案就多出勾选框一个控件（看到 " + std::to_string(seen2.buttons) + " 个）")
+              .c_str());
+    check(seen2.checkboxShown, "勾选框用的就是调用方给的文案");
+    // 窗口高度按绝对值比会被 DWM 的 invisible border 干扰，比差值就干净了
+    check(seen2.height - seen1.height == dp(214) - dp(190),
+          ("勾选框那一档就是窗口高度差（差 " + std::to_string(seen2.height - seen1.height) + "px）")
+              .c_str());
+    check(remember, "勾选状态带回到调用方");
+
+    // 3) 取消：返回 false，调用方那份值保持原样
+    {
+        prompt::SecretPrompt cancel;
+        cancel.title = L"探针口令框-取消";
+        cancel.label = L"密码";
+        std::wstring keep = L"原有的值";
+        std::thread inspector([&cancel] {
+            for (int attempt = 0; attempt < 250; ++attempt) {
+                if (HWND dialog = FindWindowW(nullptr, cancel.title.c_str())) {
+                    PostMessageW(dialog, WM_CLOSE, 0, 0);
+                    return;
+                }
+                Sleep(20);
+            }
+        });
+        const bool ok3 = prompt::promptSecret(cancel, keep, nullptr);
+        inspector.join();
+        check(!ok3, "关闭口令框返回 false");
+        check(keep == L"原有的值", "取消时不动调用方那份值");
+    }
+
+    // 4) 副标题是界面层的策略文案：三种情况各说各的事
+    check(secretSubtitle(L"密码", false, false) == L"密码只用于本次连接，不会写入配置文件",
+          "不勾选时说清楚不会写配置文件");
+    check(secretSubtitle(L"密码", true, false) == L"勾选后存到 密码保险库，下次自动使用",
+          "勾选时说清楚存到哪里");
+    check(secretSubtitle(L"私钥口令", true, true) == L"上次保存的私钥口令已失效，请重新输入",
+          "上次保存的失效时优先说这件事");
+}
+
 void updateToggleRegression() {
     const bool before = g_app.updateCheckOnStart;
     SendMessageW(g_app.main, WM_COMMAND, MAKEWPARAM(IDM_TOGGLE_UPDATE_CHECK, 0), 0);
@@ -3546,6 +3685,7 @@ int main(int argc, char** argv) {
         mainMenuRegression();
         submenuHoverRegression();
         fileIconKindRegression();
+        promptDialogRegression();
         updateToggleRegression();
         fileEditRegression();
         transferListRegression();

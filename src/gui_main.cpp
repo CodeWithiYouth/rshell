@@ -60,8 +60,10 @@
 #include "ui_fileicons.h"
 #include "ui_fonts.h"
 #include "ui_menu.h"
+#include "ui_message.h"
 #include "ui_metrics.h"
 #include "ui_post.h"
+#include "ui_prompt.h"
 #include "ui_theme.h"
 #include "ui_animation.h"
 #include "util.h"
@@ -76,6 +78,8 @@ namespace {
 // 搬出去之后在这里一次性引进来，调用点不用改，也不要各个界面自己再写一遍。
 using namespace dlg;
 using namespace icons;  // 文件类型图标（ui_fileicons.h）：FileKind / fileKindOf / paintFileIcon
+using namespace msg;    // 消息框（ui_message.h）：showMessage / messageWarn / messageConfirm
+using namespace prompt;  // 问一个值（ui_prompt.h）：promptTextDialog / promptSecret
 
 constexpr wchar_t kMainClass[] = L"RshellMainWindow";
 constexpr wchar_t kTermClass[] = L"RshellTerminalWindow";
@@ -580,7 +584,6 @@ void cancelAutoReconnect(bool dropCredentials);
 void scheduleAutoReconnect();
 bool armAutoReconnect();
 void runAutoReconnectAttempt();
-void messageWarn(const std::wstring& title, const std::wstring& text);
 void stopRemoteFs();
 
 // 文件通道没连上时统一给同一句提示，调用方只需要处理「没就绪」这一支
@@ -798,7 +801,10 @@ void createFonts() {
 
     // 对话框层与菜单层（ui_dialog.h / ui_menu.h）不认 App：字体与行高在字体重建时交给它们。
     // 尺寸缩放它们自己走 ui_metrics.h 的 dp()，这里不必再传一份 DPI（字号本来就跟着 DPI 重建）。
-    dlg::configureFonts(g_app.main, g_app.uiFont, g_app.uiFontBold, g_app.titleFont, g_app.tinyFont,
+    // 等宽那份直接用终端字体：对话框里的指纹、错误详情和命令行就用它
+    dlg::configureFonts(g_app.main,
+                        dlg::Fonts{g_app.uiFont, g_app.uiFontBold, g_app.titleFont, g_app.tinyFont,
+                                   g_app.font},
                         g_app.uiTextH);
 }
 
@@ -2574,265 +2580,8 @@ void runAutoReconnectAttempt() {
 
 // ---------------------------------------------------------------- 通用消息框
 //
-// 系统 MessageBox 是浅色的，和暗色界面割裂；这里用纯自绘窗口实现同样的语义：
-// 图标 + 正文 + 可选等宽详情 + 1~2 个按钮，Enter/Esc/方向键都能用。
-
-struct MessageSpec {
-    int kind = 0;  // 0=信息 1=警告 2=错误 3=询问
-    std::wstring title;
-    std::wstring text;
-    std::wstring detail;  // 等宽小字，用于指纹、错误详情
-    std::vector<std::wstring> buttons{L"确定"};
-    int defaultIndex = 0;
-};
-
-struct MessageState {
-    HWND dlg = nullptr;
-    MessageSpec spec;
-    int result = -1;
-    int hover = -1;
-    int focus = 0;
-    int textHeight = 0;    // 正文实际占用的高度
-    int detailHeight = 0;  // 详情框实际高度（0 = 没有详情）
-};
-
-MessageState g_message;
-
-constexpr int kMsgBtnW = 96;
-constexpr int kMsgBtnH = 32;
-constexpr int kMsgBtnGap = 10;
-constexpr int kMsgPad = 22;
-
-RECT msgTextRect(const RECT& rc) {
-    const int height = g_message.textHeight > 0 ? g_message.textHeight : dp(22);
-    return RECT{dp(kMsgPad) + dp(46), dp(54), rc.right - dp(kMsgPad), dp(54) + height};
-}
-
-RECT msgDetailRect(const RECT& rc) {
-    RECT text = msgTextRect(rc);
-    const int top = text.bottom + dp(10);
-    const int height = std::max<int>(dp(28), g_message.detailHeight);
-    return RECT{text.left, top, text.right, top + height};
-}
-
-std::vector<RECT> msgButtonRects(const RECT& rc, int count) {
-    std::vector<RECT> out;
-    if (count <= 0) return out;
-    const int totalW = count * dp(kMsgBtnW) + (count - 1) * dp(kMsgBtnGap);
-    int x = rc.right - dp(kMsgPad) - totalW;
-    const int y = rc.bottom - dp(kMsgPad) - dp(kMsgBtnH);
-    for (int i = 0; i < count; ++i) {
-        out.push_back(RECT{x, y, x + dp(kMsgBtnW), y + dp(kMsgBtnH)});
-        x += dp(kMsgBtnW) + dp(kMsgBtnGap);
-    }
-    return out;
-}
-
-void paintKindIcon(HDC dc, const RECT& rc, int kind) {
-    const int cx = (rc.left + rc.right) / 2;
-    const int cy = (rc.top + rc.bottom) / 2;
-    const std::uint32_t color = kind == 1 ? ui::warn : (kind == 2 ? ui::danger : ui::accent);
-    fillCircle(dc, cx, cy, dp(14), ui::mix(color, bgCard, 0.22));
-    const std::wstring glyph = kind == 2 ? L"×" : (kind == 1 ? L"!" : (kind == 3 ? L"?" : L"i"));
-    drawText(dc, glyph, rc, color, g_app.uiFontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-}
-
-void paintMessage(HWND hwnd) {
-    const MessageSpec& spec = g_message.spec;
-    paintDialog(hwnd, spec.title, L"", [&](HDC dc) {
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-
-        RECT iconRc{dp(kMsgPad), dp(60), dp(kMsgPad) + dp(34), dp(94)};
-        paintKindIcon(dc, iconRc, spec.kind);
-
-        RECT textRc = msgTextRect(rc);
-        if (spec.detail.empty()) textRc.bottom = rc.bottom - dp(72);
-        drawText(dc, spec.text, textRc, ui::text, g_app.uiFont, DT_LEFT | DT_TOP | DT_WORDBREAK);
-
-        if (!spec.detail.empty()) {
-            RECT detailRc = msgDetailRect(rc);
-            fillRoundRect(dc, detailRc, dp(6), bgInput, ui::borderSoft);
-            RECT inner = detailRc;
-            InflateRect(&inner, -dp(10), -dp(8));
-            drawText(dc, spec.detail, inner, ui::textDim, g_app.font,
-                     DT_LEFT | DT_TOP | DT_WORDBREAK);
-        }
-
-        const auto buttons = msgButtonRects(rc, static_cast<int>(spec.buttons.size()));
-        for (std::size_t i = 0; i < buttons.size(); ++i) {
-            const bool primary = static_cast<int>(i) == spec.defaultIndex;
-            paintButton(dc, buttons[i], spec.buttons[i], primary,
-                        g_message.hover == static_cast<int>(i), false,
-                        g_message.focus == static_cast<int>(i), true);
-        }
-    });
-}
-
-void finishMessage(int result) {
-    g_message.result = result;
-    if (g_message.dlg) DestroyWindow(g_message.dlg);
-}
-
-LRESULT CALLBACK messageDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    LRESULT colorResult = 0;
-    if (handleDialogColor(msg, reinterpret_cast<HDC>(wp), reinterpret_cast<HWND>(lp), colorResult))
-        return colorResult;
-
-    switch (msg) {
-        case WM_PAINT:
-            paintMessage(hwnd);
-            return 0;
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_MOUSEMOVE: {
-            trackCloseHover(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            const auto buttons = msgButtonRects(rc, static_cast<int>(g_message.spec.buttons.size()));
-            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            int hover = -1;
-            for (std::size_t i = 0; i < buttons.size(); ++i) {
-                if (PtInRect(&buttons[i], pt)) hover = static_cast<int>(i);
-            }
-            if (hover != g_message.hover) {
-                g_message.hover = hover;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
-        case WM_LBUTTONUP: {
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (isOnCloseButton(hwnd, pt)) {
-                finishMessage(-1);
-                return 0;
-            }
-            const auto buttons = msgButtonRects(rc, static_cast<int>(g_message.spec.buttons.size()));
-            for (std::size_t i = 0; i < buttons.size(); ++i) {
-                if (PtInRect(&buttons[i], pt)) {
-                    finishMessage(static_cast<int>(i));
-                    return 0;
-                }
-            }
-            return 0;
-        }
-        case WM_KEYDOWN: {
-            const int count = static_cast<int>(g_message.spec.buttons.size());
-            if (wp == VK_ESCAPE) {
-                finishMessage(count > 1 ? count - 1 : -1);
-                return 0;
-            }
-            if (wp == VK_RETURN) {
-                finishMessage(g_message.focus >= 0 ? g_message.focus : g_message.spec.defaultIndex);
-                return 0;
-            }
-            if (wp == VK_LEFT || (wp == VK_TAB && (GetKeyState(VK_SHIFT) & 0x8000))) {
-                g_message.focus = (g_message.focus + count - 1) % std::max(1, count);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            if (wp == VK_RIGHT || wp == VK_TAB) {
-                g_message.focus = (g_message.focus + 1) % std::max(1, count);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            break;
-        }
-        case WM_NCHITTEST: return hitTestDialog(hwnd, lp);
-        case WM_CLOSE:
-            finishMessage(-1);
-            return 0;
-        case WM_DESTROY:
-            g_message.dlg = nullptr;
-            return 0;
-        default:
-            break;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-// 计算合适的窗口尺寸后弹出自绘消息框，返回按钮下标（关闭/ESC 返回 -1）
-int showMessage(const MessageSpec& spec) {
-    static bool registered = false;
-    if (!registered) {
-        registerWindowClass(messageDialogProc, L"RshellMessageDialog", CS_DROPSHADOW);
-        registered = true;
-    }
-
-    HDC dc = GetDC(g_app.main ? g_app.main : nullptr);
-    // 宽度按正文长度收缩/展开，最多 520 逻辑像素
-    const int rawW = textWidth(dc, spec.text, g_app.uiFont);
-    int width = std::clamp(rawW + dp(kMsgPad) * 2 + dp(46), dp(300), dp(560));
-    if (!spec.detail.empty()) {
-        const int detailW = textWidth(dc, spec.detail, g_app.font);
-        width = std::max(width, std::min(dp(620), detailW + dp(kMsgPad) * 2 + dp(66)));
-    }
-
-    // 正文高度（DT_CALCRECT 会按给定宽度折行）
-    const int textHeight = std::max<int>(
-        dp(22), wrappedHeight(dc, spec.text, g_app.uiFont, width - dp(kMsgPad) * 2 - dp(46)));
-
-    int detailHeight = 0;
-    int height = dp(54) + textHeight + dp(80);
-    if (!spec.detail.empty()) {
-        detailHeight = std::max<int>(
-            dp(28), wrappedHeight(dc, spec.detail, g_app.font, width - dp(kMsgPad) * 2 - dp(66)));
-        height += detailHeight + dp(10);
-    }
-    ReleaseDC(g_app.main ? g_app.main : nullptr, dc);
-
-    g_message = MessageState();
-    g_message.spec = spec;
-    g_message.focus = spec.defaultIndex;
-    g_message.textHeight = textHeight;
-    g_message.detailHeight = detailHeight;
-
-    HWND dlg = createDialogWindow(L"RshellMessageDialog", spec.title, width, height);
-    if (!dlg) return -1;
-    g_message.dlg = dlg;
-    runModalLoop(dlg);
-    return g_message.result;
-}
-
-void messageInfo(const std::wstring& title, const std::wstring& text) {
-    MessageSpec spec;
-    spec.kind = 0;
-    spec.title = title;
-    spec.text = text;
-    showMessage(spec);
-}
-
-void messageWarn(const std::wstring& title, const std::wstring& text) {
-    MessageSpec spec;
-    spec.kind = 1;
-    spec.title = title;
-    spec.text = text;
-    showMessage(spec);
-}
-
-void messageError(const std::wstring& title, const std::wstring& text,
-                  const std::wstring& detail = std::wstring()) {
-    MessageSpec spec;
-    spec.kind = 2;
-    spec.title = title;
-    spec.text = text;
-    spec.detail = detail;
-    showMessage(spec);
-}
-
-bool messageConfirm(const std::wstring& title, const std::wstring& text,
-                    const std::wstring& okLabel = L"确定",
-                    const std::wstring& cancelLabel = L"取消") {
-    MessageSpec spec;
-    spec.kind = 3;
-    spec.title = title;
-    spec.text = text;
-    spec.buttons = {okLabel, cancelLabel};
-    spec.defaultIndex = 0;
-    return showMessage(spec) == 0;
-}
+// 实现在 ui_message.{h,cpp}：MessageSpec / showMessage() / messageInfo() / messageWarn() /
+// messageError() / messageConfirm()。卡片、按钮和模态循环用的是 ui_dialog.h 那一层。
 
 // ---------------------------------------------------------------- 主机密钥确认
 //
@@ -3998,191 +3747,36 @@ void connectStoredSession(const std::string& name) {
 
 // ---------------------------------------------------------------- 密码对话框
 //
-// 连接不带私钥的会话时问一次密码：只在内存里留到连接完成。
-// 勾上「记住密码」的话，口令交给密码保险库（未解锁会先弹出新建/解锁对话框），
-// sessions.ini 只写一个 savepassword=1 的标记。
+// 对话框本体在 ui_prompt.{h,cpp}：SecretPrompt / promptSecret()。它只画文案，不知道口令存到哪里；
+// 副标题和勾选框文字由下面的 promptPassword() / promptKeyPassphrase() 算好交过去。
 
-struct PasswordDialogState {
-    HWND dlg = nullptr;
-    HWND edit = nullptr;
-    HWND remember = nullptr;  // nullptr = 不显示勾选框
-    bool showRemember = false;
-    bool rememberChecked = false;
-    bool ok = false;
-    std::wstring rememberLabel;  // 勾选框文字（后端不同，措辞也不同）
-};
-
-PasswordDialogState g_passwordDialog;
-std::wstring g_passwordValue;
-std::wstring g_passwordTitle = L"登录";
-std::wstring g_passwordLabel = L"密码";
-bool g_passwordSavedBefore = false;
-
-constexpr int ID_PWD_REMEMBER = 202;
-
-// 把密码框里的明文副本抹掉。
-// EDIT 的内部缓冲由系统管理，我们清不到底；这里能做到的是：在窗口销毁前
-// 先把文本置空，缩短明文在控件里的存活时间，也让它不再能被 WM_GETTEXT /
-// UI Automation 取到。
-void scrubPasswordEdit() {
-    if (!g_passwordDialog.edit) return;
-    // 三个调用点都会紧接着 DestroyWindow，不需要再请求重绘
-    SetWindowTextW(g_passwordDialog.edit, L"");
-}
-
-LRESULT CALLBACK passwordDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    LRESULT colorResult = 0;
-    if (dlg::handleDialogColor(msg, reinterpret_cast<HDC>(wp), reinterpret_cast<HWND>(lp),
-                               colorResult))
-        return colorResult;
-
-    switch (msg) {
-        case WM_CREATE: {
-            g_passwordDialog.edit =
-                addEdit(hwnd, 201, L"", dp(104), dp(84), dp(292), dp(30), ES_PASSWORD);
-            if (g_passwordDialog.showRemember) {
-                g_passwordDialog.remember = addCheckbox(
-                    hwnd, ID_PWD_REMEMBER, g_passwordDialog.rememberLabel.c_str(), dp(72),
-                    dp(120), dp(316), dp(24));
-                EnableWindow(g_passwordDialog.remember, TRUE);
-            }
-            // 没有勾选框时按钮上移，窗口也矮一些（见 promptPassword）
-            const int buttonY = g_passwordDialog.showRemember ? dp(156) : dp(132);
-            addButton(hwnd, IDCANCEL, L"取消", dp(230), buttonY, dp(76), dp(32));
-            addButton(hwnd, IDOK, L"连接", dp(314), buttonY, dp(74), dp(32), true);
-            return 0;
-        }
-        case WM_PAINT: {
-            std::wstring subtitle;
-            if (g_passwordSavedBefore) {
-                subtitle = L"上次保存的" + g_passwordLabel + L"已失效，请重新输入";
-            } else if (g_passwordDialog.showRemember) {
-                subtitle = L"勾选后存到 " + activePasswordBackend() + L"，下次自动使用";
-            } else {
-                subtitle = g_passwordLabel + L"只用于本次连接，不会写入配置文件";
-            }
-            paintDialog(hwnd, g_passwordTitle, subtitle, [&](HDC dc) {
-                drawText(dc, g_passwordLabel.c_str(),
-                         RECT{dp(24), dp(84), dp(100), dp(114)}, ui::textDim,
-                         g_app.uiFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                paintEditFrame(dc, hwnd, g_passwordDialog.edit);
-            });
-            return 0;
-        }
-        case WM_DRAWITEM: {
-            const DRAWITEMSTRUCT& dis = *reinterpret_cast<DRAWITEMSTRUCT*>(lp);
-            if (dis.hwndItem == g_passwordDialog.remember) {
-                paintCheckbox(dis.hDC, dis.rcItem, g_passwordDialog.rememberLabel.c_str(),
-                              g_passwordDialog.rememberChecked,
-                              (dis.itemState & ODS_SELECTED) != 0);
-                return TRUE;
-            }
-            dlg::handleDrawItem(hwnd, dis);
-            return TRUE;
-        }
-        case WM_MOUSEMOVE:
-            dlg::trackCloseHover(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-            return 0;
-        case WM_LBUTTONDOWN:
-            focusEditAt(hwnd, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
-            return 0;
-        case WM_LBUTTONUP:
-            if (dlg::isOnCloseButton(hwnd, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}))
-                DestroyWindow(hwnd);
-            return 0;
-        case WM_SETFOCUS:
-            if (g_passwordDialog.edit) {
-                SetFocus(g_passwordDialog.edit);
-                SendMessageW(g_passwordDialog.edit, EM_SETSEL, 0, -1);
-            }
-            return 0;
-        case WM_COMMAND: {
-            const int id = LOWORD(wp);
-            if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) {
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-            }
-            if (id == ID_PWD_REMEMBER) {
-                g_passwordDialog.rememberChecked = !g_passwordDialog.rememberChecked;
-                InvalidateRect(g_passwordDialog.remember, nullptr, FALSE);
-                return 0;
-            }
-            if (id == IDOK) {
-                g_passwordValue = textOf(g_passwordDialog.edit);
-                // 空密码没有可保存的内容，别把勾选状态带出去
-                if (g_passwordValue.empty()) g_passwordDialog.rememberChecked = false;
-                g_passwordDialog.ok = true;
-                // 值已经取到 g_passwordValue，先把控件里的副本清掉再销毁窗口
-                scrubPasswordEdit();
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            if (id == IDCANCEL) {
-                scrubPasswordEdit();
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            return 0;
-        }
-        case WM_NCHITTEST: return dlg::hitTestDialog(hwnd, lp);
-        case WM_CLOSE:
-            scrubPasswordEdit();
-            DestroyWindow(hwnd);
-            return 0;
-        case WM_DESTROY:
-            g_passwordDialog.dlg = nullptr;
-            g_passwordDialog.edit = nullptr;
-            g_passwordDialog.remember = nullptr;
-            return 0;
-        default:
-            break;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-bool promptSecret(const std::wstring& title, const std::wstring& label,
-                  const std::wstring& rememberLabel, std::wstring& value,
-                  bool* remember, bool savedBefore) {
-    static bool registered = false;
-    if (!registered) {
-        registerWindowClass(passwordDialogProc, L"RshellPasswordDialog", CS_DROPSHADOW);
-        registered = true;
-    }
-    g_passwordDialog = PasswordDialogState();
-    g_passwordDialog.showRemember = remember != nullptr;
-    g_passwordDialog.rememberChecked = remember != nullptr && *remember;
-    g_passwordDialog.rememberLabel = rememberLabel;
-    g_passwordLabel = label;
-    g_passwordSavedBefore = savedBefore;
-    g_passwordValue.clear();
-    g_passwordTitle = title;
-
-    const int height = remember ? dp(214) : dp(190);
-    HWND dlg = dlg::createDialogWindow(L"RshellPasswordDialog", title, dp(420), height);
-    if (!dlg) return false;
-    g_passwordDialog.dlg = dlg;
-    runModalLoop(dlg);
-
-    const bool ok = g_passwordDialog.ok;
-    if (ok) {
-        value = g_passwordValue;
-        if (remember) *remember = g_passwordDialog.rememberChecked;
-    }
-    // 对话框自己的那份副本用完就抹掉（调用方拿走的那份由它自己管）
-    wipeWideString(g_passwordValue);
-    return ok;
+// 副标题讲的是「存到哪里、不勾选会怎样」——只有这一层知道，对话框只管把它画出来
+std::wstring secretSubtitle(const std::wstring& label, bool showRemember, bool savedBefore) {
+    if (savedBefore) return L"上次保存的" + label + L"已失效，请重新输入";
+    if (showRemember) return L"勾选后存到 " + activePasswordBackend() + L"，下次自动使用";
+    return label + L"只用于本次连接，不会写入配置文件";
 }
 
 bool promptPassword(const std::wstring& title, std::wstring& password, bool* remember,
                     bool savedBefore) {
-    return promptSecret(title, L"密码", rememberPasswordCheckboxText(), password,
-                        remember, savedBefore);
+    prompt::SecretPrompt spec;
+    spec.title = title;
+    spec.label = L"密码";
+    spec.rememberLabel = remember ? rememberPasswordCheckboxText() : std::wstring();
+    spec.rememberChecked = remember != nullptr && *remember;
+    spec.subtitle = secretSubtitle(spec.label, remember != nullptr, savedBefore);
+    return prompt::promptSecret(spec, password, remember);
 }
 
 bool promptKeyPassphrase(const std::wstring& title, std::wstring& passphrase,
                          bool* remember, bool savedBefore) {
-    return promptSecret(title, L"私钥口令", rememberKeyPassphraseCheckboxText(),
-                        passphrase, remember, savedBefore);
+    prompt::SecretPrompt spec;
+    spec.title = title;
+    spec.label = L"私钥口令";
+    spec.rememberLabel = remember ? rememberKeyPassphraseCheckboxText() : std::wstring();
+    spec.rememberChecked = remember != nullptr && *remember;
+    spec.subtitle = secretSubtitle(spec.label, remember != nullptr, savedBefore);
+    return prompt::promptSecret(spec, passphrase, remember);
 }
 
 // ---------------------------------------------------------------- 密码保险库
@@ -4737,8 +4331,6 @@ void syncTerminalCwd() {
     fsNavigate(cwd, true);
 }
 
-bool promptTextDialog(const std::wstring& title, const std::wstring& label,
-                      std::wstring& value);
 
 // 路径框输入：/ 开头是绝对路径，~ 是 home，其余按当前目录解析
 std::string resolveFsInput(const std::string& raw) {
@@ -5281,97 +4873,9 @@ void chooseEditor() {
 
 // ---------------------------------------------------------------- 单行输入对话框
 
-struct TextPromptState {
-    HWND dlg = nullptr;
-    HWND edit = nullptr;
-    bool ok = false;
-};
+// 实现在 ui_prompt.{h,cpp}：promptTextDialog()。新建文件/目录用的 readNewEntryName() 留在下面，
+// 名称规则（不能带 /、不能是 . 或 ..）是文件面板的策略。
 
-TextPromptState g_textPrompt;
-std::wstring g_textPromptTitle;
-std::wstring g_textPromptLabel;
-std::wstring g_textPromptValue;
-
-LRESULT CALLBACK textPromptProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    LRESULT colorResult = 0;
-    if (dlg::handleDialogColor(msg, reinterpret_cast<HDC>(wp), reinterpret_cast<HWND>(lp),
-                               colorResult))
-        return colorResult;
-
-    switch (msg) {
-        case WM_CREATE:
-            g_textPrompt.edit =
-                addEdit(hwnd, 301, g_textPromptValue, dp(22), dp(66), dp(376), dp(30));
-            addButton(hwnd, IDCANCEL, L"取消", dp(222), dp(148), dp(80), dp(32));
-            addButton(hwnd, IDOK, L"确定", dp(318), dp(148), dp(80), dp(32), true);
-            return 0;
-        case WM_PAINT:
-            paintDialog(hwnd, g_textPromptTitle, L"", [&](HDC dc) {
-                drawText(dc, g_textPromptLabel, RECT{dp(22), dp(42), dp(400), dp(62)},
-                         ui::textDim, g_app.tinyFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                paintEditFrame(dc, hwnd, g_textPrompt.edit);
-            });
-            return 0;
-        case WM_DRAWITEM:
-            dlg::handleDrawItem(hwnd, *reinterpret_cast<DRAWITEMSTRUCT*>(lp));
-            return TRUE;
-        case WM_MOUSEMOVE:
-            dlg::trackCloseHover(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-            return 0;
-        case WM_LBUTTONUP:
-            if (dlg::isOnCloseButton(hwnd, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}))
-                DestroyWindow(hwnd);
-            return 0;
-        case WM_NCHITTEST: return dlg::hitTestDialog(hwnd, lp);
-        case WM_COMMAND:
-            if (LOWORD(wp) == IDOK) {
-                g_textPromptValue = textOf(g_textPrompt.edit);
-                g_textPrompt.ok = true;
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            if (LOWORD(wp) == IDCANCEL) {
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            break;
-        case WM_SETFOCUS:
-            if (g_textPrompt.edit) {
-                SetFocus(g_textPrompt.edit);
-                SendMessageW(g_textPrompt.edit, EM_SETSEL, 0, -1);
-            }
-            return 0;
-        case WM_CLOSE:
-            DestroyWindow(hwnd);
-            return 0;
-        case WM_DESTROY:
-            g_textPrompt.dlg = nullptr;
-            return 0;
-        default:
-            break;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-bool promptTextDialog(const std::wstring& title, const std::wstring& label,
-                      std::wstring& value) {
-    static bool registered = false;
-    if (!registered) {
-        registerWindowClass(textPromptProc, L"RshellTextPrompt", CS_DROPSHADOW);
-        registered = true;
-    }
-    g_textPrompt = TextPromptState();
-    g_textPromptTitle = title;
-    g_textPromptLabel = label;
-    g_textPromptValue = value;
-
-    HWND dlg = dlg::createDialogWindow(L"RshellTextPrompt", title, dp(420), dp(200));
-    if (!dlg) return false;
-    g_textPrompt.dlg = dlg;
-    runModalLoop(dlg);
-    if (g_textPrompt.ok) value = g_textPromptValue;
-    return g_textPrompt.ok;
-}
 
 // 新建文件/目录共用：只接受当前目录下的单层名称
 bool readNewEntryName(const wchar_t* title, const wchar_t* label, std::wstring& name) {

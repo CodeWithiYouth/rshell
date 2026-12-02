@@ -259,6 +259,8 @@ if(WIN32)
         src/ui_dialog.cpp      # 自绘对话框的控件层
         src/ui_menu.cpp        # 自绘弹出菜单（☰ 主菜单 / 文件区右键菜单共用）
         src/ui_fileicons.cpp   # 按扩展名自绘的文件类型图标
+        src/ui_message.cpp     # 自绘消息框（信息/警告/错误/询问）
+        src/ui_prompt.cpp      # 单行输入与口令对话框
         src/terminal.cpp
         src/ssh_shell.cpp
         src/session_store.cpp
@@ -338,6 +340,7 @@ if(RSHELL_BUILD_TESTS)
         add_executable(rshell_gui_tabs_probe tests/gui_tabs_probe.cpp
             src/terminal.cpp src/ssh_shell.cpp src/session_store.cpp src/remote_fs.cpp
             src/ui_gdi.cpp src/ui_fonts.cpp src/ui_dialog.cpp src/ui_menu.cpp src/ui_fileicons.cpp
+            src/ui_message.cpp src/ui_prompt.cpp
             src/ai_panel.cpp src/ai_tab.cpp src/ai_ssh_backend.cpp src/md_render.cpp
             src/update_check.cpp ${RSHELL_AI_SOURCES})
         target_compile_definitions(rshell_gui_tabs_probe PRIVATE

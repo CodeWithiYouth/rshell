@@ -121,13 +121,9 @@ void configureHost(HINSTANCE instance, HICON appIcon, HICON appIconSmall) {
     g_style.appIconSmall = appIconSmall;
 }
 
-void configureFonts(HWND mainWindow, HFONT uiFont, HFONT uiFontBold, HFONT titleFont,
-                    HFONT tinyFont, int uiTextH) {
+void configureFonts(HWND mainWindow, const Fonts& fonts, int uiTextH) {
     g_style.mainWindow = mainWindow;
-    g_style.uiFont = uiFont;
-    g_style.uiFontBold = uiFontBold;
-    g_style.titleFont = titleFont;
-    g_style.tinyFont = tinyFont;
+    g_style.fonts = fonts;
     g_style.uiTextH = uiTextH;
 }
 
@@ -206,7 +202,7 @@ void paintButton(HDC dc, const RECT& rc, const std::wstring& label, bool primary
         InflateRect(&inner, -dp(2), -dp(2));
         ui::fillRoundRect(dc, inner, dp(5), bg, ui::accent);
     }
-    ui::drawText(dc, label, rc, fg, g_style.uiFontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    ui::drawText(dc, label, rc, fg, g_style.fonts.uiBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 // 输入框背后的圆角底板 + 描边（EDIT 本身没有边框，焦点态由这里体现）
@@ -228,11 +224,11 @@ void paintFrame(HDC dc, const RECT& rc, const std::wstring& title, const std::ws
     ui::fillRoundRect(dc, rc, dp(12), bgCard);
 
     RECT titleRc{dp(20), dp(12), rc.right - dp(48), dp(36)};
-    ui::drawText(dc, title, titleRc, ui::text, g_style.titleFont,
+    ui::drawText(dc, title, titleRc, ui::text, g_style.fonts.title,
                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (!subtitle.empty()) {
         RECT subRc{dp(20), dp(32), rc.right - dp(48), dp(48)};
-        ui::drawText(dc, subtitle, subRc, ui::textDim, g_style.tinyFont,
+        ui::drawText(dc, subtitle, subRc, ui::textDim, g_style.fonts.tiny,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
@@ -439,7 +435,7 @@ std::wstring textOf(HWND control) {
 
 void useUiFont(HWND control) {
     SendMessageW(control, WM_SETFONT,
-                 reinterpret_cast<WPARAM>(g_style.uiFont ? g_style.uiFont
+                 reinterpret_cast<WPARAM>(g_style.fonts.ui ? g_style.fonts.ui
                                                          : GetStockObject(DEFAULT_GUI_FONT)),
                  TRUE);
 }
@@ -499,7 +495,7 @@ void paintCheckbox(HDC dc, const RECT& rc, const std::wstring& label, bool check
     }
 
     ui::drawText(dc, label, RECT{boxRc.right + dp(8), rc.top, rc.right, rc.bottom}, ui::textDim,
-                 g_style.uiFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                 g_style.fonts.ui, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 HWND addCheckbox(HWND parent, int id, const std::wstring& text, int x, int y, int w, int h) {

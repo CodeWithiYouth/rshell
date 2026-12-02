@@ -26,6 +26,16 @@ constexpr std::uint32_t bgCard = ui::bgPanel;
 constexpr std::uint32_t bgInput = 0x0E1723;
 constexpr std::uint32_t bgBtn = ui::bgCard;
 
+// 界面字体一套五个。对话框要显示等宽内容（主机指纹、错误详情、命令片段），
+// 所以等宽那份也在这一份里，各界面别自己传字体。
+struct Fonts {
+    HFONT ui = nullptr;      // 正文
+    HFONT uiBold = nullptr;  // 强调、图标符号
+    HFONT title = nullptr;   // 对话框标题
+    HFONT tiny = nullptr;    // 副标题、菜单快捷键
+    HFONT mono = nullptr;    // 等宽
+};
+
 // 这一层需要的宿主资源。分两组给是因为生命周期不同：进程实例和图标启动时拿到就不再变，
 // 字体随 DPI 重建，每次重建都要把这一份更新掉。
 struct Style {
@@ -33,18 +43,14 @@ struct Style {
     HICON appIcon = nullptr;       // 带程序图标注册窗口类时用
     HICON appIconSmall = nullptr;
     HWND mainWindow = nullptr;     // 找不到可用 owner 时的定位锚点
-    HFONT uiFont = nullptr;
-    HFONT uiFontBold = nullptr;
-    HFONT titleFont = nullptr;
-    HFONT tinyFont = nullptr;
+    Fonts fonts;
     int uiTextH = 0;  // 界面字体行高：单行输入框靠它垂直居中
 };
 
 // 窗口类在字体建好之前就得注册，所以实例与图标单独交一次（wWinMain 里拿到就交）
 void configureHost(HINSTANCE instance, HICON appIcon, HICON appIconSmall);
 // 每次字体重建之后跟着更新（字号跟 DPI 走）
-void configureFonts(HWND mainWindow, HFONT uiFont, HFONT uiFontBold, HFONT titleFont,
-                    HFONT tinyFont, int uiTextH);
+void configureFonts(HWND mainWindow, const Fonts& fonts, int uiTextH);
 const Style& style();
 
 // 自绘窗口类的注册只差 style / 光标 / 背景 / 是否带程序图标

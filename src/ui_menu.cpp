@@ -24,9 +24,9 @@ namespace {
 
 // 字体和进程实例由宿主经 dlg::configureHost() / configureFonts() 交下来（见 ui_dialog.h）。
 // 这一层只认这几个取之即用的东西，不认 App。
-HFONT menuFont() { return dlg::style().uiFont; }
-HFONT menuFontBold() { return dlg::style().uiFontBold; }
-HFONT menuTinyFont() { return dlg::style().tinyFont; }
+HFONT menuFont() { return dlg::style().fonts.ui; }
+HFONT menuFontBold() { return dlg::style().fonts.uiBold; }
+HFONT menuTinyFont() { return dlg::style().fonts.tiny; }
 HINSTANCE menuInstance() { return dlg::style().instance; }
 
 }  // namespace

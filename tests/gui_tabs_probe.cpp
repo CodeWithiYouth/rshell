@@ -622,7 +622,7 @@ void stateRegression() {
         return !state || (state->termData.cols()==g_app.termData.cols() && state->termData.rows()==g_app.termData.rows());
     }), "resizing updates inactive terminal grids");
     for (int dpi : {96,144,192}) {
-        g_app.dpi = dpi;
+        setUiDpi(dpi);
         for (int width : {760,1120,1600}) {
             const int pixels = dp(width); ensureActiveTabVisible(pixels);
             const auto layout = sessionTabsLayout(pixels);
@@ -632,7 +632,7 @@ void stateRegression() {
                   "overflow navigation never overlaps tab or add button");
         }
     }
-    g_app.dpi = 96; createFonts();
+    setUiDpi(96); createFonts();
     cycleSessionTab(1); check(g_activeTab == 0, "next tab wraps to first");
     cycleSessionTab(-1); check(g_activeTab == g_tabs.size()-1, "previous tab wraps to last");
     while (g_tabs.size() > 1) closeSessionTab(g_tabs.size()-1);
@@ -1058,9 +1058,9 @@ void networkRegression(int port, const std::string& upload, const std::string& d
 void sessionButtonBorderRegression() {
     HDC screen = GetDC(g_app.main);
     HDC dc = CreateCompatibleDC(screen);
-    const int previousDpi = g_app.dpi;
+    const int previousDpi = uiDpi();
     for (int dpi : {96, 144, 192}) {
-        g_app.dpi = dpi;
+        setUiDpi(dpi);
         const int width = dp(112), height = dp(32);
         HBITMAP bitmap = CreateCompatibleBitmap(screen, width, height);
         HGDIOBJ old = SelectObject(dc, bitmap);
@@ -1076,7 +1076,7 @@ void sessionButtonBorderRegression() {
         SelectObject(dc, old);
         DeleteObject(bitmap);
     }
-    g_app.dpi = previousDpi;
+    setUiDpi(previousDpi);
     DeleteDC(dc);
     ReleaseDC(g_app.main, screen);
 }
@@ -2277,6 +2277,52 @@ void fileEditRegression() {
 
 
 // 开关本身和它写到状态栏的提示：文案必须明确是“更新检查”，并且停留够久
+// 文件类型图标全靠这张扩展名表上色：加一个后缀、把一个类别挪到另一个类别，
+// 界面不会报错，只会悄悄画错颜色。这里把表的边界钉住。
+void fileIconKindRegression() {
+    auto kindOf = [](const char* name, unsigned int mode) {
+        RemoteEntry entry;
+        entry.name = name;
+        entry.path = std::string("/srv/") + name;
+        entry.mode = mode;
+        return icons::fileKindOf(entry);
+    };
+    using icons::FileKind;
+    const unsigned int reg = LIBSSH2_SFTP_S_IFREG;
+    const auto kind = [&](const char* name) { return kindOf(name, reg); };
+
+    RemoteEntry folder;
+    folder.name = "build";
+    folder.path = "/srv/build";
+    folder.mode = LIBSSH2_SFTP_S_IFDIR;
+    check(icons::fileKindOf(folder) == FileKind::Folder, "目录是文件夹图标");
+    RemoteEntry link;
+    link.name = "app.so";
+    link.path = "/srv/app.so";
+    link.mode = LIBSSH2_SFTP_S_IFLNK;
+    check(icons::fileKindOf(link) == FileKind::Link,
+          "符号链接先看类型，别按 .so 画成可执行文件");
+
+    check(kind("main.cpp") == FileKind::Code, "C++ 源码");
+    check(kind("Main.CPP") == FileKind::Code, "扩展名判定不分大小写");
+    check(kind("a.b.py") == FileKind::Code, "多点文件名取最后一段");
+    check(kind("config.yml") == FileKind::Code,
+          "配置和构建脚本算代码，不算文档（yml/toml/ini/CMakefile 同源）");
+    check(kind("tool.exe") == FileKind::Exec, "可执行文件");
+    check(kind("photo.JPG") == FileKind::Image, "图片");
+    check(kind("movie.MKV") == FileKind::Video, "视频");
+    check(kind("track.FLAC") == FileKind::Audio, "音频");
+    check(kind("backup.tar.gz") == FileKind::Archive, "压缩包取最后一段后缀");
+    check(kind("paper.pdf") == FileKind::Pdf, "PDF 单独一类：别和文档撞色");
+    check(kind("notes.md") == FileKind::Doc, "文档");
+    check(kind("data.parquet") == FileKind::Data, "数据文件");
+    check(kind("noext") == FileKind::Other, "没有扩展名");
+    check(kind(".gitignore") == FileKind::Other,
+          "点开头的文件没有扩展名：.gitignore 不算 gitignore 类型");
+    check(kind("archive.") == FileKind::Other, "结尾一个点也没有扩展名");
+    check(kind("unknown.zzz") == FileKind::Other, "表外的后缀走通用图标");
+}
+
 void updateToggleRegression() {
     const bool before = g_app.updateCheckOnStart;
     SendMessageW(g_app.main, WM_COMMAND, MAKEWPARAM(IDM_TOGGLE_UPDATE_CHECK, 0), 0);
@@ -3260,8 +3306,8 @@ void windowPlacementRegression() {
     _putenv_s("RSHELL_NO_UI_SAVE", "");  // 只让这一项测试真正写临时布局文件
     RECT before{};
     GetWindowRect(g_app.main, &before);
-    const int beforeDpi = g_app.dpi;
-    g_app.dpi = 96;  // 让保存的尺寸按 96dpi 折算，断言不受 CI 缩放比例影响
+    const int beforeDpi = uiDpi();
+    setUiDpi(96);  // 让保存的尺寸按 96dpi 折算，断言不受 CI 缩放比例影响
     MoveWindow(g_app.main, 40, 30, 800, 520, FALSE);
     g_app.windowPlacement = SavedWindowPlacement{};
     saveUiLayout();
@@ -3279,7 +3325,7 @@ void windowPlacementRegression() {
           "saved placement resolves on screen");
     check(restored.right > restored.left && restored.bottom > restored.top,
           "restored window geometry has a positive size");
-    g_app.dpi = beforeDpi;
+    setUiDpi(beforeDpi);
 
     MoveWindow(g_app.main, before.left, before.top, before.right - before.left,
                before.bottom - before.top, FALSE);
@@ -3452,7 +3498,7 @@ int main(int argc, char** argv) {
     _putenv_s("RSHELL_AI_CONFIG", pathToUtf8(aiSettings).c_str());
     try {
         _putenv_s("RSHELL_NO_UI_SAVE", "1");  // 探针不改用户真实布局
-        g_app.inst = GetModuleHandleW(nullptr); g_app.dpi = 96;
+        g_app.inst = GetModuleHandleW(nullptr); setUiDpi(96);
         auto runtime = std::make_shared<Libssh2Runtime>(); g_app.runtime = runtime;
         g_app.store=SessionStore::load(pathToUtf8(settings));
         startGdiplus();
@@ -3499,6 +3545,7 @@ int main(int argc, char** argv) {
         aiPanelPartialPaintRegression();
         mainMenuRegression();
         submenuHoverRegression();
+        fileIconKindRegression();
         updateToggleRegression();
         fileEditRegression();
         transferListRegression();

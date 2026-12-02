@@ -54,9 +54,13 @@
 #include "shell_output_buffer.h"
 #include "terminal.h"
 #include "update_check.h"
+#include "ui_dialog.h"
 #include "ui_gdi.h"
 #include "ui_gdiplus.h"
+#include "ui_fileicons.h"
 #include "ui_fonts.h"
+#include "ui_menu.h"
+#include "ui_metrics.h"
 #include "ui_post.h"
 #include "ui_theme.h"
 #include "ui_animation.h"
@@ -67,6 +71,11 @@
 using namespace rshell;
 
 namespace {
+
+// 对话框控件层（ui_dialog.h）里的名字原先就在这个文件里，调用点都不带前缀；
+// 搬出去之后在这里一次性引进来，调用点不用改，也不要各个界面自己再写一遍。
+using namespace dlg;
+using namespace icons;  // 文件类型图标（ui_fileicons.h）：FileKind / fileKindOf / paintFileIcon
 
 constexpr wchar_t kMainClass[] = L"RshellMainWindow";
 constexpr wchar_t kTermClass[] = L"RshellTerminalWindow";
@@ -363,7 +372,6 @@ struct App : SessionState {
     HFONT tinyFont = nullptr;
     HICON appIcon = nullptr;       // 应用图标：标题栏 / Alt+Tab
     HICON appIconSmall = nullptr;  // 小尺寸：任务栏角标、标题栏左上角
-    int dpi = 96;
     int fontSize = 16;
     int cellW = 8;
     int cellH = 18;
@@ -484,32 +492,6 @@ UINT_PTR g_nextConnectionId = 1;
 std::atomic<bool> g_applicationClosing{false};
 
 bool foregroundSession() { return g_app.tabId == g_selectedTabId; }
-
-// 自绘窗口类的注册只差 style / 光标 / 背景 / 是否带程序图标
-bool registerWindowClass(WNDPROC proc, const wchar_t* name, UINT style = 0,
-                         LPCWSTR cursor = IDC_ARROW, HBRUSH background = nullptr,
-                         bool appIcon = false) {
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.style = style;
-    wc.lpfnWndProc = proc;
-    wc.hInstance = g_app.inst;
-    wc.hCursor = LoadCursorW(nullptr, cursor);
-    wc.hbrBackground = background;
-    wc.lpszClassName = name;
-    if (appIcon) {
-        wc.hIcon = g_app.appIcon;
-        wc.hIconSm = g_app.appIconSmall;
-    }
-    return RegisterClassExW(&wc) != 0;
-}
-
-// 某个屏幕点所在显示器的工作区；拿不到监视器时退回整块屏幕
-RECT workAreaAt(POINT pt) {
-    MONITORINFO info{sizeof(MONITORINFO)};
-    if (GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &info)) return info.rcWork;
-    return RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-}
 
 void initializeSessionTabs() {
     if (!g_tabs.empty()) return;
@@ -752,9 +734,6 @@ void guiLog(const std::string& text) {
 
 // ---------------------------------------------------------------- 字体与绘制
 
-// 按当前 DPI 缩放逻辑像素（缩放算法在 ui_gdi.h，AI 标签页用同一份）
-int dp(int value) { return ui::scaleDpi(value, g_app.dpi); }
-
 // 创建回退字体：字体没装就返回 nullptr（CreateFontIndirect 会静默换成别的字体）。
 // 「字体到底装没装」的探测在 ui_fonts.cpp（中文系统的本地化名靠 EnumFontFamiliesEx 吃别名）。
 HFONT createFontChecked(int pixelSize, int weight, const wchar_t* face) {
@@ -816,6 +795,11 @@ void createFonts() {
 
     SelectObject(dc, old);
     ReleaseDC(g_app.term ? g_app.term : g_app.main, dc);
+
+    // 对话框层与菜单层（ui_dialog.h / ui_menu.h）不认 App：字体与行高在字体重建时交给它们。
+    // 尺寸缩放它们自己走 ui_metrics.h 的 dp()，这里不必再传一份 DPI（字号本来就跟着 DPI 重建）。
+    dlg::configureFonts(g_app.main, g_app.uiFont, g_app.uiFontBold, g_app.titleFont, g_app.tinyFont,
+                        g_app.uiTextH);
 }
 
 // 字体是否包含该码点的字形。
@@ -887,6 +871,7 @@ using rshell::ui::drawText;
 using rshell::ui::ellipsize;
 using rshell::ui::ellipsizePath;
 using rshell::ui::fillCircle;
+using rshell::ui::fillPoints;
 using rshell::ui::fillRect;
 using rshell::ui::fillRoundRect;
 using rshell::ui::postPayload;
@@ -1307,7 +1292,7 @@ bool renderDumpToBmp(const std::wstring& dumpPath, const std::wstring& outPath, 
     std::string data;
     if (!readFileBytes(toUtf8(dumpPath), data) || data.empty()) return false;
 
-    if (g_app.dpi <= 0) g_app.dpi = wincompat::systemDpi();
+    if (uiDpi() <= 0) setUiDpi(wincompat::systemDpi());
     createFonts();
     g_app.termData.reset();
     g_app.termData.resize(cols, rows);
@@ -2582,914 +2567,15 @@ void runAutoReconnectAttempt() {
     wipeWideString(passphrase);
 }
 
-// ---------------------------------------------------------------- 对话框
-
-// 对话框外观：自绘无边框卡片（圆角 + 暗色 + 自绘按钮/输入框），
-// 与主窗口同一套配色，不用系统 MessageBox 的浅色外壳。
-namespace dlg {
-
-constexpr std::uint32_t bgCard = ui::bgPanel;  // 卡片底色
-constexpr std::uint32_t bgInput = 0x0E1723;    // 输入框底色
-constexpr std::uint32_t bgBtn = ui::bgCard;   // 次级按钮
-
-HBRUSH editBrush() {
-    static HBRUSH brush = nullptr;
-    if (!brush) brush = CreateSolidBrush(toColorRef(bgInput));
-    return brush;
-}
-
-HBRUSH cardBrush() {
-    static HBRUSH brush = nullptr;
-    if (!brush) brush = CreateSolidBrush(toColorRef(bgCard));
-    return brush;
-}
-
-// 按钮的 hover 状态（owner-draw 拿不到鼠标是否停留，得自己记）
-struct ButtonState {
-    bool hover = false;
-    bool primary = false;
-};
-std::unordered_map<HWND, ButtonState> g_buttons;
-
-// 所有 EDIT / BUTTON 共用一个原过程指针（各自是同一套内建窗口类）
-WNDPROC g_editProc = nullptr;
-WNDPROC g_buttonProc = nullptr;
-
-// 输入框的圆角外框矩形（键 = EDIT 的 HWND）。EDIT 的实际高度只有一行字，
-// 不能拿窗口矩形反推外框，所以建控件时就记下来。
-std::unordered_map<HWND, RECT> g_editFrames;
-
-LRESULT CALLBACK dialogEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-        case WM_NCDESTROY:
-            g_editFrames.erase(hwnd);  // 控件销毁后别在表里留死句柄
-            break;
-        case WM_KEYDOWN:
-            if (wp == VK_ESCAPE) {
-                PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
-                return 0;
-            }
-            if (wp == VK_RETURN) {
-                PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
-                return 0;
-            }
-            break;
-        case WM_CHAR:
-            // 回车/ESC 已经在上面的 WM_KEYDOWN 处理过，别再插到文本里
-            if (wp == VK_RETURN || wp == VK_ESCAPE) return 0;
-            break;
-        default:
-            break;
-    }
-    return CallWindowProcW(g_editProc, hwnd, msg, wp, lp);
-}
-
-LRESULT CALLBACK dialogButtonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-        case WM_NCDESTROY:
-            g_buttons.erase(hwnd);
-            break;
-        case WM_MOUSEMOVE: {
-            auto it = g_buttons.find(hwnd);
-            if (it != g_buttons.end() && !it->second.hover) {
-                it->second.hover = true;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            TRACKMOUSEEVENT track{};
-            track.cbSize = sizeof(track);
-            track.dwFlags = TME_LEAVE;
-            track.hwndTrack = hwnd;
-            TrackMouseEvent(&track);
-            break;
-        }
-        case WM_MOUSELEAVE: {
-            auto it = g_buttons.find(hwnd);
-            if (it != g_buttons.end() && it->second.hover) {
-                it->second.hover = false;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            break;
-        }
-        case WM_SETFOCUS:
-        case WM_KILLFOCUS:
-            InvalidateRect(hwnd, nullptr, FALSE);
-            break;
-        default:
-            break;
-    }
-    return CallWindowProcW(g_buttonProc ? g_buttonProc : DefWindowProcW, hwnd, msg, wp, lp);
-}
-
-// 把输入框换成深色、去掉系统边框；回车/ESC 交给父窗口
-void styleEdit(HWND edit) {
-    if (!edit) return;
-    if (!g_editProc) g_editProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(edit, GWLP_WNDPROC));
-    SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(dialogEditProc));
-    SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(dp(9), dp(9)));
-    // EM_SETBKGNDCOLOR = WM_USER + 67（有的 SDK 头没导出这个宏）
-    SendMessageW(edit, WM_USER + 67, 0, static_cast<LPARAM>(toColorRef(bgInput)));
-}
-
-void styleButton(HWND button, bool primary) {
-    if (!button) return;
-    if (!g_buttonProc)
-        g_buttonProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(button, GWLP_WNDPROC));
-    ButtonState state;
-    state.primary = primary;
-    g_buttons[button] = state;
-    SetWindowLongPtrW(button, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(dialogButtonProc));
-}
-
-// 画一个自绘按钮（主按钮实心主色，次级按钮描边）
-void paintButton(HDC dc, const RECT& rc, const std::wstring& label, bool primary, bool hover,
-                 bool pressed, bool focused, bool enabled) {
-    std::uint32_t bg = 0;
-    std::uint32_t fg = 0;
-    std::uint32_t border = 0;
-    if (primary) {
-        bg = pressed ? ui::actionPressed : (hover ? ui::actionHover : ui::action);
-        fg = 0xFFFFFF;
-        border = ui::mix(ui::action, ui::accent, 0.35);
-        if (!enabled) {
-            bg = ui::mix(ui::action, bgCard, 0.65);
-            fg = ui::mix(0xFFFFFF, bgCard, 0.45);
-            border = ui::borderSoft;
-        }
-    } else {
-        bg = pressed ? ui::mix(bgBtn, 0x000000, 0.2) : (hover ? ui::bgHover : bgBtn);
-        fg = enabled ? ui::text : ui::mix(ui::textFaint, bgCard, 0.5);
-        border = enabled ? (hover ? ui::accent : ui::border) : ui::borderSoft;
-    }
-    // GDI+ 的描边以路径为中心；将右下边缘收进控件，防止描边被窗口裁掉。
-    RECT outline = rc;
-    if (outline.right - outline.left > 1) --outline.right;
-    if (outline.bottom - outline.top > 1) --outline.bottom;
-    fillRoundRect(dc, outline, dp(7), bg, border);
-    if (focused && enabled) {
-        // 只加一圈内描边，不能再用 fillRoundRect 的填充色（会盖成黑色）
-        RECT inner = outline;
-        InflateRect(&inner, -dp(2), -dp(2));
-        fillRoundRect(dc, inner, dp(5), bg, ui::accent);
-    }
-    drawText(dc, label, rc, fg, g_app.uiFontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-}
-
-// 输入框背后的圆角底板 + 描边（EDIT 本身没有边框，焦点态由这里体现）
-void paintInputFrame(HDC dc, const RECT& rc, bool focused) {
-    fillRoundRect(dc, rc, dp(6), bgInput, focused ? ui::accent : ui::border);
-}
-
-// 圆角窗口区域：无边框窗口若不裁剪，四角会露出直角背景
-void applyRoundRegion(HWND hwnd, int width, int height) {
-    const int radius = dp(12);
-    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
-    SetWindowRgn(hwnd, region, TRUE);  // 成功后 region 归系统所有
-}
-
-// 每个对话框的关闭按钮 hover 状态
-std::unordered_map<HWND, bool> g_closeHover;
-
-void paintFrame(HDC dc, const RECT& rc, const std::wstring& title, const std::wstring& subtitle,
-                bool closeHover) {
-    fillRoundRect(dc, rc, dp(12), bgCard);
-
-    RECT titleRc{dp(20), dp(12), rc.right - dp(48), dp(36)};
-    drawText(dc, title, titleRc, ui::text, g_app.titleFont,
-             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    if (!subtitle.empty()) {
-        RECT subRc{dp(20), dp(32), rc.right - dp(48), dp(48)};
-        drawText(dc, subtitle, subRc, ui::textDim, g_app.tinyFont,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-
-    // 右上角关闭按钮：一个细的 ×
-    const int size = dp(28);
-    RECT closeRc{rc.right - dp(10) - size, dp(10), rc.right - dp(10), dp(10) + size};
-    if (closeHover) fillRoundRect(dc, closeRc, dp(6), ui::mix(ui::danger, bgCard, 0.82));
-    const int cx = (closeRc.left + closeRc.right) / 2;
-    const int cy = (closeRc.top + closeRc.bottom) / 2;
-    const int arm = dp(5);
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, dp(1)),
-                         toColorRef(closeHover ? 0xFFFFFF : ui::textDim));
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    MoveToEx(dc, cx - arm, cy - arm, nullptr);
-    LineTo(dc, cx + arm + 1, cy + arm + 1);
-    MoveToEx(dc, cx - arm, cy + arm, nullptr);
-    LineTo(dc, cx + arm + 1, cy - arm - 1);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-}
-
-int closeButtonSize() { return dp(28); }
-int closeButtonLeft(const RECT& rc) { return rc.right - dp(10) - closeButtonSize(); }
-int closeButtonTop() { return dp(10); }
-
-// 统一的对话框绘制入口：双缓冲 + 圆角卡片 + 标题
-void paintDialog(HWND hwnd, const std::wstring& title, const std::wstring& subtitle,
-                 const std::function<void(HDC)>& extra = nullptr) {
-    PAINTSTRUCT ps;
-    HDC dc = BeginPaint(hwnd, &ps);
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    if (rc.right <= 0 || rc.bottom <= 0) {
-        EndPaint(hwnd, &ps);
-        return;
-    }
-    HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
-
-    fillRect(mem, rc, bgCard);  // 圆角区外用卡片色，避免边缘露白
-    paintFrame(mem, rc, title, subtitle, g_closeHover[hwnd]);
-    if (extra) extra(mem);
-
-    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-    EndPaint(hwnd, &ps);
-}
-
-// 对话框窗口：无边框 + 阴影 + 暗色 DWM 边 + 圆角，居中于 owner / 当前显示器
-HWND createDialogWindow(const wchar_t* className, const std::wstring& title, int width,
-                        int height) {
-    // owner 取当前活动窗口（同一线程内）：在会话管理窗口里再弹提示时，
-    // 提示框会挂在管理窗口上，禁用的也是它——z 序和模态行为才不会错位。
-    HWND ownerWindow = GetActiveWindow();
-    if (!ownerWindow || GetWindowThreadProcessId(ownerWindow, nullptr) != GetCurrentThreadId() ||
-        ownerWindow == g_app.main) {
-        ownerWindow = g_app.main;
-    }
-
-    // 对话框可能从后台弹出（MCP 审批、自动重连、定时器）：主窗口最小化或
-    // 已经不在任何屏幕上时，不能拿它的矩形做定位，否则框会落到屏幕外。
-    RECT anchorRect{};
-    const bool hasAnchor =
-        ownerWindow && IsWindow(ownerWindow) && IsWindowVisible(ownerWindow) &&
-        !IsIconic(ownerWindow) && GetWindowRect(ownerWindow, &anchorRect) &&
-        anchorRect.right > anchorRect.left && anchorRect.bottom > anchorRect.top;
-
-    POINT anchor{};
-    if (hasAnchor) {
-        anchor.x = (anchorRect.left + anchorRect.right) / 2;
-        anchor.y = (anchorRect.top + anchorRect.bottom) / 2;
-    } else if (!GetCursorPos(&anchor)) {
-        anchor.x = GetSystemMetrics(SM_CXSCREEN) / 2;
-        anchor.y = GetSystemMetrics(SM_CYSCREEN) / 2;
-    }
-
-    const RECT work = workAreaAt(anchor);
-
-    // 尺寸也收进工作区：过高的详情/审批内容会把按钮顶到屏幕外。
-    width = std::max(dp(240), std::min(width, static_cast<int>(work.right - work.left) - dp(24)));
-    height = std::max(dp(120), std::min(height, static_cast<int>(work.bottom - work.top) - dp(24)));
-
-    const int x = hasAnchor ? anchorRect.left + ((anchorRect.right - anchorRect.left) - width) / 2
-                            : work.left + ((work.right - work.left) - width) / 2;
-    const int y = hasAnchor ? anchorRect.top + ((anchorRect.bottom - anchorRect.top) - height) / 2
-                            : work.top + ((work.bottom - work.top) - height) / 2;
-
-    HWND dlg = CreateWindowExW(0, className, title.c_str(),
-                               WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, CW_USEDEFAULT,
-                               CW_USEDEFAULT, width, height, ownerWindow, nullptr, g_app.inst,
-                               nullptr);
-    if (!dlg) return nullptr;
-
-    const BOOL dark = TRUE;
-    if (FAILED(DwmSetWindowAttribute(dlg, 20, &dark, sizeof(dark)))) {
-        DwmSetWindowAttribute(dlg, 19, &dark, sizeof(dark));
-    }
-    const int corner = 2;  // DWMWCP_ROUND
-    DwmSetWindowAttribute(dlg, 33, &corner, sizeof(corner));
-    applyRoundRegion(dlg, width, height);
-
-    // 夹到工作区内，保证整个框（包括底部按钮）都能看到。
-    const int clampedX =
-        std::clamp(x, static_cast<int>(work.left), static_cast<int>(work.right) - width);
-    const int clampedY =
-        std::clamp(y, static_cast<int>(work.top), static_cast<int>(work.bottom) - height);
-    SetWindowPos(dlg, HWND_TOP, clampedX, clampedY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-    return dlg;
-}
-
-// 无边框窗口的标题区可拖动，其余交给子控件
-bool isOnCloseButton(HWND hwnd, POINT pt) {
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    RECT closeRc{closeButtonLeft(rc), closeButtonTop(), rc.right - dp(10),
-                 closeButtonTop() + closeButtonSize()};
-    return PtInRect(&closeRc, pt) != 0;
-}
-
-// 自绘对话框统一的命中测试：顶部 50dp 当标题栏可拖动，但关闭按钮留在客户区
-LRESULT hitTestDialog(HWND hwnd, LPARAM lp) {
-    POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-    ScreenToClient(hwnd, &pt);
-    if (isOnCloseButton(hwnd, pt)) return HTCLIENT;
-    return pt.y < dp(50) ? HTCAPTION : HTCLIENT;
-}
-
-// 追踪关闭按钮 hover
-void trackCloseHover(HWND hwnd, int x, int y) {
-    POINT pt{x, y};
-    const bool hover = isOnCloseButton(hwnd, pt);
-    if (g_closeHover[hwnd] != hover) {
-        g_closeHover[hwnd] = hover;
-        InvalidateRect(hwnd, nullptr, FALSE);
-    }
-    TRACKMOUSEEVENT track{};
-    track.cbSize = sizeof(track);
-    track.dwFlags = TME_LEAVE;
-    track.hwndTrack = hwnd;
-    TrackMouseEvent(&track);
-}
-
-// 输入框和静态文字统一走深色配色
-bool handleDialogColor(UINT msg, HDC dc, HWND control, LRESULT& result) {
-    switch (msg) {
-        case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORLISTBOX: {
-            SetTextColor(dc, toColorRef(ui::text));
-            SetBkColor(dc, toColorRef(bgInput));
-            result = reinterpret_cast<LRESULT>(editBrush());
-            return true;
-        }
-        case WM_CTLCOLORSTATIC: {
-            SetTextColor(dc, toColorRef(ui::textDim));
-            SetBkColor(dc, toColorRef(bgCard));
-            result = reinterpret_cast<LRESULT>(cardBrush());
-            (void)control;
-            return true;
-        }
-        default:
-            break;
-    }
-    return false;
-}
-
-// owner-draw 按钮：DRAWITEMSTRUCT 直接交给 paintButton
-void handleDrawItem(HWND hwnd, const DRAWITEMSTRUCT& dis) {
-    if (dis.CtlType != ODT_BUTTON) return;
-    wchar_t label[256] = L"";
-    GetWindowTextW(dis.hwndItem, label, 256);
-    HBRUSH bg = CreateSolidBrush(toColorRef(bgCard));
-    FillRect(dis.hDC, &dis.rcItem, bg);
-    DeleteObject(bg);
-
-    const auto it = g_buttons.find(dis.hwndItem);
-    const bool hover = it != g_buttons.end() && it->second.hover;
-    const bool primary = it != g_buttons.end() && it->second.primary;
-    paintButton(dis.hDC, dis.rcItem, label, primary, hover,
-                (dis.itemState & ODS_SELECTED) != 0, (dis.itemState & ODS_FOCUS) != 0,
-                (dis.itemState & ODS_DISABLED) == 0);
-    (void)hwnd;
-}
-
-}  // namespace dlg
-
 // ---------------------------------------------------------------- 自绘弹出菜单
 //
-// 系统 TrackPopupMenu 在暗色窗口上会跟随系统浅色主题：菜单被画成一条几乎没有内容的
-// 细线（背景白、文字又按暗色取色），既看不清也没法点。这里用自绘弹出窗口实现同样的
-// 交互：hover 高亮、右对齐快捷键、上下键/回车/Esc、点空白或失焦关闭。
-// 标题栏 ☰ 主菜单和文件区右键菜单共用这一份实现。
-//
-// 二级菜单（Item::children 非空）用另一个同级弹窗画，父窗口始终持有焦点：
-// 鼠标悬停即展开，→ 进入子菜单、← 收起，Esc 先收子菜单再关整个菜单。
-namespace popup {
-
-struct Item {
-    int id = 0;
-    std::wstring text;
-    std::wstring shortcut;
-    bool separator = false;
-    bool danger = false;
-    bool enabled = true;
-    // 非空 = 二级菜单：这一行只负责展开，本身不执行命令（id 通常为 0）
-    std::vector<Item> children;
-};
-
-struct State {
-    HWND hwnd = nullptr;
-    std::vector<Item> items;
-    int hover = -1;
-    int result = 0;
-    bool done = false;
-    // 当前展开的二级菜单
-    HWND child = nullptr;
-    std::vector<Item> childItems;
-    int openIndex = -1;    // 展开的是父级第几项
-    int childHover = -1;
-    int suppressed = -1;   // 被 ← 收起的项：鼠标还停在上面时不自动再展开
-};
-
-State g_popup;
-
-constexpr wchar_t kPopupClass[] = L"RshellPopupMenu";
-constexpr wchar_t kSubmenuClass[] = L"RshellPopupSubmenu";
-// 鼠标离开菜单项、穿过内边距划向二级菜单时，延迟关闭子菜单；
-// 鼠标进入子菜单会取消这个定时器。
-constexpr UINT_PTR kSubmenuCloseTimer = 1;
-constexpr UINT kSubmenuCloseDelayMs = 220;
-
-int itemHeight() { return dp(30); }
-int separatorHeight() { return dp(11); }
-int padY() { return dp(6); }
-int padX() { return dp(6); }
-
-int contentHeight(const std::vector<Item>& items) {
-    int height = padY() * 2;
-    for (const Item& item : items) height += item.separator ? separatorHeight() : itemHeight();
-    return height;
-}
-
-// 菜单宽度：文字 + 右侧（快捷键/子菜单箭头）一列，父子两级用同一套规则
-int menuWidth(HDC dc, const std::vector<Item>& items) {
-    int textW = 0;
-    int tailW = 0;
-    for (const Item& item : items) {
-        if (item.separator) continue;
-        textW = std::max(textW, textWidth(dc, item.text, g_app.uiFont));
-        tailW = std::max(tailW, textWidth(dc, item.shortcut, g_app.tinyFont));
-        if (!item.children.empty()) tailW = std::max(tailW, dp(12));
-    }
-    return std::max(dp(200), dp(30) + textW + (tailW > 0 ? tailW + dp(28) : 0));
-}
-
-// 第 index 项的矩形（相对弹出窗口客户区）
-RECT itemRect(const std::vector<Item>& items, const RECT& client, int index) {
-    int y = padY();
-    for (int i = 0; i < index; ++i) {
-        const Item& prev = items[static_cast<std::size_t>(i)];
-        y += prev.separator ? separatorHeight() : itemHeight();
-    }
-    const Item& item = items[static_cast<std::size_t>(index)];
-    const int h = item.separator ? separatorHeight() : itemHeight();
-    return RECT{padX(), y, client.right - padX(), y + h};
-}
-
-int hitItem(const std::vector<Item>& items, HWND hwnd, POINT pt) {
-    RECT client;
-    GetClientRect(hwnd, &client);
-    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
-        const Item& item = items[static_cast<std::size_t>(i)];
-        if (item.separator || !item.enabled) continue;
-        const RECT rc = itemRect(items, client, i);
-        if (PtInRect(&rc, pt)) return i;
-    }
-    return -1;
-}
-
-// 二级菜单打开时，把当前项左右的内边距也算作该项。
-// 否则鼠标从菜单项划向二级菜单、经过 6dp 内边距时，hitItem 会返回 -1，
-// 子菜单被当成“移到空白处”立刻关掉，表现为有时划不进二级菜单。
-int hitParentItem(const std::vector<Item>& items, HWND hwnd, POINT pt) {
-    const int index = hitItem(items, hwnd, pt);
-    if (index >= 0 || g_popup.openIndex < 0) return index;
-
-    RECT client{};
-    GetClientRect(hwnd, &client);
-    if (pt.x < client.left || pt.x >= client.right) return -1;
-    const RECT openRc = itemRect(items, client, g_popup.openIndex);
-    if (pt.y >= openRc.top && pt.y < openRc.bottom) return g_popup.openIndex;
-    return -1;
-}
-
-void finish(int result) {
-    // 结果一旦落定就不再改写：窗口销毁、owner 重新激活都会再收到 WM_ACTIVATE(WA_INACTIVE)，
-    // 那次清场消息不能把用户真正选中的 id 覆盖成 0。
-    if (g_popup.done) return;
-    g_popup.result = result;
-    g_popup.done = true;
-}
-
-// 上下移动但不落在分隔线/禁用项上
-void moveHover(int step) {
-    const int n = static_cast<int>(g_popup.items.size());
-    int index = g_popup.hover;
-    for (int guard = 0; guard < n; ++guard) {
-        index = (index + step + n) % n;
-        const Item& item = g_popup.items[static_cast<std::size_t>(index)];
-        if (!item.separator && item.enabled) {
-            g_popup.hover = index;
-            return;
-        }
-    }
-}
-
-// 子菜单内部的上下移动；-1 表示还没进入任何一项
-void moveChildHover(int step) {
-    const int n = static_cast<int>(g_popup.childItems.size());
-    if (n <= 0) return;
-    int index = g_popup.childHover < 0 && step < 0 ? 0 : g_popup.childHover;
-    for (int guard = 0; guard < n; ++guard) {
-        index = (index + step + n) % n;
-        const Item& item = g_popup.childItems[static_cast<std::size_t>(index)];
-        if (!item.separator && item.enabled) {
-            g_popup.childHover = index;
-            return;
-        }
-    }
-}
-
-void paintMenu(HWND hwnd, const std::vector<Item>& items, int hover) {
-    PAINTSTRUCT ps;
-    HDC dc = BeginPaint(hwnd, &ps);
-    RECT client;
-    GetClientRect(hwnd, &client);
-    if (client.right <= 0 || client.bottom <= 0) {
-        EndPaint(hwnd, &ps);
-        return;
-    }
-    HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, client.right, client.bottom);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
-
-    fillRect(mem, client, ui::bgCard);
-    fillRoundRect(mem, client, dp(8), ui::bgCard, ui::border);
-
-    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
-        const Item& item = items[static_cast<std::size_t>(i)];
-        const RECT rc = itemRect(items, client, i);
-        if (item.separator) {
-            drawHLine(mem, rc.left + dp(6), rc.right - dp(6), (rc.top + rc.bottom) / 2,
-                      ui::borderSoft);
-            continue;
-        }
-        if (i == hover) {
-            RECT hi = rc;
-            hi.top += dp(1);
-            hi.bottom -= dp(1);
-            fillRoundRect(mem, hi, dp(6), ui::bgHover);
-        }
-        const std::uint32_t fg =
-            !item.enabled ? ui::textFaint : (item.danger ? ui::danger : ui::text);
-        RECT textRc = rc;
-        textRc.left += dp(12);
-        textRc.right -= dp(12);
-        if (!item.children.empty()) {
-            // 子菜单箭头占最右一格，快捷键（如果有）往左让位
-            drawText(mem, L"›", RECT{textRc.right - dp(10), rc.top, textRc.right, rc.bottom},
-                     ui::textDim, g_app.uiFontBold, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            textRc.right -= dp(22);
-        }
-        if (!item.shortcut.empty()) {
-            const int shortcutW = textWidth(mem, item.shortcut, g_app.tinyFont);
-            drawText(mem, item.shortcut,
-                     RECT{textRc.right - shortcutW, rc.top, textRc.right, rc.bottom},
-                     ui::textFaint, g_app.tinyFont, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            textRc.right -= shortcutW + dp(16);
-        }
-        drawText(mem, ellipsize(mem, item.text, g_app.uiFont, textRc.right - textRc.left), textRc,
-                 fg, g_app.uiFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-
-    BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-    EndPaint(hwnd, &ps);
-}
-
-void destroySubmenu() {
-    if (g_popup.hwnd) KillTimer(g_popup.hwnd, kSubmenuCloseTimer);
-    if (g_popup.child && IsWindow(g_popup.child)) DestroyWindow(g_popup.child);
-    g_popup.child = nullptr;
-    g_popup.childItems.clear();
-    g_popup.openIndex = -1;
-    g_popup.childHover = -1;
-}
-
-void openSubmenu(int index) {
-    if (!g_popup.hwnd || index < 0 || index >= static_cast<int>(g_popup.items.size())) return;
-    const Item& item = g_popup.items[static_cast<std::size_t>(index)];
-    if (item.children.empty()) {
-        destroySubmenu();
-        return;
-    }
-    if (g_popup.hwnd) KillTimer(g_popup.hwnd, kSubmenuCloseTimer);
-    if (index == g_popup.openIndex && g_popup.child) return;
-
-    destroySubmenu();
-    g_popup.childItems = item.children;
-    g_popup.openIndex = index;
-
-    // 与父项上沿对齐；右边放不下就翻到左边（☰ 就在右上角，实际基本都往左翻）
-    RECT client;
-    GetClientRect(g_popup.hwnd, &client);
-    RECT anchor = itemRect(g_popup.items, client, index);
-    POINT pt{anchor.left, anchor.top - padY()};
-    ClientToScreen(g_popup.hwnd, &pt);
-
-    HDC dc = GetDC(g_popup.hwnd);
-    const int width = menuWidth(dc, g_popup.childItems);
-    ReleaseDC(g_popup.hwnd, dc);
-    const int height = contentHeight(g_popup.childItems);
-
-    RECT parent{};
-    GetWindowRect(g_popup.hwnd, &parent);
-    const RECT work = workAreaAt(pt);
-
-    // 和父菜单重叠 1dp，不留缝隙：鼠标从菜单项划向二级菜单时不会掉进空隙。
-    const int overlap = dp(1);
-    int x = parent.right - overlap;
-    if (x + width > work.right) x = parent.left - width + overlap;
-    int y = pt.y;
-    if (y + height > work.bottom) y = work.bottom - height;
-    x = std::max<int>(x, work.left);
-    y = std::max<int>(y, work.top);
-
-    g_popup.child = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                                    kSubmenuClass, L"", WS_POPUP, x, y, width, height,
-                                    g_popup.hwnd, nullptr, g_app.inst, nullptr);
-    if (!g_popup.child) {
-        g_popup.openIndex = -1;
-        g_popup.childItems.clear();
-        return;
-    }
-    dlg::applyRoundRegion(g_popup.child, width, height);
-    ShowWindow(g_popup.child, SW_SHOWNOACTIVATE);
-}
-
-// 二级菜单窗口：不抢焦点（父窗口的键盘处理继续有效），点中即返回结果
-LRESULT CALLBACK submenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_PAINT:
-            paintMenu(hwnd, g_popup.childItems, g_popup.childHover);
-            return 0;
-        case WM_MOUSEMOVE: {
-            // 进入二级菜单即取消父菜单的延迟关闭
-            if (g_popup.hwnd) KillTimer(g_popup.hwnd, kSubmenuCloseTimer);
-            const int index = hitItem(g_popup.childItems, hwnd,
-                                      POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
-            if (index != g_popup.childHover) {
-                g_popup.childHover = index;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
-        case WM_LBUTTONDOWN: {
-            const int index = hitItem(g_popup.childItems, hwnd,
-                                      POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
-            if (index >= 0) finish(g_popup.childItems[static_cast<std::size_t>(index)].id);
-            return 0;
-        }
-        case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE;
-        case WM_CLOSE:
-            finish(0);
-            return 0;
-        default:
-            break;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_PAINT:
-            paintMenu(hwnd, g_popup.items, g_popup.hover);
-            return 0;
-        case WM_MOUSEMOVE: {
-            // 指针还在父菜单里移动：先撤销可能挂起的“延迟关闭”
-            KillTimer(hwnd, kSubmenuCloseTimer);
-            const POINT local{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            const int index = hitParentItem(g_popup.items, hwnd, local);
-            if (index != g_popup.hover) {
-                g_popup.hover = index;
-                g_popup.suppressed = -1;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            if (index >= 0 && index != g_popup.suppressed &&
-                !g_popup.items[static_cast<std::size_t>(index)].children.empty()) {
-                openSubmenu(index);
-            } else if (index >= 0 && g_popup.openIndex != index) {
-                destroySubmenu();
-            } else if (index < 0 && g_popup.openIndex >= 0) {
-                // 移到分隔线/空白处：不要立刻收，给鼠标一点时间穿过内边距
-                // 进入二级菜单；进入后子菜单会 KillTimer。
-                SetTimer(hwnd, kSubmenuCloseTimer, kSubmenuCloseDelayMs, nullptr);
-            }
-            return 0;
-        }
-        case WM_TIMER:
-            if (wp == kSubmenuCloseTimer) {
-                KillTimer(hwnd, kSubmenuCloseTimer);
-                bool keep = false;
-                POINT pt{};
-                if (g_popup.child && IsWindow(g_popup.child) && GetCursorPos(&pt)) {
-                    RECT childRect{};
-                    GetWindowRect(g_popup.child, &childRect);
-                    if (PtInRect(&childRect, pt)) keep = true;
-                    if (!keep) {
-                        POINT local = pt;
-                        ScreenToClient(hwnd, &local);
-                        keep = hitParentItem(g_popup.items, hwnd, local) == g_popup.openIndex;
-                    }
-                }
-                if (!keep) {
-                    destroySubmenu();
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
-                return 0;
-            }
-            break;
-        case WM_LBUTTONDOWN: {
-            // 按下即选中：菜单项不需要“按住拖动”
-            const int index =
-                hitParentItem(g_popup.items, hwnd, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
-            if (index < 0) {
-                finish(0);
-                return 0;
-            }
-            const Item& item = g_popup.items[static_cast<std::size_t>(index)];
-            if (!item.children.empty()) {
-                openSubmenu(index);
-                return 0;
-            }
-            finish(item.id);
-            return 0;
-        }
-        case WM_KEYDOWN: {
-            if (wp == VK_ESCAPE) {
-                // Esc 分两级：先收子菜单，再关整个菜单
-                if (g_popup.child) {
-                    g_popup.suppressed = g_popup.openIndex;
-                    destroySubmenu();
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                } else {
-                    finish(0);
-                }
-                return 0;
-            }
-            if (wp == VK_RIGHT) {
-                if (g_popup.hover >= 0 &&
-                    !g_popup.items[static_cast<std::size_t>(g_popup.hover)].children.empty()) {
-                    openSubmenu(g_popup.hover);
-                    g_popup.suppressed = -1;
-                    if (g_popup.child) {
-                        moveChildHover(1);
-                        InvalidateRect(g_popup.child, nullptr, FALSE);
-                    }
-                }
-                return 0;
-            }
-            if (wp == VK_LEFT) {
-                if (g_popup.child) {
-                    g_popup.suppressed = g_popup.openIndex;
-                    destroySubmenu();
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
-                return 0;
-            }
-            if (wp == VK_RETURN || wp == VK_SPACE) {
-                if (g_popup.child && g_popup.childHover >= 0) {
-                    finish(g_popup.childItems[static_cast<std::size_t>(g_popup.childHover)].id);
-                    return 0;
-                }
-                if (g_popup.hover >= 0) {
-                    const Item& item = g_popup.items[static_cast<std::size_t>(g_popup.hover)];
-                    if (!item.children.empty()) {
-                        openSubmenu(g_popup.hover);
-                        if (g_popup.child) {
-                            moveChildHover(1);
-                            InvalidateRect(g_popup.child, nullptr, FALSE);
-                        }
-                    } else {
-                        finish(item.id);
-                    }
-                }
-                return 0;
-            }
-            if (wp == VK_DOWN || wp == VK_UP) {
-                const int step = wp == VK_DOWN ? 1 : -1;
-                if (g_popup.child) {
-                    moveChildHover(step);
-                    InvalidateRect(g_popup.child, nullptr, FALSE);
-                } else {
-                    moveHover(step);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    // 键盘走过带子菜单的项时跟着展开，和鼠标悬停保持一致
-                    if (g_popup.hover >= 0 &&
-                        !g_popup.items[static_cast<std::size_t>(g_popup.hover)].children.empty()) {
-                        openSubmenu(g_popup.hover);
-                    } else {
-                        destroySubmenu();
-                    }
-                }
-                return 0;
-            }
-            if (wp == VK_HOME || wp == VK_END) {
-                if (g_popup.child) {
-                    g_popup.childHover = wp == VK_HOME ? -1 : 0;
-                    moveChildHover(wp == VK_HOME ? 1 : -1);
-                    InvalidateRect(g_popup.child, nullptr, FALSE);
-                    return 0;
-                }
-                g_popup.hover = wp == VK_HOME ? -1 : 0;
-                moveHover(wp == VK_HOME ? 1 : -1);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                if (g_popup.hover >= 0 &&
-                    !g_popup.items[static_cast<std::size_t>(g_popup.hover)].children.empty()) {
-                    openSubmenu(g_popup.hover);
-                } else {
-                    destroySubmenu();
-                }
-                return 0;
-            }
-            return 0;
-        }
-        case WM_MOUSEACTIVATE:
-            return MA_ACTIVATE;
-        case WM_ACTIVATE:
-            if (LOWORD(wp) == WA_INACTIVE) finish(0);
-            return 0;
-        case WM_CLOSE:
-            finish(0);
-            return 0;
-        default:
-            break;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-// 在 owner 的 screenPt（屏幕坐标）处弹出菜单，返回被点中的 id（0 表示取消）
-int run(HWND owner, POINT screenPt, const std::vector<Item>& items) {
-    static bool registered = false;
-    if (!registered) {
-        registerWindowClass(popupProc, kPopupClass, CS_DROPSHADOW);
-        registerWindowClass(submenuProc, kSubmenuClass, CS_DROPSHADOW);
-        registered = true;
-    }
-    if (items.empty()) return 0;
-
-    g_popup = State();
-    g_popup.items = items;
-
-    // 记下打开菜单前谁有焦点（终端或文件列表）。弹窗自己会拿走焦点，
-    // 关闭后必须还回去，否则键盘会落在主窗口上——从菜单里粘贴完按回车没反应。
-    HWND focusBefore = GetFocus();
-
-    HDC dc = GetDC(owner ? owner : nullptr);
-    const int width = menuWidth(dc, items);
-    ReleaseDC(owner, dc);
-    const int height = contentHeight(items);
-
-    const RECT work = workAreaAt(screenPt);
-    int x = screenPt.x;
-    int y = screenPt.y;
-    if (x + width > work.right) x = work.right - width;
-    if (y + height > work.bottom) y = screenPt.y - height;  // 放不下就向上展开
-    x = std::max<int>(x, work.left);
-    y = std::max<int>(y, work.top);
-
-    HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kPopupClass, L"", WS_POPUP, x,
-                                  y, width, height, owner, nullptr, g_app.inst, nullptr);
-    if (!window) return 0;
-    g_popup.hwnd = window;
-    dlg::applyRoundRegion(window, width, height);
-
-    ShowWindow(window, SW_SHOW);
-    SetForegroundWindow(window);
-    SetFocus(window);
-
-    // 自己跑一个小消息循环：菜单关闭前不返回，调用方的命令分发保持同步
-    MSG msg;
-    while (!g_popup.done && IsWindow(window) && GetMessageW(&msg, nullptr, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    // 先把结果取出来再销毁窗口：销毁会触发 WM_ACTIVATE(WA_INACTIVE) 走一遍清场逻辑，
-    // 提前取走才不会被这次清场覆盖成 0。
-    const int result = g_popup.result;
-    KillTimer(window, kSubmenuCloseTimer);
-    destroySubmenu();
-    if (IsWindow(window)) DestroyWindow(window);
-    g_popup.hwnd = nullptr;
-    if (owner && IsWindow(owner)) SetForegroundWindow(owner);
-    // 焦点还给菜单打开前的那个控件；只有确认它仍属于 owner 时才还，
-    // 免得把焦点送回一个已经关掉的标签
-    if (focusBefore && IsWindow(focusBefore) &&
-        (focusBefore == owner || (owner && IsChild(owner, focusBefore)))) {
-        SetFocus(focusBefore);
-    } else if (owner && IsWindow(owner)) {
-        SetFocus(owner);
-    }
-    return result;
-}
-
-}  // namespace popup
+// 实现在 ui_menu.{h,cpp}：☰ 主菜单、文件区右键菜单、状态卡菜单都调 popup::run()；
+// 菜单里放哪些项、点中了执行什么，归 buildMainMenu() / buildFileContextMenu() 这些调用方。
 
 // ---------------------------------------------------------------- 通用消息框
 //
 // 系统 MessageBox 是浅色的，和暗色界面割裂；这里用纯自绘窗口实现同样的语义：
 // 图标 + 正文 + 可选等宽详情 + 1~2 个按钮，Enter/Esc/方向键都能用。
-
-using namespace dlg;
 
 struct MessageSpec {
     int kind = 0;  // 0=信息 1=警告 2=错误 3=询问
@@ -3667,8 +2753,6 @@ LRESULT CALLBACK messageDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-void runModalLoop(HWND dlg);
-
 // 计算合适的窗口尺寸后弹出自绘消息框，返回按钮下标（关闭/ESC 返回 -1）
 int showMessage(const MessageSpec& spec) {
     static bool registered = false;
@@ -3789,176 +2873,6 @@ bool askHostKey(const std::string& host, const std::string& keyType,
     request.fingerprint = fingerprint;
     SendMessageW(g_app.main, WM_ASK_HOSTKEY, 0, reinterpret_cast<LPARAM>(&request));
     return request.accepted;
-}
-
-std::wstring textOf(HWND control) {
-    if (!control) return std::wstring();
-    // 注意：密码框（ES_PASSWORD）的 WM_GETTEXTLENGTH 返回 0（不泄露长度），
-    // 所以不能先用它算缓冲区大小，否则读出来永远是空字符串。
-    std::vector<wchar_t> buf(4096, L'\0');
-    const int len = GetWindowTextW(control, buf.data(), static_cast<int>(buf.size()));
-    std::wstring text(buf.data(), len > 0 ? static_cast<std::size_t>(len) : 0);
-    // 密码框（ES_PASSWORD）也走这条路径，缓冲里是明文口令：
-    // 拷进返回值之后立刻清零，别把副本留在栈/堆上。
-    wipeBytes(buf.data(), buf.size() * sizeof(wchar_t));
-    return text;
-}
-
-void useUiFont(HWND control) {
-    SendMessageW(control, WM_SETFONT,
-                 reinterpret_cast<WPARAM>(g_app.uiFont ? g_app.uiFont
-                                                       : GetStockObject(DEFAULT_GUI_FONT)),
-                 TRUE);
-}
-
-HWND addEdit(HWND parent, int id, const std::wstring& text, int x, int y, int w, int h,
-             DWORD extraStyle = 0);
-void rememberEditFrame(HWND edit, const RECT& frame);
-
-HWND addEdit(HWND parent, int id, const std::wstring& text, int x, int y, int w, int h,
-             DWORD extraStyle) {
-    // 单行 EDIT 的文字是按控件顶端对齐的：控件撑满外框（30px）时字会贴在下面/上面，
-    // 看起来“没居中”。这里让 EDIT 只占一行字的高度，再在外框里垂直居中，
-    // 外框（圆角底板 + 描边）由父窗口在 WM_PAINT 里画。
-    const int frameH = h > 0 ? h : dp(30);
-    const int inset = dp(1);
-    const int editH = std::max<int>(dp(12), std::min(frameH - inset * 2, g_app.uiTextH + dp(2)));
-    const int editY = y + (frameH - editH) / 2;
-    HWND c = CreateWindowExW(0, L"EDIT", text.c_str(),
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle,
-                             x + inset, editY, std::max<int>(dp(10), w - inset * 2), editH, parent,
-                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_app.inst, nullptr);
-    useUiFont(c);
-    dlg::styleEdit(c);
-    rememberEditFrame(c, RECT{x, y, x + w, y + frameH});
-    return c;
-}
-
-HWND addButton(HWND parent, int id, const wchar_t* text, int x, int y, int w, int h,
-               bool primary = false) {
-    // owner-draw：WM_DRAWITEM 里用 dlg::paintButton 画，和主界面按钮同一套视觉
-    HWND c = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                             x, y, w, h, parent,
-                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_app.inst, nullptr);
-    useUiFont(c);
-    dlg::styleButton(c, primary);
-    return c;
-}
-
-// 自绘勾选框：系统 BS_CHECKBOX 在深色对话框里会画出浅色底，和这套 UI 不搭
-void paintCheckbox(HDC dc, const RECT& rc, const std::wstring& label, bool checked,
-                   bool pressed) {
-    HBRUSH bg = CreateSolidBrush(toColorRef(dlg::bgCard));
-    FillRect(dc, &rc, bg);
-    DeleteObject(bg);
-
-    const int box = dp(16);
-    const int top = rc.top + (rc.bottom - rc.top - box) / 2;
-    const RECT boxRc{rc.left, top, rc.left + box, top + box};
-    if (checked) {
-        fillRoundRect(dc, boxRc, dp(4), pressed ? ui::actionPressed : ui::action, ui::accent);
-        HPEN pen = CreatePen(PS_SOLID, std::max<int>(1, dp(2)), toColorRef(0xFFFFFF));
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        POINT check[3] = {{boxRc.left + dp(4), boxRc.top + dp(8)},
-                          {boxRc.left + dp(7), boxRc.top + dp(11)},
-                          {boxRc.left + dp(12), boxRc.top + dp(5)}};
-        Polyline(dc, check, 3);
-        SelectObject(dc, oldPen);
-        DeleteObject(pen);
-    } else {
-        fillRoundRect(dc, boxRc, dp(4), dlg::bgInput, pressed ? ui::accent : ui::border);
-    }
-
-    drawText(dc, label, RECT{boxRc.right + dp(8), rc.top, rc.right, rc.bottom}, ui::textDim,
-             g_app.uiFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-}
-
-HWND addCheckbox(HWND parent, int id, const std::wstring& text, int x, int y, int w, int h) {
-    HWND c = CreateWindowExW(0, L"BUTTON", text.c_str(),
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, x, y, w, h,
-                             parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                             g_app.inst, nullptr);
-    useUiFont(c);
-    return c;
-}
-
-// 输入框的圆角外框画在父窗口上：EDIT 自身背景同色，视觉上就是一个圆角输入框。
-// 外框矩形在建控件时记下来（见 g_editFrames）。
-void rememberEditFrame(HWND edit, const RECT& frame) { g_editFrames[edit] = frame; }
-
-const RECT* editFrame(HWND edit) {
-    const auto it = g_editFrames.find(edit);
-    return it == g_editFrames.end() ? nullptr : &it->second;
-}
-
-// 点在外框的上下留白里也要能聚焦到输入框
-bool focusEditAt(HWND parent, POINT pt) {
-    for (const auto& pair : g_editFrames) {
-        HWND edit = pair.first;
-        if (!IsWindow(edit) || GetParent(edit) != parent) continue;
-        if (!PtInRect(&pair.second, pt)) continue;
-        if (GetFocus() != edit) {
-            SetFocus(edit);
-            SendMessageW(edit, EM_SETSEL, 0, -1);
-        }
-        return true;
-    }
-    return false;
-}
-
-void paintEditFrame(HDC dc, HWND parent, HWND edit) {
-    if (!edit) return;
-    RECT r{};
-    if (const RECT* frame = editFrame(edit)) {
-        r = *frame;
-    } else {
-        GetWindowRect(edit, &r);
-        MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&r), 2);
-        InflateRect(&r, dp(1), dp(1));
-    }
-    dlg::paintInputFrame(dc, r, GetFocus() == edit);
-}
-
-void runModalLoop(HWND dlg) {
-    // 还原到自己的 owner 而不是主窗口：管理窗口里还能再弹消息框（嵌套模态）。
-    // owner 可能本来就是禁用的（外层模态），关闭时必须恢复原状而不是一律启用。
-    HWND owner = GetWindow(dlg, GW_OWNER);
-    if (!owner || !IsWindow(owner)) owner = g_app.main;
-
-    // 先显示并抢前台，再禁用 owner：反过来做的话，owner 被禁用时系统可能把
-    // 前台交给别的程序，SetForegroundWindow 更容易失败。
-    ShowWindow(dlg, SW_SHOWNORMAL);
-    // 后台触发的对话框（MCP 审批、掉线重连）经常抢不到前台：先临时置顶，
-    // 保证它不会被主窗口或别的程序盖住；用户真正激活它以后马上恢复普通 z 序，
-    // 避免切到别的程序时它一直压在最上面。
-    SetWindowPos(dlg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SetForegroundWindow(dlg);
-    SetActiveWindow(dlg);
-    SetFocus(dlg);
-    bool keepTopmost = GetForegroundWindow() != dlg;
-    if (!keepTopmost) {
-        SetWindowPos(dlg, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
-
-    const BOOL ownerWasEnabled = owner ? IsWindowEnabled(owner) : FALSE;
-    if (owner) EnableWindow(owner, FALSE);
-
-    MSG msg;
-    while (IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0)) {
-        if (!IsDialogMessageW(dlg, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        if (keepTopmost && GetForegroundWindow() == dlg) {
-            keepTopmost = false;
-            SetWindowPos(dlg, HWND_NOTOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-    }
-    if (owner && IsWindow(owner)) {
-        EnableWindow(owner, ownerWasEnabled);
-        SetForegroundWindow(owner);
-    }
 }
 
 // ---------------------------------------------------------------- 会话管理窗口
@@ -6498,289 +5412,14 @@ void fsNewFileDialog() {
 
 // ---------------------------------------------------------------- 文件类型图标
 //
-// 远端文件在本地没有 shell 关联，SHGetFileInfo 取不到图标；而且 SFTP 列表里
-// 绝大多数是普通文件，用系统图标反而分不出「这是个可执行文件还是个 txt」。
-// 所以按扩展名自己画一套：统一的折角纸张底版 + 类型色 + 一个小符号，
-// 全部走 GDI+（和界面卡片同一套抗锯齿），高 DPI 下也清晰。
-
-enum class FileKind { Folder, Link, Code, Exec, Image, Video, Audio, Archive, Doc, Pdf, Data, Other };
-
-std::wstring lowerExtOf(const std::wstring& name) {
-    const std::size_t dot = findLastOfW(name, L".");
-    if (dot == std::wstring::npos || dot == 0 || dot + 1 >= name.size()) return std::wstring();
-    std::wstring ext = name.substr(dot + 1);
-    for (wchar_t& ch : ext) {
-        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-    }
-    return ext;
-}
-
-bool extIs(const std::wstring& ext, std::initializer_list<const wchar_t*> candidates) {
-    if (ext.empty()) return false;
-    for (const wchar_t* candidate : candidates) {
-        if (ext == candidate) return true;
-    }
-    return false;
-}
-
-FileKind fileKindOf(const RemoteEntry& entry) {
-    if (entry.isDir()) return FileKind::Folder;
-    if (entry.isLink()) return FileKind::Link;
-    const std::wstring ext = lowerExtOf(toWide(entry.name));
-    if (extIs(ext, {L"c", L"h", L"cc", L"cpp", L"cxx", L"hpp", L"hh", L"cs", L"go", L"rs", L"java",
-                    L"kt", L"kts", L"py", L"rb", L"php", L"js", L"mjs", L"cjs", L"ts", L"tsx",
-                    L"jsx", L"vue", L"svelte", L"swift", L"lua", L"pl", L"sh", L"bash", L"zsh",
-                    L"fish", L"ps1", L"psm1", L"bat", L"cmd", L"sql", L"html", L"htm", L"css",
-                    L"scss", L"sass", L"less", L"m", L"mm", L"json", L"jsonc", L"yml", L"yaml",
-                    L"toml", L"ini", L"conf", L"cfg", L"xml", L"gradle", L"cmake"})) {
-        return FileKind::Code;
-    }
-    if (extIs(ext, {L"exe", L"dll", L"so", L"dylib", L"o", L"obj", L"a", L"lib", L"class",
-                    L"wasm", L"bin", L"elf", L"out", L"msi"})) {
-        return FileKind::Exec;
-    }
-    if (extIs(ext, {L"png", L"jpg", L"jpeg", L"gif", L"bmp", L"webp", L"svg", L"ico", L"tif",
-                    L"tiff", L"avif", L"heic", L"psd", L"xcf", L"raw", L"cr2", L"nef"})) {
-        return FileKind::Image;
-    }
-    if (extIs(ext, {L"mp4", L"mkv", L"mov", L"avi", L"webm", L"flv", L"wmv", L"m4v", L"mpg",
-                    L"mpeg", L"3gp", L"rmvb", L"vob"})) {
-        return FileKind::Video;
-    }
-    if (extIs(ext, {L"mp3", L"wav", L"flac", L"ogg", L"oga", L"m4a", L"aac", L"opus", L"wma",
-                    L"mid", L"midi", L"aiff", L"ape"})) {
-        return FileKind::Audio;
-    }
-    if (extIs(ext, {L"zip", L"tar", L"gz", L"tgz", L"bz2", L"tbz2", L"xz", L"txz", L"7z", L"rar",
-                    L"zst", L"lz4", L"cab", L"deb", L"rpm", L"apk", L"jar", L"war", L"iso"})) {
-        return FileKind::Archive;
-    }
-    if (extIs(ext, {L"pdf"})) return FileKind::Pdf;
-    if (extIs(ext, {L"csv", L"tsv", L"log", L"db", L"sqlite", L"sqlite3", L"dat", L"parquet",
-                    L"dump", L"lock", L"sav", L"bak"})) {
-        return FileKind::Data;
-    }
-    if (extIs(ext, {L"md", L"markdown", L"txt", L"rst", L"adoc", L"org", L"tex", L"doc", L"docx",
-                    L"odt", L"rtf", L"pages", L"nfo", L"man"})) {
-        return FileKind::Doc;
-    }
-    return FileKind::Other;
-}
-
-std::uint32_t fileKindColor(FileKind kind) {
-    switch (kind) {
-        case FileKind::Folder: return 0x58A6FF;
-        case FileKind::Link: return 0xF778BA;  // 粉色：别和压缩包的金色撞
-        case FileKind::Code: return 0x7EE787;
-        case FileKind::Exec: return 0xFF9E64;
-        case FileKind::Image: return 0xD2A8FF;
-        case FileKind::Video: return 0xFF7B72;
-        case FileKind::Audio: return 0x56D4DD;
-        case FileKind::Archive: return 0xE3B341;
-        case FileKind::Doc: return 0xC9D1D9;
-        case FileKind::Pdf: return 0xF85149;
-        case FileKind::Data: return 0xA5D6FF;
-        case FileKind::Other: return ui::textDim;
-    }
-    return ui::textDim;
-}
-
-// 圆头折线：图标里的所有笔画都靠它（圆头比方头更像手绘，小尺寸也更实）
-void strokePoints(HDC dc, const std::vector<Gdiplus::PointF>& points, float width,
-                  std::uint32_t color) {
-    if (points.size() < 2 || width <= 0.0f) return;
-    if (!ui::gdiplusAvailable()) {
-        HPEN pen = CreatePen(PS_SOLID, std::max(1, static_cast<int>(width + 0.5f)),
-                             toColorRef(color));
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        MoveToEx(dc, static_cast<int>(points[0].X), static_cast<int>(points[0].Y), nullptr);
-        for (std::size_t i = 1; i < points.size(); ++i) {
-            LineTo(dc, static_cast<int>(points[i].X), static_cast<int>(points[i].Y));
-        }
-        SelectObject(dc, oldPen);
-        DeleteObject(pen);
-        return;
-    }
-    Gdiplus::Graphics g(dc);
-    ui::antiAlias(g);
-    Gdiplus::Pen pen(ui::gpColor(color), width);
-    pen.SetStartCap(Gdiplus::LineCapRound);
-    pen.SetEndCap(Gdiplus::LineCapRound);
-    pen.SetLineJoin(Gdiplus::LineJoinRound);
-    g.DrawLines(&pen, points.data(), static_cast<INT>(points.size()));
-}
-
-void fillPoints(HDC dc, const std::vector<Gdiplus::PointF>& points, std::uint32_t color) {
-    if (points.size() < 3) return;
-    if (!ui::gdiplusAvailable()) {
-        HBRUSH brush = CreateSolidBrush(toColorRef(color));
-        HGDIOBJ oldBrush = SelectObject(dc, brush);
-        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        std::vector<POINT> pts;
-        pts.reserve(points.size());
-        for (const auto& p : points) {
-            pts.push_back(POINT{static_cast<LONG>(p.X), static_cast<LONG>(p.Y)});
-        }
-        Polygon(dc, pts.data(), static_cast<int>(pts.size()));
-        SelectObject(dc, oldPen);
-        SelectObject(dc, oldBrush);
-        DeleteObject(brush);
-        return;
-    }
-    Gdiplus::Graphics g(dc);
-    ui::antiAlias(g);
-    Gdiplus::SolidBrush brush(ui::gpColor(color));
-    g.FillPolygon(&brush, points.data(), static_cast<INT>(points.size()));
-}
-
-// 纸张轮廓：右上角真的折起来（「狗耳朵」），而不是把三角形贴在圆角上——
-// 贴上去的做法在 16px 下会被圆角吃掉，看起来就只是一个圆角方块。
-void addPagePath(Gdiplus::GraphicsPath& path, float l, float t, float r, float b, float fold,
-                 float radius) {
-    const float fx = r - fold;
-    const float fy = t + fold;
-    path.AddLine(l + radius, t, fx, t);   // 上边
-    path.AddLine(fx, t, r, fy);           // 折角斜边
-    path.AddLine(r, fy, r, b - radius);   // 右边
-    path.AddArc(r - radius * 2.0f, b - radius * 2.0f, radius * 2.0f, radius * 2.0f, 0.0f, 90.0f);
-    path.AddLine(r - radius, b, l + radius, b);
-    path.AddArc(l, b - radius * 2.0f, radius * 2.0f, radius * 2.0f, 90.0f, 90.0f);
-    path.AddLine(l, b - radius, l, t + radius);
-    path.AddArc(l, t, radius * 2.0f, radius * 2.0f, 180.0f, 90.0f);
-    path.CloseFigure();
-}
-
-void fillGraphicsPath(HDC dc, Gdiplus::GraphicsPath& path, std::uint32_t color) {
-    if (!ui::gdiplusAvailable()) return;
-    Gdiplus::Graphics g(dc);
-    ui::antiAlias(g);
-    Gdiplus::SolidBrush brush(ui::gpColor(color));
-    g.FillPath(&brush, &path);
-}
-
-// box 取正方形边长作为 16x16 的基准网格：列表里 16px、拖动浮层里 24px，同一份代码。
-void paintFileIcon(HDC dc, const RECT& box, FileKind kind) {
-    const int side = std::min(box.right - box.left, box.bottom - box.top);
-    if (side <= 0) return;
-    if (!ui::gdiplusAvailable()) {
-        fillRoundRect(dc, box, std::max(1, side / 5), fileKindColor(kind));
-        return;
-    }
-    const float unit = static_cast<float>(side) / 16.0f;
-    const float x0 =
-        static_cast<float>(box.left) + static_cast<float>((box.right - box.left) - side) / 2.0f;
-    const float y0 =
-        static_cast<float>(box.top) + static_cast<float>((box.bottom - box.top) - side) / 2.0f;
-    auto px = [&](float x) { return x0 + x * unit; };
-    auto py = [&](float y) { return y0 + y * unit; };
-    auto at = [&](float x, float y) { return Gdiplus::PointF(px(x), py(y)); };
-    auto boxOf = [&](float l, float t, float r, float b) {
-        return RECT{static_cast<int>(px(l) + 0.5f), static_cast<int>(py(t) + 0.5f),
-                    static_cast<int>(px(r) + 0.5f), static_cast<int>(py(b) + 0.5f)};
-    };
-    auto corner = [&](float radius) {
-        return std::max(1, static_cast<int>(radius * unit + 0.5f));
-    };
-
-    const std::uint32_t color = fileKindColor(kind);
-    // 16px 下细节是奢侈品：纸张直接铺满类型色，符号用「挖」出来的深色，
-    // 这样即使只有十几个像素，也能一眼看出颜色和轮廓。
-    const std::uint32_t pageFill = ui::mix(color, ui::bgPanel, 0.05);
-    const std::uint32_t foldFill = ui::mix(color, 0xFFFFFF, 0.45);
-    const std::uint32_t ink = ui::mix(color, ui::bgApp, 0.78);
-    const std::uint32_t tintFill = ui::mix(color, ui::bgPanel, 0.28);
-    const float thin = 1.15f * unit;
-    const float thick = 1.45f * unit;
-
-    if (kind == FileKind::Folder) {
-        // 文件夹：上面一小块「后背」+ 下面一本「书」
-        fillRoundRect(dc, boxOf(2.4f, 3.4f, 8.2f, 6.8f), corner(0.9f), tintFill);
-        fillRoundRect(dc, boxOf(2.0f, 5.2f, 14.0f, 13.2f), corner(1.5f), color);
-        return;
-    }
-
-    // 纸张：比 16x16 略瘦一点（约 0.77 的宽高比），四角圆一点点就行
-    const float pageL = 2.6f, pageT = 1.0f, pageR = 13.4f, pageB = 15.0f;
-    const float foldSize = 4.4f;
-    Gdiplus::GraphicsPath pagePath;
-    addPagePath(pagePath, px(pageL), py(pageT), px(pageR), py(pageB), foldSize * unit, 1.1f * unit);
-    fillGraphicsPath(dc, pagePath, pageFill);
-    // 折角本身：稍亮一档，形成层次
-    fillPoints(dc, {at(pageR - foldSize, pageT), at(pageR, pageT + foldSize),
-                    at(pageR - foldSize, pageT + foldSize)},
-               foldFill);
-
-    switch (kind) {
-        case FileKind::Code:
-            // "< >"：两个尖括号各留一口气，别在中线粘成一个 X
-            strokePoints(dc, {at(6.2f, 6.4f), at(4.6f, 9.0f), at(6.2f, 11.6f)}, thick, ink);
-            strokePoints(dc, {at(9.4f, 6.4f), at(11.0f, 9.0f), at(9.4f, 11.6f)}, thick, ink);
-            break;
-        case FileKind::Exec:
-            strokePoints(dc, {at(5.0f, 5.8f), at(7.6f, 9.0f), at(5.0f, 12.2f)}, thick, ink);
-            strokePoints(dc, {at(8.6f, 12.2f), at(11.2f, 12.2f)}, thick, ink);
-            break;
-        case FileKind::Link:
-            strokePoints(dc, {at(5.2f, 12.0f), at(10.2f, 6.6f)}, thick, ink);
-            strokePoints(dc, {at(6.8f, 6.0f), at(10.6f, 6.0f), at(10.6f, 9.8f)}, thick, ink);
-            break;
-        case FileKind::Image:
-            // 相框 + 挖出太阳和山：直接画太阳+山会被看成「人像」，加个框就稳了
-            fillRoundRect(dc, boxOf(4.0f, 5.4f, 12.0f, 13.2f), corner(0.9f), ink);
-            fillCircle(dc, static_cast<int>(px(6.9f) + 0.5f), static_cast<int>(py(7.9f) + 0.5f),
-                       corner(1.05f), pageFill);
-            fillPoints(dc, {at(4.6f, 12.6f), at(7.4f, 9.6f), at(9.6f, 12.6f)}, pageFill);
-            fillPoints(dc, {at(9.0f, 12.6f), at(10.6f, 10.4f), at(11.8f, 12.6f)}, pageFill);
-            break;
-        case FileKind::Video:
-            fillPoints(dc, {at(5.8f, 5.8f), at(5.8f, 12.0f), at(11.2f, 8.9f)}, ink);
-            break;
-        case FileKind::Audio:
-            fillCircle(dc, static_cast<int>(px(6.6f) + 0.5f), static_cast<int>(py(10.8f) + 0.5f),
-                       corner(1.7f), ink);
-            strokePoints(dc, {at(8.3f, 10.8f), at(8.3f, 5.8f), at(11.2f, 6.8f)}, thin, ink);
-            break;
-        case FileKind::Archive:
-            // 包裹：箱体 + 一道「胶带」把页面色挖出来
-            fillRoundRect(dc, boxOf(4.4f, 5.2f, 11.6f, 13.0f), corner(0.8f), ink);
-            strokePoints(dc, {at(4.6f, 7.9f), at(11.4f, 7.9f)}, 1.3f * unit, pageFill);
-            strokePoints(dc, {at(8.0f, 5.4f), at(8.0f, 12.8f)}, 1.3f * unit, pageFill);
-            break;
-        case FileKind::Data:
-            // 三根柱子：一眼就是「数据/统计」
-            fillRoundRect(dc, boxOf(4.9f, 9.6f, 6.3f, 12.8f), corner(0.5f), ink);
-            fillRoundRect(dc, boxOf(7.2f, 7.4f, 8.6f, 12.8f), corner(0.5f), ink);
-            fillRoundRect(dc, boxOf(9.5f, 5.2f, 10.9f, 12.8f), corner(0.5f), ink);
-            break;
-        case FileKind::Pdf:
-            strokePoints(dc, {at(4.8f, 5.8f), at(8.6f, 5.8f)}, thin, ink);
-            strokePoints(dc, {at(4.8f, 8.2f), at(11.2f, 8.2f)}, thin, ink);
-            fillRoundRect(dc, boxOf(4.8f, 10.2f, 11.2f, 12.9f), corner(0.7f), ink);
-            break;
-        case FileKind::Doc:
-            strokePoints(dc, {at(4.8f, 6.2f), at(11.2f, 6.2f)}, thin, ink);
-            strokePoints(dc, {at(4.8f, 8.7f), at(11.2f, 8.7f)}, thin, ink);
-            strokePoints(dc, {at(4.8f, 11.2f), at(11.2f, 11.2f)}, thin, ink);
-            strokePoints(dc, {at(4.8f, 13.6f), at(8.4f, 13.6f)}, thin, ink);
-            break;
-        case FileKind::Other:
-        default:
-            // 不认识的类型：三点省略号，配合「其它」的灰
-            fillCircle(dc, static_cast<int>(px(5.7f) + 0.5f), static_cast<int>(py(9.4f) + 0.5f),
-                       corner(1.0f), ink);
-            fillCircle(dc, static_cast<int>(px(8.0f) + 0.5f), static_cast<int>(py(9.4f) + 0.5f),
-                       corner(1.0f), ink);
-            fillCircle(dc, static_cast<int>(px(10.3f) + 0.5f), static_cast<int>(py(9.4f) + 0.5f),
-                       corner(1.0f), ink);
-            break;
-    }
-}
+// 类型判定和画法都在 ui_fileicons.{h,cpp}（FileKind / fileKindOf() / paintFileIcon()），
+// 这里只留开发用的图标总览。
 
 // 图标总览（开发用）：rshell-gui.exe --icons <out.bmp>
 // 把所有类型按 16/24/32/48 各画一遍，一眼就能看出哪一档比例/线条不对。
 #ifdef RSHELL_ENABLE_DIAGNOSTICS
 bool renderIconSheet(const std::wstring& outPath) {
-    if (g_app.dpi <= 0) g_app.dpi = wincompat::systemDpi();
+    if (uiDpi() <= 0) setUiDpi(wincompat::systemDpi());
     createFonts();
 
     struct Entry {
@@ -7818,7 +6457,7 @@ void rememberWindowPlacement() {
     const int width = normal.right - normal.left;
     const int height = normal.bottom - normal.top;
     if (width <= 0 || height <= 0) return;
-    const int dpi = g_app.dpi > 0 ? g_app.dpi : 96;
+    const int dpi = uiDpi() > 0 ? uiDpi() : 96;
     g_app.windowPlacement.valid = true;
     g_app.windowPlacement.pos = POINT{normal.left, normal.top};
     g_app.windowPlacement.size = SIZE{MulDiv(width, 96, dpi), MulDiv(height, 96, dpi)};
@@ -7833,7 +6472,7 @@ void loadUiLayout() {
     const bool ignoreFile = std::getenv("RSHELL_NO_UI_SAVE") != nullptr;
     const IniDoc doc = IniDoc::fromFile(uiIniPath());
     if (doc.loaded() && !ignoreFile) {
-        const double scale = g_app.dpi > 0 ? g_app.dpi / 96.0 : 1.0;
+        const double scale = uiDpi() > 0 ? uiDpi() / 96.0 : 1.0;
         for (const IniEntry& entry : doc.entries()) {
             const std::string& key = entry.key;
             const std::string& value = entry.value;
@@ -7896,7 +6535,7 @@ void saveUiLayout() {
     // 回归测试里不要改用户真实的布局文件
     if (std::getenv("RSHELL_NO_UI_SAVE")) return;
     rememberWindowPlacement();  // 窗口还活着时抓一次几何，退出前也能写到最新位置
-    const double scale = g_app.dpi > 0 ? 96.0 / g_app.dpi : 1.0;
+    const double scale = uiDpi() > 0 ? 96.0 / uiDpi() : 1.0;
 
     IniWriter out;
     out.comment("rshell 界面布局（96dpi 逻辑像素）");
@@ -10354,7 +8993,7 @@ LRESULT CALLBACK mcpApprovalCardProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             GetClientRect(hwnd, &rc);
             fillRect(dc, rc, bgCard);
             paintFrame(dc, rc, state ? state->title : std::wstring(),
-                       state ? state->subtitle : std::wstring(), g_closeHover[hwnd]);
+                       state ? state->subtitle : std::wstring(), closeHover(hwnd));
             paintMcpApprovalCardContent(dc, hwnd);
             return 0;
         }
@@ -10741,7 +9380,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             readUiAnimationPreference();
             g_applicationClosing.store(false);
             initializeSessionTabs();
-            g_app.dpi = wincompat::windowDpi(hwnd);
+            setUiDpi(wincompat::windowDpi(hwnd));
             loadUiLayout();  // 上次拖好的分栏宽度
             // 版本胶囊常驻：即使关闭自动更新检查，也能看到当前版本并点进发布页
             if (g_app.updateTag.empty()) {
@@ -10773,7 +9412,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp) {
                 auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
                 if (IsZoomed(hwnd)) {
-                    const UINT dpi = static_cast<UINT>(g_app.dpi > 0 ? g_app.dpi : 96);
+                    const UINT dpi = static_cast<UINT>(uiDpi() > 0 ? uiDpi() : 96);
                     const int frameX = wincompat::systemMetric(SM_CXSIZEFRAME, dpi) +
                                        wincompat::systemMetric(SM_CXPADDEDBORDER, dpi);
                     const int frameY = wincompat::systemMetric(SM_CYSIZEFRAME, dpi) +
@@ -11215,7 +9854,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DPICHANGED: {
             finishUiAnimations();
             if (g_app.aiTab) g_app.aiTab->finishOpenAnimation();
-            g_app.dpi = HIWORD(wp);
+            setUiDpi(HIWORD(wp));
             createFonts();
             const RECT* suggested = reinterpret_cast<const RECT*>(lp);
             SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
@@ -11236,7 +9875,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             MONITORINFO mi{};
             mi.cbSize = sizeof(mi);
             if (GetMonitorInfoW(monitor, &mi)) {
-                const UINT dpi = static_cast<UINT>(g_app.dpi > 0 ? g_app.dpi : 96);
+                const UINT dpi = static_cast<UINT>(uiDpi() > 0 ? uiDpi() : 96);
                 const int frameX = wincompat::systemMetric(SM_CXSIZEFRAME, dpi) +
                                    wincompat::systemMetric(SM_CXPADDEDBORDER, dpi);
                 const int frameY = wincompat::systemMetric(SM_CYSIZEFRAME, dpi) +
@@ -11858,7 +10497,7 @@ int runGui(HINSTANCE inst, int showCommand) {
     hardenProcess();
     // 高 DPI：按监视器 DPI 渲染，避免系统位图缩放导致文字发虚
     wincompat::initializeDpi();
-    g_app.dpi = wincompat::systemDpi();
+    setUiDpi(wincompat::systemDpi());
     startGdiplus();
     // 拖出下载要用 OLE 拖放（DoDragDrop）
     const bool oleReady = SUCCEEDED(OleInitialize(nullptr));
@@ -11958,6 +10597,8 @@ int runGui(HINSTANCE inst, int showCommand) {
                    GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     if (!g_app.appIcon) g_app.appIcon = LoadIconW(nullptr, IDI_APPLICATION);
     if (!g_app.appIconSmall) g_app.appIconSmall = g_app.appIcon;
+    // 窗口类在字体建好之前就要注册，所以先把进程实例与图标交给控件层（ui_dialog.h）
+    dlg::configureHost(g_app.inst, g_app.appIcon, g_app.appIconSmall);
 
     constexpr UINT redraw = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     if (!registerWindowClass(fileListProc, kListClass, redraw, IDC_ARROW, nullptr, true)) return 1;

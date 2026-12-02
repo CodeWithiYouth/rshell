@@ -195,6 +195,11 @@ if(WIN32)
 endif()
 
 target_include_directories(rshell_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# rshell 一律按 Unicode 编译：核心和 GUI 都是 std::wstring + W 后缀 API。
+# 这个开关挂在构建上而不是散在各 .cpp 里，是因为共享头（ui_dialog.h、ui_menu.h）里的
+# LPCWSTR 默认参数依赖它——漏掉任何一个 TU，同一个头就会按 ANSI 口味展开、编译不过。
+# 只给 rshell_core 和用它的应用，不惊动 vendored libssh2。
+target_compile_definitions(rshell_core PUBLIC UNICODE _UNICODE)
 target_link_libraries(rshell_core PUBLIC ${RSHELL_LIBSSH2_TARGET})
 if(RSHELL_LIBSSH2_QUIESCENT)
     # The bundled SFTP backend can flush pending read packets before yielding.
@@ -251,6 +256,9 @@ if(WIN32)
         src/gui_main.cpp
         src/ui_gdi.cpp         # GUI / AI 面板共用的绘制原语与文本度量
         src/ui_fonts.cpp       # 字体创建与「字体是否装了」探测
+        src/ui_dialog.cpp      # 自绘对话框的控件层
+        src/ui_menu.cpp        # 自绘弹出菜单（☰ 主菜单 / 文件区右键菜单共用）
+        src/ui_fileicons.cpp   # 按扩展名自绘的文件类型图标
         src/terminal.cpp
         src/ssh_shell.cpp
         src/session_store.cpp
@@ -329,7 +337,7 @@ if(RSHELL_BUILD_TESTS)
         # 隐藏窗口回归：直接调用 GUI 的标签、事件分发及连接清理路径。
         add_executable(rshell_gui_tabs_probe tests/gui_tabs_probe.cpp
             src/terminal.cpp src/ssh_shell.cpp src/session_store.cpp src/remote_fs.cpp
-            src/ui_gdi.cpp src/ui_fonts.cpp
+            src/ui_gdi.cpp src/ui_fonts.cpp src/ui_dialog.cpp src/ui_menu.cpp src/ui_fileicons.cpp
             src/ai_panel.cpp src/ai_tab.cpp src/ai_ssh_backend.cpp src/md_render.cpp
             src/update_check.cpp ${RSHELL_AI_SOURCES})
         target_compile_definitions(rshell_gui_tabs_probe PRIVATE

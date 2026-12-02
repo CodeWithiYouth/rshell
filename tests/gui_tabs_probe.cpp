@@ -554,16 +554,16 @@ void stateRegression() {
     g_app.fsPath = "/beta";
     Session savedAlpha; savedAlpha.name="alpha"; savedAlpha.host="alpha.example.test";
     g_app.store.upsert(savedAlpha);
-    g_mgr = SessionMgrState();
-    HWND manager=CreateWindowW(L"TabsManagerProbe",L"",WS_POPUP,0,0,mgrWidth(),mgrHeight(),nullptr,nullptr,g_app.inst,nullptr);
-    check(manager!=nullptr,"create hidden session manager"); g_mgr.dlg=manager;
+    sessions::g_state = sessions::State();
+    HWND manager=CreateWindowW(L"TabsManagerProbe",L"",WS_POPUP,0,0,sessions::windowWidth(),sessions::windowHeight(),nullptr,nullptr,g_app.inst,nullptr);
+    check(manager!=nullptr,"create hidden session manager"); sessions::g_state.dlg=manager;
     Session added; added.name="new-config"; added.host="new.example.test";
-    mgrLoadSession(added);
-    check(mgrSave(manager) && g_app.currentSession=="beta", "saving another configuration never relabels the active connection");
+    sessions::loadForm(added);
+    check(sessions::saveForm(manager) && g_app.currentSession=="beta", "saving another configuration never relabels the active connection");
     const auto& saved=g_app.store.sessions();
-    for (std::size_t i=0;i<saved.size();++i) if (saved[i].name=="alpha") g_mgr.selected=static_cast<int>(i);
-    savedAlpha.name="renamed-alpha"; mgrLoadSession(savedAlpha);
-    check(mgrSave(manager) && findSessionState(firstConnection,true)->currentSession=="renamed-alpha" && g_app.currentSession=="beta",
+    for (std::size_t i=0;i<saved.size();++i) if (saved[i].name=="alpha") sessions::g_state.selected=static_cast<int>(i);
+    savedAlpha.name="renamed-alpha"; sessions::loadForm(savedAlpha);
+    check(sessions::saveForm(manager) && findSessionState(firstConnection,true)->currentSession=="renamed-alpha" && g_app.currentSession=="beta",
           "renaming a saved session updates only matching tabs");
     check(findSessionState(firstConnection,true)->pendingCredentialTarget==credentialTarget("renamed-alpha"), "pending credentials follow the correct renamed session");
     DestroyWindow(manager);
@@ -1082,9 +1082,9 @@ void sessionButtonBorderRegression() {
 }
 
 void sessionMgrLayoutRegression() {
-    const MgrLayout l = mgrLayout();
-    const int width = mgrWidth();
-    const int height = mgrHeight();
+    const sessions::Layout l = sessions::makeLayout();
+    const int width = sessions::windowWidth();
+    const int height = sessions::windowHeight();
 
     auto inside = [&](const RECT& r, const char* what) {
         check(r.left >= 0 && r.top >= 0 && r.right <= width && r.bottom <= height, what);
@@ -3755,10 +3755,13 @@ int main(int argc, char** argv) {
         g_app.store=SessionStore::load(pathToUtf8(settings));
         startGdiplus();
         registerClass(kMainClass, mainProc); registerClass(kListClass, fileListProc); registerClass(kTermClass, terminalProc);
-        registerClass(L"TabsManagerProbe",sessionMgrProc);
+        registerClass(L"TabsManagerProbe",sessions::windowProc);
         window = CreateWindowExW(0,kMainClass,L"tab-regression",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
             0,0,1120,720,nullptr,nullptr,g_app.inst,nullptr);
         check(window != nullptr,"create hidden GUI window");
+        // 会话管理窗口的宿主（解锁保险库、状态栏、标签页改名、当前会话、连接）：
+        // 探针直接驱动窗口本体时要先交这份，和 openSessionManager() 交的是同一份。
+        sessions::configure(sessionManagerHost());
         tweenRegression();
         stateRegression();
         shellOutputBufferRegression();

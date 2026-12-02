@@ -261,6 +261,7 @@ if(WIN32)
         src/ui_fileicons.cpp   # 按扩展名自绘的文件类型图标
         src/ui_message.cpp     # 自绘消息框（信息/警告/错误/询问）
         src/ui_prompt.cpp      # 单行输入与口令对话框
+        src/ui_secrets.cpp     # 保险库状态与「口令存到哪里」的界面文案
         src/terminal.cpp
         src/ssh_shell.cpp
         src/session_store.cpp
@@ -340,7 +341,7 @@ if(RSHELL_BUILD_TESTS)
         add_executable(rshell_gui_tabs_probe tests/gui_tabs_probe.cpp
             src/terminal.cpp src/ssh_shell.cpp src/session_store.cpp src/remote_fs.cpp
             src/ui_gdi.cpp src/ui_fonts.cpp src/ui_dialog.cpp src/ui_menu.cpp src/ui_fileicons.cpp
-            src/ui_message.cpp src/ui_prompt.cpp
+            src/ui_message.cpp src/ui_prompt.cpp src/ui_secrets.cpp
             src/ai_panel.cpp src/ai_tab.cpp src/ai_ssh_backend.cpp src/md_render.cpp
             src/update_check.cpp ${RSHELL_AI_SOURCES})
         target_compile_definitions(rshell_gui_tabs_probe PRIVATE

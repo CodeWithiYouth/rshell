@@ -64,6 +64,7 @@
 #include "ui_metrics.h"
 #include "ui_post.h"
 #include "ui_prompt.h"
+#include "ui_secrets.h"
 #include "ui_theme.h"
 #include "ui_animation.h"
 #include "util.h"
@@ -645,45 +646,9 @@ void syncDownloadLayout();
 
 // ---------------------------------------------------------------- 口令存放位置
 //
-// 口令只有一处持久化位置：密码保险库（vault.dat）。未解锁时读不到条目，
-// 界面上的提示文字都由下面几个函数生成，避免写成“已保存”却其实还没解锁。
-
-bool vaultFileExists(const std::wstring& path) {
-    const DWORD attr = GetFileAttributesW(path.c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
-}
-
-// 保险库路径在进程生命周期内不会变，缓存一次：会话管理窗口每次重绘都会问
-// “口令现在存在哪儿”，没必要每次重建路径。
-const std::wstring& vaultPath() {
-    static const std::wstring path = Vault::defaultPath();
-    return path;
-}
-
-bool vaultFilePresent() { return vaultFileExists(vaultPath()); }
-
-// 已保存口令的实际位置（信息性文案）：锁定时 entry 读不出来，只能靠文件是否存在
-// 判断，所以要顺带提醒「需要先解锁」，否则用户会以为密码丢了。
-std::wstring savedPasswordLocation() {
-    if (g_app.vault.unlocked()) return L"密码保险库";
-    if (vaultFilePresent()) return L"密码保险库（已锁定，连接前需要先解锁）";
-    return L"密码保险库（尚未创建）";
-}
-
-// 这一次操作实际会动到的后端：保险库没解锁时不会写任何地方。
-std::wstring activePasswordBackend() { return L"密码保险库"; }
-
-std::wstring rememberPasswordCheckboxText() {
-    if (g_app.vault.unlocked()) return L"记住密码（保存到密码保险库）";
-    if (vaultFilePresent()) return L"记住密码（连接时解锁密码保险库）";
-    return L"记住密码（连接时创建密码保险库）";
-}
-
-std::wstring rememberKeyPassphraseCheckboxText() {
-    if (g_app.vault.unlocked()) return L"记住私钥口令（保存到密码保险库）";
-    if (vaultFilePresent()) return L"记住私钥口令（连接时解锁密码保险库）";
-    return L"记住私钥口令（连接时创建密码保险库）";
-}
+// 口令只有一处持久化位置：密码保险库（vault.dat）。
+// 「存到哪里、这次会不会存、勾选框怎么写」的判定和文案在 ui_secrets.{h,cpp}：
+// 那一层只认 Vault 的解锁状态和文件在不在，vault 由这里交进去（secrets::xxx(g_app.vault)）。
 
 // 后面几个函数会用到：有 vault.dat 时弹出解锁对话框，成功返回 true。
 bool ensureVaultUnlocked();
@@ -3079,11 +3044,11 @@ void paintSessionMgr(HDC dc, HWND hwnd) {
     if (selectedSession && !selectedSession->keyPath.empty()) {
         passwordSaved = selectedSession->saveKeyPassphrase;
         passwordText = passwordSaved
-                           ? L"私钥口令：已保存到 " + savedPasswordLocation() +
+                           ? L"私钥口令：已保存到 " + secrets::location(g_app.vault) +
                                  L"，连接时自动使用"
                            : L"私钥口令：未保存（连接时输入口令，可勾选记住）";
     } else if (passwordSaved) {
-        passwordText = L"密码：已保存到 " + savedPasswordLocation() + L"，连接时自动使用";
+        passwordText = L"密码：已保存到 " + secrets::location(g_app.vault) + L"，连接时自动使用";
     } else {
         passwordText = L"密码：未保存（连接时勾选「记住密码」即可保存）";
     }
@@ -3200,7 +3165,7 @@ bool mgrSave(HWND hwnd) {
         // 改名要把口令搬到新条目名下；保险库锁着时先请用户解锁，
         // 否则读不到旧口令，只能把保存标记清掉，等于丢密码。
         if ((old.savePassword || old.saveKeyPassphrase) && old.name != s.name &&
-            !g_app.vault.unlocked() && vaultFilePresent() && !ensureVaultUnlocked()) {
+            !g_app.vault.unlocked() && secrets::filePresent() && !ensureVaultUnlocked()) {
             messageWarn(L"需要解锁密码保险库",
                         L"改名后要把已保存的口令迁到新条目名下，请先解锁密码保险库；"
                         L"取消解锁则本次修改不会保存。");
@@ -3286,7 +3251,7 @@ bool mgrSave(HWND hwnd) {
     mgrLoadSession(s);
     mgrEnsureVisible(g_mgr.selected);
     setStatus(L"已保存会话 " + toWide(s.name) +
-              (passwordDropped ? L"（旧口令已从 " + activePasswordBackend() + L" 删除）" : L""));
+              (passwordDropped ? L"（旧口令已从 " + secrets::backend() + L" 删除）" : L""));
     InvalidateRect(hwnd, nullptr, FALSE);
     updateButtons();
     return true;
@@ -3302,7 +3267,7 @@ void mgrDelete(HWND hwnd) {
     const std::wstring passwordNote =
         savedSecret
             ? (g_app.vault.unlocked()
-                   ? L"\n\n" + activePasswordBackend() + L" 里保存的" + secretName + L"也会一起删除。"
+                   ? L"\n\n" + secrets::backend() + L" 里保存的" + secretName + L"也会一起删除。"
                    : L"\n\n这条会话的" + secretName + L"保存在密码保险库里；保险库锁定期间无法立即删除，"
                      L"下次解锁时会自动清理。")
             : std::wstring();
@@ -3343,14 +3308,14 @@ void mgrClearPassword(HWND hwnd) {
         return;
     }
     if (!messageConfirm(L"清除" + what,
-                        L"从 " + activePasswordBackend() + L" 里删除会话 “" + toWide(session.name) +
+                        L"从 " + secrets::backend() + L" 里删除会话 “" + toWide(session.name) +
                             L"” 的" + what + L"？\n\n下次连接需要重新输入。",
                         L"清除", L"取消"))
         return;
 
     // 条目只在保险库里：锁着就先解锁；没有 vault.dat 时没有可删的条目，
     // 直接复位标记即可。
-    if (!g_app.vault.unlocked() && vaultFilePresent() && !ensureVaultUnlocked()) return;
+    if (!g_app.vault.unlocked() && secrets::filePresent() && !ensureVaultUnlocked()) return;
 
     std::string error;
     const std::string target =
@@ -3650,7 +3615,7 @@ bool loadStoredCredential(const std::string& entry, const std::string& sessionNa
         guiLog(std::string("使用已保存的") + what + "连接 " + sessionName);
         return true;
     }
-    if (!g_app.vault.unlocked() && vaultFilePresent()) {
+    if (!g_app.vault.unlocked() && secrets::filePresent()) {
         guiLog(std::string("已保存的") + what + "在锁着的保险库里（" + sessionName + "）：" + error);
         setStatus(std::wstring(L"已保存的") + toWide(what) + L"在密码保险库里，请先解锁");
         SendMessageW(g_app.main, WM_COMMAND, MAKEWPARAM(IDM_VAULT, 0), 0);
@@ -3753,7 +3718,7 @@ void connectStoredSession(const std::string& name) {
 // 副标题讲的是「存到哪里、不勾选会怎样」——只有这一层知道，对话框只管把它画出来
 std::wstring secretSubtitle(const std::wstring& label, bool showRemember, bool savedBefore) {
     if (savedBefore) return L"上次保存的" + label + L"已失效，请重新输入";
-    if (showRemember) return L"勾选后存到 " + activePasswordBackend() + L"，下次自动使用";
+    if (showRemember) return L"勾选后存到 " + secrets::backend() + L"，下次自动使用";
     return label + L"只用于本次连接，不会写入配置文件";
 }
 
@@ -3762,7 +3727,7 @@ bool promptPassword(const std::wstring& title, std::wstring& password, bool* rem
     prompt::SecretPrompt spec;
     spec.title = title;
     spec.label = L"密码";
-    spec.rememberLabel = remember ? rememberPasswordCheckboxText() : std::wstring();
+    spec.rememberLabel = remember ? secrets::rememberPasswordLabel(g_app.vault) : std::wstring();
     spec.rememberChecked = remember != nullptr && *remember;
     spec.subtitle = secretSubtitle(spec.label, remember != nullptr, savedBefore);
     return prompt::promptSecret(spec, password, remember);
@@ -3773,7 +3738,7 @@ bool promptKeyPassphrase(const std::wstring& title, std::wstring& passphrase,
     prompt::SecretPrompt spec;
     spec.title = title;
     spec.label = L"私钥口令";
-    spec.rememberLabel = remember ? rememberKeyPassphraseCheckboxText() : std::wstring();
+    spec.rememberLabel = remember ? secrets::rememberKeyPassphraseLabel(g_app.vault) : std::wstring();
     spec.rememberChecked = remember != nullptr && *remember;
     spec.subtitle = secretSubtitle(spec.label, remember != nullptr, savedBefore);
     return prompt::promptSecret(spec, passphrase, remember);
@@ -7545,7 +7510,7 @@ std::wstring statusDetailsText() {
     }
     text += L"\n终端 " + terminalInfoText();
     text += g_app.vault.unlocked() ? L"\n保险库已解锁：密钥仍在内存中" :
-        (vaultFilePresent() ? L"\n保险库已锁定" : L"\n保险库未创建");
+        (secrets::filePresent() ? L"\n保险库已锁定" : L"\n保险库未创建");
     if (failedDownloadCount()) text += L"\n存在失败传输，点击右侧传输入口查看。";
     return text;
 }
@@ -7772,7 +7737,7 @@ int pruneVaultOrphans() {
 // 已解锁 -> true；有 vault.dat -> 弹解锁框；没有文件 -> false。
 bool ensureVaultUnlocked() {
     if (g_app.vault.unlocked()) return true;
-    if (!vaultFilePresent()) return false;
+    if (!secrets::filePresent()) return false;
     const VaultPromptResult result = promptVault(VaultPromptMode::Unlock);
     if (!result.ok) return false;
     setCredentialVault(&g_app.vault);
@@ -7784,7 +7749,7 @@ bool ensureVaultUnlocked() {
 
 std::wstring vaultMenuLabel() {
     if (g_app.vault.unlocked()) return L"锁定密码保险库";
-    return vaultFilePresent() ? L"解锁密码保险库…" : L"新建密码保险库…";
+    return secrets::filePresent() ? L"解锁密码保险库…" : L"新建密码保险库…";
 }
 
 void vaultCommand() {
@@ -7799,7 +7764,7 @@ void vaultCommand() {
     }
 
     const VaultPromptMode mode =
-        vaultFilePresent() ? VaultPromptMode::Unlock : VaultPromptMode::Create;
+        secrets::filePresent() ? VaultPromptMode::Unlock : VaultPromptMode::Create;
     const VaultPromptResult result = promptVault(mode);
     if (!result.ok) return;
 
@@ -8658,7 +8623,7 @@ ai::AiTab* ensureAiPanel() {
     context.activeHostId = []() { return g_app.tabId; };
     context.vault = &g_app.vault;
     context.ensureVaultUnlocked = []() { return ensureVaultUnlocked(); };
-    context.vaultPresent = []() { return vaultFilePresent(); };
+    context.vaultPresent = []() { return secrets::filePresent(); };
     context.uiFont = g_app.uiFont;
     context.boldFont = g_app.uiFontBold;
     context.monoFont = g_app.font;
@@ -9616,7 +9581,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else {
                     guiLog("保存密码失败：" + error);
                     if (foregroundSession()) messageWarn(L"密码没有保存",
-                                L"连接已经建立，但口令没能写进 " + activePasswordBackend() +
+                                L"连接已经建立，但口令没能写进 " + secrets::backend() +
                                     L"。\n\n" + toWide(error));
                 }
                 g_app.pendingCredentialTarget.clear();
@@ -9642,7 +9607,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else {
                     guiLog("保存私钥口令失败：" + error);
                     if (foregroundSession()) messageWarn(L"私钥口令没有保存",
-                                L"连接已经建立，但口令没能写进 " + activePasswordBackend() +
+                                L"连接已经建立，但口令没能写进 " + secrets::backend() +
                                     L"。\n\n" + toWide(error));
                 }
                 g_app.pendingKeyCredentialTarget.clear();

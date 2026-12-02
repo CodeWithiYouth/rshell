@@ -3647,20 +3647,20 @@ void titleAiButtonRegression() {
 
 void windowPlacementRegression() {
     // 解析层：位置是物理像素，尺寸是 96dpi 逻辑像素，格式不对必须拒绝
-    SavedWindowPlacement parsed;
-    check(parseWindowGeometry("10,20,800,600", parsed), "parse window geometry from ui.ini");
+    placement::Saved parsed;
+    check(placement::parseGeometry("10,20,800,600", parsed), "parse window geometry from ui.ini");
     check(parsed.valid && parsed.pos.x == 10 && parsed.pos.y == 20 && parsed.size.cx == 800 &&
               parsed.size.cy == 600, "window geometry fields are read correctly");
-    check(!parseWindowGeometry("1,2,3", parsed), "incomplete window geometry is rejected");
-    check(!parseWindowGeometry("1,2,0,600", parsed), "empty window size is rejected");
-    check(!parseWindowGeometry("1,2,800x600,3", parsed), "malformed window geometry is rejected");
+    check(!placement::parseGeometry("1,2,3", parsed), "incomplete window geometry is rejected");
+    check(!placement::parseGeometry("1,2,0,600", parsed), "empty window size is rejected");
+    check(!placement::parseGeometry("1,2,800x600,3", parsed), "malformed window geometry is rejected");
 
     // 保存的位置已经不在任何屏幕内时，不能把窗口丢到看不见的地方
-    SavedWindowPlacement offscreen;
-    check(parseWindowGeometry("-200000,-200000,800,600", offscreen),
+    placement::Saved offscreen;
+    check(placement::parseGeometry("-200000,-200000,800,600", offscreen),
           "parse off-screen window geometry");
     RECT rect{};
-    check(!resolveWindowPlacement(offscreen, rect),
+    check(!placement::resolve(offscreen, rect),
           "off-screen placement falls back to the default geometry");
 
     // 保存/读取往返：直接动真实窗口，放在最后一项，避免影响其它布局断言
@@ -3674,10 +3674,10 @@ void windowPlacementRegression() {
     const int beforeDpi = uiDpi();
     setUiDpi(96);  // 让保存的尺寸按 96dpi 折算，断言不受 CI 缩放比例影响
     MoveWindow(g_app.main, 40, 30, 800, 520, FALSE);
-    g_app.windowPlacement = SavedWindowPlacement{};
+    g_app.windowPlacement = placement::Saved{};
     saveUiLayout();
-    g_app.windowPlacement = SavedWindowPlacement{};
-    loadWindowPlacement();
+    g_app.windowPlacement = placement::Saved{};
+    placement::load(uiIniPath(), g_app.windowPlacement, uiSaveDisabled());
     check(g_app.windowPlacement.valid, "closing saves the window geometry");
     check(g_app.windowPlacement.pos.x == 40 && g_app.windowPlacement.pos.y == 30,
           "saved window position matches the live window");
@@ -3686,7 +3686,7 @@ void windowPlacementRegression() {
           "saved window size matches the live window");
 
     RECT restored{};
-    check(resolveWindowPlacement(g_app.windowPlacement, restored),
+    check(placement::resolve(g_app.windowPlacement, restored),
           "saved placement resolves on screen");
     check(restored.right > restored.left && restored.bottom > restored.top,
           "restored window geometry has a positive size");

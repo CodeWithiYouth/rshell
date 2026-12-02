@@ -63,6 +63,7 @@
 #include "ui_log.h"
 #include "ui_message.h"
 #include "ui_metrics.h"
+#include "ui_placement.h"
 #include "ui_post.h"
 #include "ui_prompt.h"
 #include "ui_secrets.h"
@@ -274,14 +275,9 @@ struct SessionState {
     std::string pendingKeyCredentialTarget, pendingKeyCredentialSession;
 };
 
-// 上次关闭时的窗口几何：位置用物理像素（虚拟屏幕坐标），尺寸用 96dpi 逻辑像素。
-// 这样换缩放比例后位置不会漂，尺寸也会按目标显示器的 DPI 重新折算。
-struct SavedWindowPlacement {
-    bool valid = false;
-    POINT pos{};
-    SIZE size{};
-    bool maximized = false;
-};
+// 窗口几何（位置用物理像素、尺寸用 96dpi 逻辑像素）和它的解析 / 折算 / 保存还原全在
+// ui_placement.{h,cpp}：那里连最小尺寸和默认尺寸一起管住，启动时的初始尺寸、
+// WM_GETMINMAXINFO 和还原旧几何用的是同一份规矩。
 
 struct App : SessionState {
     HINSTANCE inst = nullptr;
@@ -301,7 +297,7 @@ struct App : SessionState {
     int sidebarWanted = 0;  // 拖拽后的期望宽度（0 = 自动）
     int aiDockWanted = 0;
     bool fsCollapsed = false;  // 远端文件面板折叠成一条窄栏
-    SavedWindowPlacement windowPlacement;  // 主窗口上次关闭时的位置/尺寸
+    placement::Saved windowPlacement;  // 主窗口上次关闭时的位置 / 尺寸（ui_placement.h）
     // 新版本提示：标签栏右侧的小胶囊
     std::string updateTag;
     std::string updateUrl;
@@ -4451,143 +4447,16 @@ void handleFsEvent(const FsEvent& event) {
 
 // ---------------------------------------------------------------- 分栏宽度
 
-std::string uiIniPath() {
-    // 回归测试可用环境变量指向临时文件，避免读写用户真实布局
-    return settingsPath("RSHELL_UI_CONFIG", ".rshell/ui.ini");
-}
+std::string uiIniPath() { return settingsPath("RSHELL_UI_CONFIG", ".rshell/ui.ini"); }
 
-// 解析窗口几何 "left,top,width,height"（位置物理像素，尺寸 96dpi 逻辑像素）
-bool parseWindowGeometry(const std::string& raw, SavedWindowPlacement& out) {
-    std::vector<std::string> parts;
-    std::size_t start = 0;
-    while (true) {
-        const std::size_t comma = raw.find(',', start);
-        parts.push_back(trim(raw.substr(start, comma == std::string::npos ? std::string::npos
-                                                                         : comma - start)));
-        if (comma == std::string::npos) break;
-        start = comma + 1;
-    }
-    if (parts.size() != 4) return false;
-    int values[4]{};
-    for (int i = 0; i < 4; ++i) {
-        if (parts[i].empty()) return false;
-        try {
-            std::size_t used = 0;
-            values[i] = std::stoi(parts[i], &used);
-            if (used != parts[i].size()) return false;
-        } catch (const std::exception&) {
-            return false;
-        }
-    }
-    if (values[2] <= 0 || values[3] <= 0) return false;
-    out.valid = true;
-    out.pos = POINT{values[0], values[1]};
-    out.size = SIZE{values[2], values[3]};
-    return true;
-}
-
-// 取显示器 DPI：Win8.1+ 才有 GetDpiForMonitor，旧系统退回系统 DPI
-UINT monitorDpi(HMONITOR monitor) {
-    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    static const GetDpiForMonitorFn getDpiForMonitor = [] {
-        const HMODULE shcore = LoadLibraryW(L"Shcore.dll");
-        return shcore ? reinterpret_cast<GetDpiForMonitorFn>(
-                            GetProcAddress(shcore, "GetDpiForMonitor"))
-                      : nullptr;
-    }();
-    UINT dpiX = 0, dpiY = 0;
-    // 0 = MDT_EFFECTIVE_DPI
-    if (getDpiForMonitor && SUCCEEDED(getDpiForMonitor(monitor, 0, &dpiX, &dpiY)) && dpiX > 0)
-        return dpiX;
-    return wincompat::systemDpi();
-}
-
-// 把保存的几何换算成物理矩形，并保证标题栏留在某块显示器的工作区内。
-// 返回 false 表示上次的位置已经不在任何屏幕上了（拔掉显示器、分辨率变小），
-// 调用方应回退到默认位置和尺寸。
-bool resolveWindowPlacement(const SavedWindowPlacement& saved, RECT& rect) {
-    if (!saved.valid || saved.size.cx <= 0 || saved.size.cy <= 0) return false;
-    // 先用保存的位置找显示器，再按这块显示器的当前 DPI 折算尺寸，
-    // 换过缩放比例后窗口的视觉大小仍然接近上次。
-    RECT probe{saved.pos.x, saved.pos.y, saved.pos.x + saved.size.cx,
-               saved.pos.y + saved.size.cy};
-    HMONITOR monitor = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info{};
-    info.cbSize = sizeof(info);
-    if (!monitor || !GetMonitorInfoW(monitor, &info)) return false;
-
-    const int dpi = static_cast<int>(monitorDpi(monitor));
-    int width = MulDiv(saved.size.cx, dpi, 96);
-    int height = MulDiv(saved.size.cy, dpi, 96);
-    if (width <= 0 || height <= 0) return false;
-    // 和 WM_GETMINMAXINFO 的最小尺寸保持一致，损坏/过小的旧值不会还原成没法操作的窗口
-    width = std::max(width, dp(760));
-    height = std::max(height, dp(460));
-
-    const RECT want{saved.pos.x, saved.pos.y, saved.pos.x + width, saved.pos.y + height};
-    RECT visible{};
-    if (!IntersectRect(&visible, &want, &info.rcWork)) return false;
-    // 只露出一条边不算恢复成功，至少能看到一小块标题栏
-    if (visible.right - visible.left < dp(80) || visible.bottom - visible.top < dp(40))
-        return false;
-
-    // 尺寸不超过工作区，位置往工作区内收，避免标题栏跑到屏幕外
-    const RECT& work = info.rcWork;
-    width = std::min(width, static_cast<int>(work.right - work.left));
-    height = std::min(height, static_cast<int>(work.bottom - work.top));
-    const int minVisibleX = std::min(dp(120), width);
-    const int minVisibleY = std::min(dp(40), height);
-    int lowLeft = static_cast<int>(work.left) - width + minVisibleX;
-    const int highLeft = static_cast<int>(work.right) - minVisibleX;
-    if (lowLeft > highLeft) lowLeft = highLeft;
-    const int left = std::clamp(static_cast<int>(saved.pos.x), lowLeft, highLeft);
-    const int lowTop = static_cast<int>(work.top);
-    const int highTop = std::max(lowTop, static_cast<int>(work.bottom) - minVisibleY);
-    const int top = std::clamp(static_cast<int>(saved.pos.y), lowTop, highTop);
-    rect = RECT{left, top, left + width, top + height};
-    return true;
-}
-
-// 启动建窗口前读一次：位置要在 CreateWindowExW 之前交给系统，
-// 窗口尺寸也要按保存的显示器 DPI 还原，不能等 WM_CREATE。
-void loadWindowPlacement() {
-    if (std::getenv("RSHELL_NO_UI_SAVE")) return;
-    const IniDoc doc = IniDoc::fromFile(uiIniPath());
-    for (const IniEntry& entry : doc.entries()) {
-        if (entry.key == "window") parseWindowGeometry(entry.value, g_app.windowPlacement);
-        else if (entry.key == "windowmax")
-            g_app.windowPlacement.maximized = parseBoolFlag(entry.value, false);
-    }
-}
-
-// 从当前窗口抓一份几何。最大化时 GetWindowPlacement 给出的还原矩形仍然有效，
-// 所以下次取消最大化能回到最大化之前的大小。
-void rememberWindowPlacement() {
-    if (!g_app.main || !IsWindow(g_app.main)) return;
-    WINDOWPLACEMENT placement{};
-    placement.length = sizeof(placement);
-    if (!GetWindowPlacement(g_app.main, &placement)) return;
-    RECT normal{};
-    // 普通窗口直接用屏幕坐标；最大化/最小化时当前矩形不是还原后的位置，
-    // 这时取 rcNormalPosition（取消最大化后回到这里）
-    if (IsZoomed(g_app.main) || IsIconic(g_app.main)) normal = placement.rcNormalPosition;
-    else GetWindowRect(g_app.main, &normal);
-    const int width = normal.right - normal.left;
-    const int height = normal.bottom - normal.top;
-    if (width <= 0 || height <= 0) return;
-    const int dpi = uiDpi() > 0 ? uiDpi() : 96;
-    g_app.windowPlacement.valid = true;
-    g_app.windowPlacement.pos = POINT{normal.left, normal.top};
-    g_app.windowPlacement.size = SIZE{MulDiv(width, 96, dpi), MulDiv(height, 96, dpi)};
-    // 最小化时 showCmd 是 SW_SHOWMINIMIZED，原本是否最大化看 WPF_RESTORETOMAXIMIZED
-    g_app.windowPlacement.maximized =
-        placement.showCmd == SW_SHOWMAXIMIZED || (placement.flags & WPF_RESTORETOMAXIMIZED) != 0;
-}
+// 回归测试用这两个环境变量隔开用户真实的配置：RSHELL_UI_CONFIG 把文件指到临时路径，
+// RSHELL_NO_UI_SAVE 干脆不写盘。读布局、写布局、读窗口几何都问这同一个地方。
+bool uiSaveDisabled() { return std::getenv("RSHELL_NO_UI_SAVE") != nullptr; }
 
 // 宽度按 96dpi 的逻辑像素存，换显示器/缩放比例后不会一下子撑爆
 void loadUiLayout() {
     // 回归测试里也不读用户真实布局，避免测试结果依赖本机状态
-    const bool ignoreFile = std::getenv("RSHELL_NO_UI_SAVE") != nullptr;
+    const bool ignoreFile = uiSaveDisabled();
     const IniDoc doc = IniDoc::fromFile(uiIniPath());
     if (doc.loaded() && !ignoreFile) {
         const double scale = uiDpi() > 0 ? uiDpi() / 96.0 : 1.0;
@@ -4651,8 +4520,9 @@ void loadUiLayout() {
 
 void saveUiLayout() {
     // 回归测试里不要改用户真实的布局文件
-    if (std::getenv("RSHELL_NO_UI_SAVE")) return;
-    rememberWindowPlacement();  // 窗口还活着时抓一次几何，退出前也能写到最新位置
+    if (uiSaveDisabled()) return;
+    // 窗口还活着时抓一次几何，退出前也能写到最新位置
+    placement::remember(g_app.main, g_app.windowPlacement);
     const double scale = uiDpi() > 0 ? 96.0 / uiDpi() : 1.0;
 
     IniWriter out;
@@ -4672,15 +4542,7 @@ void saveUiLayout() {
     out.flag("mcpcommand", g_app.mcpAllowCommand);
     if (!g_app.mcpToken.empty()) out.entry("mcptoken", g_app.mcpToken);
     if (!g_app.editorPath.empty()) out.entry("editor", toUtf8(g_app.editorPath));
-    // 位置为物理像素，尺寸为 96dpi 逻辑像素；读取时按目标显示器 DPI 折算
-    if (g_app.windowPlacement.valid) {
-        const auto& placement = g_app.windowPlacement;
-        out.entry("window", std::to_string(placement.pos.x) + "," +
-                                std::to_string(placement.pos.y) + "," +
-                                std::to_string(placement.size.cx) + "," +
-                                std::to_string(placement.size.cy));
-        out.flag("windowmax", placement.maximized);
-    }
+    placement::appendIni(g_app.windowPlacement, out);  // window / windowmax 那两行
     out.writeToFile(uiIniPath(), nullptr);
 }
 
@@ -7908,8 +7770,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_GETMINMAXINFO: {
             auto* info = reinterpret_cast<MINMAXINFO*>(lp);
-            info->ptMinTrackSize.x = dp(760);
-            info->ptMinTrackSize.y = dp(460);
+            info->ptMinTrackSize.x = placement::minTrackWidth();
+            info->ptMinTrackSize.y = placement::minTrackHeight();
 
             // 无边框窗口：最大化尺寸要按工作区 + 边框外扩算，
             // 否则 NCCALCSIZE 内缩后底部会空出一条桌面。
@@ -8620,18 +8482,20 @@ int runGui(HINSTANCE inst, int showCommand) {
 
     // 恢复上次关闭时的窗口几何：位置必须在这里交给 CreateWindowExW，
     // 放进 WM_CREATE 就晚了（窗口已经按默认位置创建出来）。
-    loadWindowPlacement();
+    placement::load(uiIniPath(), g_app.windowPlacement, uiSaveDisabled());
     RECT restoredRect{};
-    const bool restored = resolveWindowPlacement(g_app.windowPlacement, restoredRect);
+    const bool restored = placement::resolve(g_app.windowPlacement, restoredRect);
 
     // 初始尺寸随工作区收敛：小屏（1024x768）上 1120x720 会被系统夹住，
     // 客户区尺寸在启动时抖动还会让终端多做一次 resize。
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    const int initW = std::min(dp(1120), std::max(dp(760), static_cast<int>(work.right - work.left) -
-                                                             dp(40)));
-    const int initH = std::min(dp(720), std::max(dp(460), static_cast<int>(work.bottom - work.top) -
-                                                            dp(40)));
+    const int initW = std::min(placement::defaultWidth(),
+                             std::max(placement::minTrackWidth(),
+                                      static_cast<int>(work.right - work.left) - dp(40)));
+    const int initH = std::min(placement::defaultHeight(),
+                             std::max(placement::minTrackHeight(),
+                                      static_cast<int>(work.bottom - work.top) - dp(40)));
     const int windowX = restored ? restoredRect.left : CW_USEDEFAULT;
     const int windowY = restored ? restoredRect.top : CW_USEDEFAULT;
     const int windowW = restored ? restoredRect.right - restoredRect.left : initW;

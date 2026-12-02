@@ -67,6 +67,7 @@
 #include "ui_prompt.h"
 #include "ui_secrets.h"
 #include "ui_sessions.h"
+#include "ui_vault.h"
 #include "ui_theme.h"
 #include "ui_animation.h"
 #include "util.h"
@@ -96,7 +97,6 @@ enum : UINT {
     WM_FS_EVENT = WM_APP + 5,     // lParam = FsEvent*（UI 线程负责释放）
     WM_FS_STATS = WM_APP + 6,     // lParam = RemoteStats*（UI 线程负责释放）
     WM_ASK_HOSTKEY = WM_APP + 7,  // lParam = HostKeyRequest*（工作线程同步等待）
-    WM_VAULT_TPM_DONE = WM_APP + 8,  // lParam = std::shared_ptr<TpmAttempt>*（UI 线程释放）
     WM_UPDATE_AVAILABLE = WM_APP + 9,  // lParam = ReleaseInfo*（UI 线程释放）
     WM_UPDATE_DOWNLOADED = WM_APP + 10, // lParam = UpdateDownload*
     WM_FS_CONFLICT = WM_APP + 11,
@@ -652,12 +652,6 @@ void syncDownloadLayout();
 // 口令只有一处持久化位置：密码保险库（vault.dat）。
 // 「存到哪里、这次会不会存、勾选框怎么写」的判定和文案在 ui_secrets.{h,cpp}：
 // 那一层只认 Vault 的解锁状态和文件在不在，vault 由这里交进去（secrets::xxx(g_app.vault)）。
-
-// 后面几个函数会用到：有 vault.dat 时弹出解锁对话框，成功返回 true。
-bool ensureVaultUnlocked();
-
-// 主菜单的保险库入口：没有文件就新建，有文件且锁定就解锁，已解锁则锁定。
-void vaultCommand();
 
 void setStatus(const std::wstring& text, bool error = false, ULONGLONG durationMs = 4000) {
     if (foregroundSession()) hideStatusHint();
@@ -2603,7 +2597,7 @@ sessions::Host sessionManagerHost() {
     host.store = &g_app.store;
     host.vault = &g_app.vault;
     host.currentSession = &g_app.currentSession;
-    host.unlockVault = []() { return ensureVaultUnlocked(); };
+    host.unlockVault = []() { return vaultui::unlock(); };  // ui_vault.h
     host.status = [](const std::wstring& text) { setStatus(text); };
     host.changed = []() { updateButtons(); };
     host.renamed = [](const std::string& from, const std::string& to) {
@@ -2661,7 +2655,7 @@ bool loadStoredCredential(const std::string& entry, const std::string& sessionNa
 // 只是不落盘。
 bool vaultReadyForSave(const char* what) {
     if (g_app.vault.unlocked()) return true;
-    vaultCommand();
+    vaultui::command();
     if (g_app.vault.unlocked()) return true;
     setStatus(std::wstring(L"密码保险库未解锁，本次不会保存") + toWide(what));
     return false;
@@ -2774,384 +2768,11 @@ bool promptKeyPassphrase(const std::wstring& title, std::wstring& passphrase,
 
 // ---------------------------------------------------------------- 密码保险库
 //
-// 主密码保险库的「新建 / 解锁」都在这个对话框里完成：
-//   - 口令校验就地做：错了只在框里给出原因并选中原来的输入，不关窗口；
-//   - 口令只活到 Vault::create()/open() 返回：控件销毁前清空，Vault 自己
-//     用 DPAPI 密文 + VirtualLock 保管 DEK；
-//   - 解锁模式在「文件里有 TPM slot 且本机 TPM 可用」时默认先自动试 TPM：
-//     TPM 在后台线程里解锁，期间点「取消」就改用主密码；失败也直接落回主密码输入；
-//     输入框旁边保留一个「用 TPM 解锁」按钮，失败后可以重试；
-//   - 新建时可以顺带启用 TPM：enableTpm 要在 TPM 里生成 RSA 密钥（首次约 3 秒），
-//     所以先把界面刷成「正在…」，否则用户会以为点了没反应。
-
-enum class VaultPromptMode { Create, Unlock };
-
-struct VaultPromptState {
-    VaultPromptMode mode = VaultPromptMode::Unlock;
-    HWND dlg = nullptr;
-    HWND password = nullptr;
-    HWND confirm = nullptr;    // 仅新建
-    HWND tpm = nullptr;        // 仅新建：启用 TPM 的勾选框（本机没 TPM 就不建）
-    HWND tpmButton = nullptr;  // 仅解锁：用 TPM 解锁
-    bool tpmAvailable = false;
-    bool hasTpmSlot = false;
-    bool tpmChecked = false;
-    bool busy = false;
-    bool ok = false;
-    bool viaTpm = false;
-    bool tpmEnableFailed = false;  // 新建成功但 TPM 没启用：关掉窗口后再提示
-    std::string tpmEnableError;
-    std::wstring note;  // 框内一行提示（进度 / 错误）
-    bool noteIsError = false;
-};
-
-VaultPromptState g_vaultPrompt;
-
-// TPM 解锁是同步的 BCrypt/NCrypt 调用（实测 0.4~0.8 秒），放到工作线程里跑，
-// 这样进度框还能响应「改用主密码」。取消后结果直接丢弃（Vault 析构时清密钥）。
-struct TpmAttempt {
-    std::atomic<bool> cancelled{false};
-    std::atomic<bool> ready{false};  // 结果字段写入完成后置位（release/acquire）
-    bool ok = false;
-    std::string error;
-    Vault vault;
-};
-std::shared_ptr<TpmAttempt> g_tpmAttempt;
-
-constexpr UINT WM_VAULT_TPM_START = WM_APP + 20;  // 对话框内部：WM_CREATE 之后开始尝试
-
-constexpr int ID_VAULT_TPM = 301;
-constexpr int ID_VAULT_TPM_UNLOCK = 302;
-constexpr int kVaultDlgW = 460;
-
-// 新建要多一个确认框和勾选框，窗口比解锁高
-int vaultDialogHeight(VaultPromptMode mode) {
-    return mode == VaultPromptMode::Create ? dp(302) : dp(252);
-}
-
-void vaultPromptSetNote(HWND hwnd, const std::wstring& text, bool isError) {
-    g_vaultPrompt.note = text;
-    g_vaultPrompt.noteIsError = isError;
-    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
-}
-
-// 慢操作（PBKDF2 0.1 秒 / TPM 0.4~3 秒）期间禁用控件，并立刻把「正在…」画出来
-void vaultPromptSetBusy(HWND hwnd, bool busy, const std::wstring& note) {
-    g_vaultPrompt.busy = busy;
-    for (HWND control : {g_vaultPrompt.password, g_vaultPrompt.confirm, g_vaultPrompt.tpm,
-                         g_vaultPrompt.tpmButton}) {
-        if (control && IsWindow(control)) EnableWindow(control, busy ? FALSE : TRUE);
-    }
-    if (hwnd) {
-        g_vaultPrompt.note = note;
-        g_vaultPrompt.noteIsError = false;
-        // 后面是同步的耗时调用：不强制重绘的话，提示要等操作结束才出现
-        InvalidateRect(hwnd, nullptr, TRUE);
-        if (busy) UpdateWindow(hwnd);
-    }
-}
-
-// 取消正在跑的 TPM 尝试：结果之后才回来也没关系，工作线程会看到 cancelled
-// 并把 Vault 直接丢弃（析构时清 DEK / 条目）。
-void vaultPromptCancelPendingTpm() {
-    if (!g_tpmAttempt) return;
-    g_tpmAttempt->cancelled.store(true);
-    g_tpmAttempt.reset();
-}
-
-// 默认入口：有 TPM slot 且本机 TPM 可用时自动尝试。放到工作线程里跑，
-// 对话框在这 0.4~0.8 秒内仍能响应「取消（改用主密码）」。
-void vaultPromptStartTpm(HWND hwnd) {
-    if (g_vaultPrompt.busy || g_tpmAttempt) return;
-    if (!g_vaultPrompt.hasTpmSlot || !g_vaultPrompt.tpmAvailable) return;
-
-    auto attempt = std::make_shared<TpmAttempt>();
-    g_tpmAttempt = attempt;
-    vaultPromptSetBusy(hwnd, true, L"正在用 TPM 解锁…（点「取消」改用主密码）");
-
-    const std::wstring path = Vault::defaultPath();
-    std::thread([attempt, path]() {
-        Vault opened;
-        std::string error;
-        const bool ok = Vault::openWithTpm(path, opened, &error);
-        attempt->ok = ok;
-        attempt->error = error;
-        attempt->vault = std::move(opened);
-        attempt->ready.store(true, std::memory_order_release);
-        postPayload(g_app.main, WM_VAULT_TPM_DONE, 0, new std::shared_ptr<TpmAttempt>(attempt));
-    }).detach();
-}
-
-// TPM 试过但用户不想等（或失败了）之后回到主密码输入。
-void vaultPromptSwitchToPassword(HWND hwnd) {
-    vaultPromptCancelPendingTpm();
-    vaultPromptSetBusy(hwnd, false, L"");
-    vaultPromptSetNote(hwnd, L"请输入主密码解锁", false);
-    if (g_vaultPrompt.password) {
-        SetFocus(g_vaultPrompt.password);
-        SendMessageW(g_vaultPrompt.password, EM_SETSEL, 0, -1);
-    }
-}
-
-// 关窗之前先把控件里的明文清掉（EDIT 内部缓冲由系统管理，清不彻底，
-// 但至少不再能被 WM_GETTEXT / UI Automation 取到）
-void vaultPromptClose(HWND hwnd) {
-    vaultPromptCancelPendingTpm();
-    if (g_vaultPrompt.password) SetWindowTextW(g_vaultPrompt.password, L"");
-    if (g_vaultPrompt.confirm) SetWindowTextW(g_vaultPrompt.confirm, L"");
-    DestroyWindow(hwnd);
-}
-
-void vaultPromptSubmit(HWND hwnd) {
-    if (g_vaultPrompt.busy) return;
-    const bool creating = g_vaultPrompt.mode == VaultPromptMode::Create;
-
-    std::wstring password = textOf(g_vaultPrompt.password);
-    if (password.empty()) {
-        vaultPromptSetNote(hwnd, L"主密码不能为空", true);
-        SetFocus(g_vaultPrompt.password);
-        return;
-    }
-
-    if (creating) {
-        std::wstring confirm = textOf(g_vaultPrompt.confirm);
-        // 第一次回车：主密码填了、确认框还空着，就把焦点挪过去（不算提交）
-        if (confirm.empty()) {
-            wipeWideString(password);
-            SetFocus(g_vaultPrompt.confirm);
-            return;
-        }
-        if (confirm != password) {
-            wipeWideString(confirm);
-            wipeWideString(password);
-            SetWindowTextW(g_vaultPrompt.confirm, L"");
-            vaultPromptSetNote(hwnd, L"两次输入的主密码不一致", true);
-            SetFocus(g_vaultPrompt.confirm);
-            return;
-        }
-        wipeWideString(confirm);
-        // 界面上的下限；Vault::create 本身只拒绝空口令
-        if (password.size() < 8) {
-            wipeWideString(password);
-            vaultPromptSetNote(hwnd, L"主密码至少 8 个字符（建议 12 个以上）", true);
-            SetFocus(g_vaultPrompt.password);
-            SendMessageW(g_vaultPrompt.password, EM_SETSEL, 0, -1);
-            return;
-        }
-    }
-
-    vaultPromptSetBusy(hwnd, true, creating ? L"正在创建保险库…" : L"正在用主密码解锁…");
-    const std::wstring path = Vault::defaultPath();
-    std::string error;
-    Vault opened;
-    const bool success =
-        creating ? Vault::create(path, password, opened, kVaultDefaultIterations, &error)
-                 : Vault::open(path, password, opened, &error);
-    wipeWideString(password);  // 已交给 Vault，本地这份明文不再需要
-
-    if (!success) {
-        vaultPromptSetBusy(hwnd, false, L"");
-        vaultPromptSetNote(hwnd, toWide(error.empty() ? "无法打开保险库" : error), true);
-        SetFocus(g_vaultPrompt.password);
-        SendMessageW(g_vaultPrompt.password, EM_SETSEL, 0, -1);
-        return;
-    }
-
-    // 勾了「同时启用 TPM」：失败不影响保险库本身，记下来关窗后提示
-    if (creating && g_vaultPrompt.tpmChecked) {
-        vaultPromptSetBusy(hwnd, true, L"正在让 TPM 生成密钥（首次约 3 秒）…");
-        std::string tpmError;
-        if (!opened.enableTpm(&tpmError)) {
-            g_vaultPrompt.tpmEnableFailed = true;
-            g_vaultPrompt.tpmEnableError = tpmError;
-        }
-    }
-
-    g_app.vault = std::move(opened);
-    g_vaultPrompt.ok = true;
-    vaultPromptClose(hwnd);
-}
-
-LRESULT CALLBACK vaultDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    LRESULT colorResult = 0;
-    if (dlg::handleDialogColor(msg, reinterpret_cast<HDC>(wp), reinterpret_cast<HWND>(lp),
-                               colorResult))
-        return colorResult;
-
-    const bool creating = g_vaultPrompt.mode == VaultPromptMode::Create;
-    switch (msg) {
-        case WM_CREATE: {
-            if (creating) {
-                g_vaultPrompt.password =
-                    addEdit(hwnd, 201, L"", dp(96), dp(76), dp(340), dp(30), ES_PASSWORD);
-                g_vaultPrompt.confirm =
-                    addEdit(hwnd, 202, L"", dp(96), dp(120), dp(340), dp(30), ES_PASSWORD);
-                if (g_vaultPrompt.tpmAvailable) {
-                    g_vaultPrompt.tpm = addCheckbox(
-                        hwnd, ID_VAULT_TPM, L"同时启用 TPM 解锁（本机 TPM 保护，免输主密码）",
-                        dp(24), dp(158), dp(412), dp(26));
-                }
-                addButton(hwnd, IDCANCEL, L"取消", dp(276), dp(252), dp(76), dp(32));
-                addButton(hwnd, IDOK, L"创建", dp(360), dp(252), dp(76), dp(32), true);
-            } else {
-                g_vaultPrompt.password =
-                    addEdit(hwnd, 201, L"", dp(96), dp(84), dp(340), dp(30), ES_PASSWORD);
-                addButton(hwnd, IDCANCEL, L"取消", dp(276), dp(192), dp(76), dp(32));
-                addButton(hwnd, IDOK, L"解锁", dp(360), dp(192), dp(76), dp(32), true);
-                if (g_vaultPrompt.hasTpmSlot && g_vaultPrompt.tpmAvailable) {
-                    g_vaultPrompt.tpmButton = addButton(hwnd, ID_VAULT_TPM_UNLOCK, L"用 TPM 解锁",
-                                                        dp(24), dp(192), dp(132), dp(32));
-                    // 默认先试 TPM；对话框画出来之后立刻开始，不阻塞创建流程
-                    PostMessageW(hwnd, WM_VAULT_TPM_START, 0, 0);
-                }
-            }
-            SetFocus(g_vaultPrompt.password);
-            return 0;
-        }
-        case WM_PAINT: {
-            const std::wstring subtitle =
-                creating ? L"这条主密码是唯一入口，忘记后无法找回"
-                         : L"口令只用于本次解锁；随时可以在主菜单里锁定";
-            paintDialog(hwnd, L"密码保险库", subtitle, [&](HDC dc) {
-                const int labelTop = creating ? dp(76) : dp(84);
-                drawText(dc, L"主密码", RECT{dp(24), labelTop, dp(92), labelTop + dp(30)},
-                         ui::textDim, g_app.uiFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                paintEditFrame(dc, hwnd, g_vaultPrompt.password);
-                if (creating) {
-                    drawText(dc, L"再次输入", RECT{dp(24), dp(120), dp(92), dp(150)}, ui::textDim,
-                             g_app.uiFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                    paintEditFrame(dc, hwnd, g_vaultPrompt.confirm);
-                    if (!g_vaultPrompt.tpmAvailable) {
-                        drawText(dc, L"本机没有可用的 TPM，只能用主密码解锁",
-                                 RECT{dp(24), dp(158), dp(436), dp(184)}, ui::textFaint,
-                                 g_app.tinyFont,
-                                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                    }
-                }
-                if (!g_vaultPrompt.note.empty()) {
-                    const int noteTop = creating ? dp(190) : dp(124);
-                    drawText(dc, g_vaultPrompt.note,
-                             RECT{dp(24), noteTop, dp(436), noteTop + dp(58)},
-                             g_vaultPrompt.noteIsError ? ui::danger : ui::textDim, g_app.tinyFont,
-                             DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-                }
-            });
-            return 0;
-        }
-        case WM_VAULT_TPM_START:
-            vaultPromptStartTpm(hwnd);
-            return 0;
-        case WM_DRAWITEM: {
-            const DRAWITEMSTRUCT& dis = *reinterpret_cast<DRAWITEMSTRUCT*>(lp);
-            if (g_vaultPrompt.tpm && dis.hwndItem == g_vaultPrompt.tpm) {
-                paintCheckbox(dis.hDC, dis.rcItem,
-                              L"同时启用 TPM 解锁（本机 TPM 保护，免输主密码）",
-                              g_vaultPrompt.tpmChecked, (dis.itemState & ODS_SELECTED) != 0);
-                return TRUE;
-            }
-            dlg::handleDrawItem(hwnd, dis);
-            return TRUE;
-        }
-        case WM_MOUSEMOVE:
-            dlg::trackCloseHover(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-            return 0;
-        case WM_LBUTTONDOWN:
-            // 点在圆角外框的留白里也要能聚焦输入框
-            focusEditAt(hwnd, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
-            return 0;
-        case WM_COMMAND: {
-            const int id = LOWORD(wp);
-            if (id == ID_VAULT_TPM) {
-                g_vaultPrompt.tpmChecked = !g_vaultPrompt.tpmChecked;
-                InvalidateRect(g_vaultPrompt.tpm, nullptr, FALSE);
-                return 0;
-            }
-            if (id == ID_VAULT_TPM_UNLOCK) {
-                vaultPromptStartTpm(hwnd);
-                return 0;
-            }
-            if (id == IDOK) {
-                vaultPromptSubmit(hwnd);
-                return 0;
-            }
-            if (id == IDCANCEL) {
-                // TPM 正在后台尝试时，「取消」不是关闭窗口，而是改用主密码
-                if (g_tpmAttempt) {
-                    vaultPromptSwitchToPassword(hwnd);
-                } else {
-                    vaultPromptClose(hwnd);
-                }
-                return 0;
-            }
-            return 0;
-        }
-        case WM_NCHITTEST: return dlg::hitTestDialog(hwnd, lp);
-        case WM_CLOSE:
-            // 正在算 PBKDF2 / 等 TPM 时不让关：这时口令已经交出去，关掉也没意义
-            if (!g_vaultPrompt.busy) vaultPromptClose(hwnd);
-            return 0;
-        case WM_DESTROY:
-            g_vaultPrompt.dlg = nullptr;
-            g_vaultPrompt.password = nullptr;
-            g_vaultPrompt.confirm = nullptr;
-            g_vaultPrompt.tpm = nullptr;
-            g_vaultPrompt.tpmButton = nullptr;
-            return 0;
-        default:
-            break;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-struct VaultPromptResult {
-    bool ok = false;
-    bool created = false;
-    bool viaTpm = false;
-};
-
-// 弹「新建 / 解锁」对话框；成功时 g_app.vault 已解锁。
-VaultPromptResult promptVault(VaultPromptMode mode) {
-    static bool registered = false;
-    if (!registered) {
-        registerWindowClass(vaultDialogProc, L"RshellVaultDialog", CS_DROPSHADOW);
-        registered = true;
-    }
-
-    const std::wstring path = Vault::defaultPath();
-    vaultPromptCancelPendingTpm();  // 上一次尝试如果还没结束，结果作废
-    g_vaultPrompt = VaultPromptState();
-    g_vaultPrompt.mode = mode;
-    // 两个探测都只读文件头 / 查一次 provider，几十微秒，不会拖慢弹窗
-    g_vaultPrompt.tpmAvailable = Vault::tpmAvailable();
-    g_vaultPrompt.hasTpmSlot = mode == VaultPromptMode::Unlock && Vault::tpmSlotPresent(path);
-    if (g_vaultPrompt.hasTpmSlot && !g_vaultPrompt.tpmAvailable) {
-        // 换了机器 / TPM 被清掉：直接说明为什么没走默认的 TPM 路径
-        g_vaultPrompt.note = L"本机 TPM 不可用，请输入主密码";
-    }
-
-    const std::wstring title =
-        mode == VaultPromptMode::Create ? L"新建密码保险库" : L"解锁密码保险库";
-    HWND dlg = dlg::createDialogWindow(L"RshellVaultDialog", title, dp(kVaultDlgW),
-                                       vaultDialogHeight(mode));
-    if (!dlg) return VaultPromptResult{};
-    g_vaultPrompt.dlg = dlg;
-    runModalLoop(dlg);
-
-    VaultPromptResult result;
-    result.ok = g_vaultPrompt.ok;
-    result.created = g_vaultPrompt.ok && mode == VaultPromptMode::Create;
-    result.viaTpm = g_vaultPrompt.viaTpm;
-
-    // 保险库已经建好，只是 TPM 那一步失败：单独提示，别让用户以为整个创建失败
-    if (result.ok && g_vaultPrompt.tpmEnableFailed) {
-        messageWarn(L"TPM 解锁没有启用",
-                    L"保险库已经创建，可以正常用主密码解锁；但这次没能启用 TPM 解锁：\n\n" +
-                        toWide(g_vaultPrompt.tpmEnableError) +
-                        L"\n\nTPM 只是免输主密码的快捷方式，主密码始终可用。");
-    }
-    g_vaultPrompt = VaultPromptState();
-    return result;
-}
+// 「新建 / 解锁」对话框、TPM 的后台尝试、解锁后的孤儿条目清理、菜单里那一条命令，
+// 全在 ui_vault.{h,cpp}：那两层只认交进去的 Host（见下面的 vaultHost()）。
+//
+// TPM 的结果现在也只交给对话框自己（ui_vault.cpp 里的 kTpmDone）：主窗口不再代收
+// 这类消息，也就不认 TpmAttempt 这种属于保险库对话框内部的东西。
 
 // 连接按钮 / 菜单里的「连接」：已连接时断开，否则打开会话管理窗口
 void onConnectCommand() {
@@ -6725,94 +6346,18 @@ void activateTitleButton(HWND hwnd, int index) {
 
 // ---------------------------------------------------------------- 保险库入口
 //
-// 口令只存密码保险库（vault.dat），不再回退到 Windows 凭据管理器。
-// 一个菜单项按状态变三种行为：没有文件 -> 新建，有文件且锁定 -> 解锁，
-// 已解锁 -> 立刻锁定（DEK 从内存里抹掉，下次用还得重新输入主密码）。
-//
-// 解锁成功之后把 credential_store 的后端换成保险库（setCredentialVault）；
-// 锁定/退出时断开。解锁时顺手清理孤儿条目（会话已删/取消记住密码的）。
+// 窗口和判定都在 ui_vault.{h,cpp}。这里只交它够不到的那几样：保险库本体和会话清单
+// 都住在 g_app 里，状态栏怎么写、主窗口要不要重画也只有这里能办。
 
-// 清理保险库里没有归属的条目：锁定期间删掉的会话、或取消了「记住密码」的会话，
-// 其条目只能等解锁后才有机会删（锁定时拿不到条目表）。返回删除条数。
-int pruneVaultOrphans() {
-    int removed = 0;
-    const std::string prefix = "rshell/";
-    const std::string keySuffix = "/key-passphrase";
-    for (const std::string& entry : g_app.vault.names()) {
-        if (entry.rfind(prefix, 0) != 0) continue;
-        std::string name = entry.substr(prefix.size());
-        const bool keyEntry =
-            name.size() > keySuffix.size() &&
-            name.compare(name.size() - keySuffix.size(), keySuffix.size(),
-                         keySuffix) == 0;
-        if (keyEntry) name.resize(name.size() - keySuffix.size());
-        const Session* owner = g_app.store.find(name);
-        if (owner && (keyEntry ? owner->saveKeyPassphrase : owner->savePassword))
-            continue;
-        g_app.vault.remove(entry);
-        ++removed;
-    }
-    if (removed == 0) return 0;
-    std::string error;
-    if (!g_app.vault.save(&error)) {
-        guiLog("清理密码保险库里的孤儿条目失败：" + error);
-        return 0;
-    }
-    guiLog("已清理 " + std::to_string(removed) + " 条密码保险库孤儿条目");
-    return removed;
-}
-
-// 已解锁 -> true；有 vault.dat -> 弹解锁框；没有文件 -> false。
-bool ensureVaultUnlocked() {
-    if (g_app.vault.unlocked()) return true;
-    if (!secrets::filePresent()) return false;
-    const VaultPromptResult result = promptVault(VaultPromptMode::Unlock);
-    if (!result.ok) return false;
-    setCredentialVault(&g_app.vault);
-    pruneVaultOrphans();
-    guiLog(result.viaTpm ? "密码保险库已用 TPM 解锁" : "密码保险库已解锁");
-    InvalidateRect(g_app.main, nullptr, FALSE);
-    return true;
-}
-
-std::wstring vaultMenuLabel() {
-    if (g_app.vault.unlocked()) return L"锁定密码保险库";
-    return secrets::filePresent() ? L"解锁密码保险库…" : L"新建密码保险库…";
-}
-
-void vaultCommand() {
-    if (g_app.vault.unlocked()) {
-        // 先断开后端再抹 DEK，避免这中间有代码又走一遍保险库
-        setCredentialVault(nullptr);
-        g_app.vault.lock();
-        guiLog("密码保险库已锁定");
-        setStatus(L"密码保险库已锁定，解锁后才能使用已保存的密码");
-        InvalidateRect(g_app.main, nullptr, FALSE);  // 状态栏的解锁标记要撤掉
-        return;
-    }
-
-    const VaultPromptMode mode =
-        secrets::filePresent() ? VaultPromptMode::Unlock : VaultPromptMode::Create;
-    const VaultPromptResult result = promptVault(mode);
-    if (!result.ok) return;
-
-    // 从这里开始，保存/读取口令都由保险库承担
-    setCredentialVault(&g_app.vault);
-    const int pruned = pruneVaultOrphans();
-
-    const std::wstring count = std::to_wstring(g_app.vault.names().size());
-    const std::wstring cleanup =
-        pruned > 0 ? L"，已清理 " + std::to_wstring(pruned) + L" 条孤儿条目" : L"";
-    if (result.created) {
-        guiLog("已创建密码保险库");
-        setStatus(L"已创建密码保险库（" + count + L" 条）" +
-                  (g_app.vault.hasTpmSlot() ? L"，可用 TPM 解锁" : L""));
-    } else {
-        guiLog(result.viaTpm ? "密码保险库已用 TPM 解锁" : "密码保险库已解锁");
-        setStatus(L"密码保险库已解锁（" + count + L" 条）" + (result.viaTpm ? L" · TPM" : L"") +
-                  cleanup);
-    }
-    InvalidateRect(g_app.main, nullptr, FALSE);
+vaultui::Host vaultHost() {
+    vaultui::Host host;
+    host.vault = &g_app.vault;
+    host.store = &g_app.store;
+    host.status = [](const std::wstring& text) { setStatus(text); };
+    host.redrawn = []() {
+        if (g_app.main) InvalidateRect(g_app.main, nullptr, FALSE);
+    };
+    return host;
 }
 
 // ☰ 主菜单的内容：顶层只放分组，具体命令收进二级菜单。
@@ -6855,7 +6400,7 @@ std::vector<popup::Item> buildMainMenu() {
     session.push_back(leaf(IDM_EDIT, L"编辑当前会话…", L"", !busy));
     session.push_back(leaf(IDM_DELETE, L"删除当前会话…", L"", !busy));
     session.push_back(sep());
-    session.push_back(leaf(IDM_VAULT, vaultMenuLabel().c_str()));
+    session.push_back(leaf(IDM_VAULT, vaultui::menuLabel().c_str()));
 
     // ---- 标签
     std::vector<popup::Item> tabs;
@@ -7650,7 +7195,7 @@ ai::AiTab* ensureAiPanel() {
     context.activeHostId = []() { return g_app.tabId; };
     context.activeHostId = []() { return g_app.tabId; };
     context.vault = &g_app.vault;
-    context.ensureVaultUnlocked = []() { return ensureVaultUnlocked(); };
+    context.ensureVaultUnlocked = []() { return vaultui::unlock(); };  // ui_vault.h
     context.vaultPresent = []() { return secrets::filePresent(); };
     context.uiFont = g_app.uiFont;
     context.boldFont = g_app.uiFontBold;
@@ -8429,7 +7974,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     deleteSessionCommand();
                     return 0;
                 case IDM_VAULT:
-                    vaultCommand();
+                    vaultui::command();
                     return 0;
                 case ID_BTN_ACTION:
                 case IDM_CONNECT:
@@ -8743,37 +8288,6 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             layoutMain(hwnd);
             updateButtons();
-            return 0;
-        }
-        case WM_VAULT_TPM_DONE: {
-            std::unique_ptr<std::shared_ptr<TpmAttempt>> payload(
-                reinterpret_cast<std::shared_ptr<TpmAttempt>*>(lp));
-            if (!payload || !*payload) return 0;
-            const std::shared_ptr<TpmAttempt> attempt = *payload;
-            // 用户已经点了「改用主密码」：这次结果直接丢掉（Vault 析构会清密钥）
-            if (attempt->cancelled.load(std::memory_order_acquire)) return 0;
-            // 与工作线程的 ready.store(release) 配对：之后读 ok/error/vault 才安全
-            (void)attempt->ready.load(std::memory_order_acquire);
-
-            if (attempt->ok) {
-                g_app.vault = std::move(attempt->vault);
-                g_vaultPrompt.ok = true;
-                g_vaultPrompt.viaTpm = true;
-                g_vaultPrompt.busy = false;
-                if (g_vaultPrompt.dlg) vaultPromptClose(g_vaultPrompt.dlg);
-            } else if (g_vaultPrompt.dlg) {
-                // TPM 不可用/密钥失效：留在同一个对话框里，直接输入主密码
-                vaultPromptSetBusy(g_vaultPrompt.dlg, false, L"");
-                std::wstring note =
-                    toWide(attempt->error.empty() ? "TPM 解锁失败" : attempt->error);
-                note += L"；请输入主密码";
-                vaultPromptSetNote(g_vaultPrompt.dlg, note, true);
-                if (g_vaultPrompt.password) {
-                    SetFocus(g_vaultPrompt.password);
-                    SendMessageW(g_vaultPrompt.password, EM_SETSEL, 0, -1);
-                }
-            }
-            if (g_tpmAttempt == attempt) g_tpmAttempt.reset();
             return 0;
         }
         case WM_FS_CONFLICT: {
@@ -9127,6 +8641,10 @@ int runGui(HINSTANCE inst, int showCommand) {
                                   windowY, windowW, windowH, nullptr, nullptr, inst, nullptr);
     if (!window) return 1;
     applyDarkFrame(window);
+
+    // 保险库那一层（ui_vault.h）在这里交一次宿主：它要指到的东西都活到进程结束
+    // （g_app 里的保险库和会话清单、状态栏、主窗口重画），之后各处直接调 vaultui::xxx()。
+    vaultui::configure(vaultHost());
 
     // 上次是最大化就还原最大化；启动参数明确要求最小化时仍然尊重启动参数
     if (restored && g_app.windowPlacement.maximized && showCommand != SW_SHOWMINIMIZED &&

@@ -2575,6 +2575,119 @@ void secretSyncRegression() {
     DeleteFileW(path.c_str());
 }
 
+// 保险库那一层（ui_vault.h）的两条接线。
+//
+// 1) 菜单文字现在由 vaultui::menuLabel() 给出，它只看宿主交进来的那份保险库。宿主没交或
+//    交错地方时它会退化成兜底文案 —— 这里认出真文案，等于验了 configure(vaultHost())。
+// 2) TPM 解锁的结果现在由工作线程直接发回保险库对话框自己，不再经主窗口代收。这个前提
+//    属于 ui_dialog.h 的模态循环：用一个自己的窗口把它单独验出来，省得它只在有真 TPM 的
+//    机器上才暴露走不通。
+namespace {
+
+struct WorkerPost {
+    bool arrived = false;
+    std::uint64_t seq = 0;
+};
+WorkerPost g_workerPost;
+constexpr UINT kWorkerPostMsg = WM_APP + 30;
+
+LRESULT CALLBACK workerPostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case kWorkerPostMsg:
+            g_workerPost.arrived = true;
+            g_workerPost.seq = static_cast<std::uint64_t>(wp);
+            DestroyWindow(hwnd);  // 和保险库解锁成功时一样：自己关窗，结束模态循环
+            return 0;
+        case WM_TIMER:
+            // 消息万一没能送进来也要让回归测试失败，而不是把探针挂在这里
+            KillTimer(hwnd, 1);
+            DestroyWindow(hwnd);
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
+void vaultUiRegression() {
+    const std::wstring label = vaultui::menuLabel();
+    check(label == L"解锁密码保险库…" || label == L"新建密码保险库…",
+          "菜单那一条跟着锁着的保险库走（宿主确实交到了 vaultui）");
+
+    registerClass(L"VaultModalPostProbe", workerPostProc);
+    HWND dialog = CreateWindowExW(0, L"VaultModalPostProbe", L"", WS_POPUP, 0, 0, 160, 90, nullptr,
+                                  nullptr, g_app.inst, nullptr);
+    check(dialog != nullptr, "create a hidden window for the modal-loop check");
+    SetTimer(dialog, 1, 2000, nullptr);
+    std::thread([dialog]() {
+        Sleep(60);  // 先让模态循环跑起来，再投消息
+        PostMessageW(dialog, kWorkerPostMsg, 7, 0);
+    }).detach();
+    dlg::runModalLoop(dialog);
+    check(g_workerPost.arrived, "工作线程的消息能送到对话框自己的窗口过程");
+    check(g_workerPost.seq == 7, "完成消息带着它自己的那次尝试编号");
+}
+
+// 保险库对话框的口令校验都在窗口过程里（ui_vault.cpp），不跑模态循环也能验。
+// 挑的都是走不到 Vault::create() 的输入：主密码太短、两次不一致、确认框空着 ——
+// 所以这几条不会往 ~/.rshell/vault.dat 写任何东西。
+void vaultDialogRegression() {
+    registerClass(L"VaultDialogProbe", vaultui::windowProc);
+    auto openCreate = []() {
+        vaultui::g_state = vaultui::State();
+        vaultui::g_state.mode = vaultui::Mode::Create;
+        vaultui::g_state.tpmAvailable = false;  // 本机有没有 TPM 不该影响这几条校验
+        return CreateWindowW(L"VaultDialogProbe", L"", WS_POPUP, 0, 0, vaultui::dialogWidth(),
+                             vaultui::dialogHeight(vaultui::Mode::Create), nullptr, nullptr,
+                             g_app.inst, nullptr);
+    };
+    {
+        HWND dialog = openCreate();
+        check(dialog != nullptr, "create a hidden vault dialog for the password rules");
+        check(vaultui::g_state.password && vaultui::g_state.confirm,
+              "新建模式有「主密码」和「再次输入」两个框");
+        SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDOK, 0), 0);  // 两个框都空着
+        check(IsWindow(dialog), "空主密码不关窗口");
+        check(vaultui::g_state.note == L"主密码不能为空", "空主密码只在框里给出原因");
+        check(!vaultui::g_state.ok, "空主密码没被算成解锁成功");
+        DestroyWindow(dialog);
+    }
+    {
+        HWND dialog = openCreate();
+        SetWindowTextW(vaultui::g_state.password, L"abcdefghij");
+        SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDOK, 0), 0);  // 确认框还空着
+        check(IsWindow(dialog) && vaultui::g_state.note.empty(), "确认框空着时不提交也不报错");
+        check(GetFocus() == vaultui::g_state.confirm, "第一次回车只把焦点挪到确认框");
+        check(GetWindowTextLengthW(vaultui::g_state.password) > 0, "主密码留在框里");
+        DestroyWindow(dialog);
+    }
+    {
+        HWND dialog = openCreate();
+        SetWindowTextW(vaultui::g_state.password, L"abcdefghij");
+        SetWindowTextW(vaultui::g_state.confirm, L"abcdefghik");
+        SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDOK, 0), 0);
+        check(IsWindow(dialog), "两次不一致不关窗口");
+        check(vaultui::g_state.note == L"两次输入的主密码不一致", "不一致的原因写在框里");
+        check(GetWindowTextLengthW(vaultui::g_state.confirm) == 0, "只有填错的确认框被清空");
+        check(GetWindowTextLengthW(vaultui::g_state.password) > 0, "用户输入的主密码没被清掉");
+        DestroyWindow(dialog);
+    }
+    {
+        HWND dialog = openCreate();
+        SetWindowTextW(vaultui::g_state.password, L"abc123");
+        SetWindowTextW(vaultui::g_state.confirm, L"abc123");
+        SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(IDOK, 0), 0);
+        check(IsWindow(dialog), "太短的主密码不关窗口");
+        check(vaultui::g_state.note == L"主密码至少 8 个字符（建议 12 个以上）",
+              "长度下限在框里说明");
+        check(!vaultui::g_state.busy, "校验没过时不会去建保险库");
+        DestroyWindow(dialog);
+    }
+    vaultui::g_state = vaultui::State();
+}
+
 void updateToggleRegression() {
     const bool before = g_app.updateCheckOnStart;
     SendMessageW(g_app.main, WM_COMMAND, MAKEWPARAM(IDM_TOGGLE_UPDATE_CHECK, 0), 0);
@@ -3762,6 +3875,9 @@ int main(int argc, char** argv) {
         // 会话管理窗口的宿主（解锁保险库、状态栏、标签页改名、当前会话、连接）：
         // 探针直接驱动窗口本体时要先交这份，和 openSessionManager() 交的是同一份。
         sessions::configure(sessionManagerHost());
+        // 保险库那一层同理（菜单文字、锁定/解锁命令都要宿主）：探针不调 wWinMain，
+        // 所以这里交的和 wWinMain 交的是同一份。
+        vaultui::configure(vaultHost());
         tweenRegression();
         stateRegression();
         shellOutputBufferRegression();
@@ -3803,6 +3919,8 @@ int main(int argc, char** argv) {
         fileIconKindRegression();
         promptDialogRegression();
         secretSyncRegression();
+        vaultUiRegression();
+        vaultDialogRegression();
         updateToggleRegression();
         fileEditRegression();
         transferListRegression();

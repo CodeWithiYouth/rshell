@@ -263,6 +263,7 @@ if(WIN32)
         src/ui_prompt.cpp      # 单行输入与口令对话框
         src/ui_secrets.cpp     # 保险库状态与「口令存到哪里」的界面文案
         src/ui_sessions.cpp    # 会话管理窗口（列表 + 表单 + 保存/删除/清除口令）
+        src/ui_vault.cpp       # 密码保险库的「新建 / 解锁」对话框与菜单入口
         src/ui_log.cpp         # ~/.rshell/gui.log 轻量日志
         src/terminal.cpp
         src/ssh_shell.cpp
@@ -344,7 +345,7 @@ if(RSHELL_BUILD_TESTS)
             src/terminal.cpp src/ssh_shell.cpp src/session_store.cpp src/remote_fs.cpp
             src/ui_gdi.cpp src/ui_fonts.cpp src/ui_dialog.cpp src/ui_menu.cpp src/ui_fileicons.cpp
             src/ui_message.cpp src/ui_prompt.cpp src/ui_secrets.cpp
-            src/ui_sessions.cpp src/ui_log.cpp
+            src/ui_sessions.cpp src/ui_vault.cpp src/ui_log.cpp
             src/ai_panel.cpp src/ai_tab.cpp src/ai_ssh_backend.cpp src/md_render.cpp
             src/update_check.cpp ${RSHELL_AI_SOURCES})
         target_compile_definitions(rshell_gui_tabs_probe PRIVATE

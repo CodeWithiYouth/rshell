@@ -9,7 +9,9 @@
 
 #include <string>
 
-#include "vault.h"  // Vault：解锁状态、defaultPath()
+#include "credential_store.h"  // 条目名与读写删（条目本体在保险库里）
+#include "session_store.h"     // Session：口令标记挂在会话上
+#include "vault.h"             // Vault：解锁状态、defaultPath()
 
 namespace rshell::secrets {
 
@@ -31,6 +33,38 @@ std::wstring backend();
 // 「记住」勾选框的文字，三档状态各说各的：存进去 / 连接时解锁 / 连接时新建
 std::wstring rememberPasswordLabel(const Vault& vault);
 std::wstring rememberKeyPassphraseLabel(const Vault& vault);
+
+// ------------------------------------------------------------------ 会话挂的口令
+//
+// 一条会话最多挂三类口令，标记写在 Session 上，条目本体在保险库里。
+// 会话被改名或改了连接信息时，条目要跟着动，否则保险库里全是孤儿、会话上的标记还
+// 指着一条已经连不上的旧口令。
+enum class Kind { Password, KeyPassphrase, ProxyPassword };
+
+const wchar_t* label(Kind kind);  // 界面上的叫法：密码 / 私钥口令 / 代理密码
+
+// 保险库里的条目名（同一个会话的三类口令各一条）
+std::string entryTarget(const std::string& sessionName, Kind kind);
+
+bool saved(const Session& session, Kind kind);            // Session 上「存过没有」那个标记
+void setSaved(Session& session, Kind kind, bool value);   // 改的就是同一个标记
+
+// syncAfterEdit() 的结果，四档说清到底发生了什么，调用方据此决定提示和日志
+enum class Synced {
+    Kept,          // 什么都没动，口令照旧
+    Moved,         // 只改了名字：条目搬到了新名下
+    Invalidated,   // 连接信息变了：旧口令不再适用，条目已删
+    MoveFailed,    // 搬家没成功（保险库读不到写不进）：标记已复位，旧条目按 kind 决定留不留
+};
+
+// 编辑一条会话之后同步它挂的口令。判定：
+//   - 连接信息变了 -> 作废。密码与私钥口令看主机/端口/用户/私钥文件，
+//     代理口令看代理地址与用户名（代理清空也算变）
+//   - 只改了名字 -> 把条目搬到新名下。搬不动时代理口令保留旧条目（宁可留孤儿也别丢口令），
+//     密码与私钥口令则删掉旧条目，免得留下一个永远取不出来的条目
+//   - 都没改 -> 照旧
+Synced syncAfterEdit(const Session& old, Session& updated, Kind kind,
+                     std::string* error = nullptr);
 
 }  // namespace rshell::secrets
 

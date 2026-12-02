@@ -530,11 +530,12 @@ void renameSessionTabs(const std::string& from, const std::string& to) {
             state.connectionConfig->name = to;
         if (state.pendingCredentialSession == from) {
             state.pendingCredentialSession = to;
-            state.pendingCredentialTarget = credentialTarget(to);
+            state.pendingCredentialTarget = secrets::entryTarget(to, secrets::Kind::Password);
         }
         if (state.pendingKeyCredentialSession == from) {
             state.pendingKeyCredentialSession = to;
-            state.pendingKeyCredentialTarget = keyPassphraseTarget(to);
+            state.pendingKeyCredentialTarget =
+                secrets::entryTarget(to, secrets::Kind::KeyPassphrase);
         }
     };
     rename(g_app);
@@ -2315,7 +2316,8 @@ bool applySessionProxy(ConnectionOptions& options, const Session& session, std::
     proxy.user = session.proxyUser;
     if (session.saveProxyPassword) {
         std::string stored;
-        if (loadCredential(proxyPasswordTarget(session.name), stored)) {
+        if (loadCredential(secrets::entryTarget(session.name, secrets::Kind::ProxyPassword),
+                           stored)) {
             proxy.password = stored;
             wipeString(stored);
         }
@@ -2525,7 +2527,8 @@ void runAutoReconnectAttempt() {
         std::string saved;
         std::string error;
         if (session->savePassword && g_app.vault.unlocked() &&
-            loadCredential(credentialTarget(session->name), saved, &error)) {
+            loadCredential(secrets::entryTarget(session->name, secrets::Kind::Password), saved,
+                           &error)) {
             password = toWide(saved);
             wipeString(saved);
         }
@@ -3075,49 +3078,9 @@ void mgrSelect(HWND hwnd, int index) {
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-// 会话改名后把已保存口令搬到新条目名下；搬不动就按调用方的意思决定旧条目留不留。
-bool migrateCredential(const std::string& from, const std::string& to, const char* what,
-                       bool dropSourceOnFailure = true) {
-    std::string value, error;
-    const bool ok = loadCredential(from, value, &error) && saveCredential(to, value, &error);
-    wipeString(value);
-    if (ok) {
-        deleteCredential(from);
-        return true;
-    }
-    guiLog(std::string("迁移已保存的") + what + "失败：" + error);
-    if (dropSourceOnFailure) deleteCredential(from);
-    return false;
-}
-
-// 会话被编辑时同步密码保险库里的条目：
-//   - 只改了名字：把密码搬到新条目名下
-//   - 改了主机/端口/用户/私钥：旧口令不再适用，直接删掉
-//   - 其它情况：保留原来的标记
-// 返回 true 表示"这条会话不再有已保存的密码"（调用方可以据此提示用户）
-bool syncSavedPasswordOnEdit(const Session& old, Session& updated) {
-    if (!old.savePassword) {
-        updated.savePassword = false;
-        return false;
-    }
-    const bool connectionChanged = old.host != updated.host || old.port != updated.port ||
-                                   old.user != updated.user || old.keyPath != updated.keyPath;
-    if (connectionChanged) {
-        deleteCredential(credentialTarget(old.name));
-        updated.savePassword = false;
-        return true;
-    }
-    if (old.name != updated.name) {
-        if (migrateCredential(credentialTarget(old.name), credentialTarget(updated.name), "密码")) {
-            updated.savePassword = true;
-            return false;
-        }
-        updated.savePassword = false;
-        return true;
-    }
-    updated.savePassword = true;
-    return false;
-}
+// 会话编辑后的口令同步在 ui_secrets.{h,cpp}：secrets::syncAfterEdit()。
+// 「改了什么就作废 / 只改名就搬家 / 搬家失败旧条目留不留」的判定都在那一层，
+// 这里只决定要不要提示用户、要不要写日志。
 
 // 保存表单；保存失败（校验不过）返回 false
 bool mgrSave(HWND hwnd) {
@@ -3159,7 +3122,6 @@ bool mgrSave(HWND hwnd) {
     const auto& sessions = g_app.store.sessions();
     bool passwordDropped = false;
     std::string renamedFrom;
-    bool proxyPasswordDropped = false;
     if (g_mgr.selected >= 0 && g_mgr.selected < static_cast<int>(sessions.size())) {
         const Session old = sessions[static_cast<std::size_t>(g_mgr.selected)];
         // 改名要把口令搬到新条目名下；保险库锁着时先请用户解锁，
@@ -3171,48 +3133,18 @@ bool mgrSave(HWND hwnd) {
                         L"取消解锁则本次修改不会保存。");
             return false;
         }
-        passwordDropped = syncSavedPasswordOnEdit(old, s);
-
-        // 私钥口令与密码分开存：主机/端口/用户/私钥任一变化都视为换了一把钥匙
-        if (old.saveKeyPassphrase) {
-            const bool keyChanged = old.host != s.host || old.port != s.port ||
-                                    old.user != s.user || old.keyPath != s.keyPath;
-            if (keyChanged) {
-                deleteCredential(keyPassphraseTarget(old.name));
-                s.saveKeyPassphrase = false;
+        // 密码与私钥口令各一条，判定一样、提示也一样：丢了哪条都要告诉用户
+        for (const secrets::Kind kind : {secrets::Kind::Password, secrets::Kind::KeyPassphrase}) {
+            std::string error;
+            const secrets::Synced synced = secrets::syncAfterEdit(old, s, kind, &error);
+            if (synced == secrets::Synced::MoveFailed)
+                guiLog(std::string("迁移已保存的") + toUtf8(secrets::label(kind)) + "失败：" + error);
+            if (synced != secrets::Synced::Kept && synced != secrets::Synced::Moved)
                 passwordDropped = true;
-            } else if (old.name != s.name) {
-                if (!migrateCredential(keyPassphraseTarget(old.name), keyPassphraseTarget(s.name),
-                                       "私钥口令")) {
-                    s.saveKeyPassphrase = false;
-                    passwordDropped = true;
-                }
-            } else {
-                s.saveKeyPassphrase = true;
-            }
         }
         if (old.name != s.name) { renamedFrom = old.name; g_app.store.remove(old.name); }
-
-        // 代理密码：改了代理地址或用户名就作废旧口令；改名则迁移条目
-        if (old.saveProxyPassword) {
-            const bool proxyChanged =
-                old.proxyUrl != s.proxyUrl || old.proxyUser != s.proxyUser || s.proxyUrl.empty();
-            if (proxyChanged) {
-                deleteCredential(proxyPasswordTarget(old.name));
-                proxyPasswordDropped = true;
-                s.saveProxyPassword = false;
-            } else if (old.name != s.name) {
-                if (migrateCredential(proxyPasswordTarget(old.name), proxyPasswordTarget(s.name),
-                                      "代理密码", false)) {
-                    s.saveProxyPassword = true;
-                } else {
-                    s.saveProxyPassword = false;
-                    proxyPasswordDropped = true;
-                }
-            } else {
-                s.saveProxyPassword = true;
-            }
-        }
+        // 代理密码作废旧条目就够，不额外提示：它只在代理地址那一栏里用得到
+        secrets::syncAfterEdit(old, s, secrets::Kind::ProxyPassword);
     }
 
     // 新输入的代理密码（含 URL 里带的）存进保险库；新会话也走这里
@@ -3222,8 +3154,9 @@ bool mgrSave(HWND hwnd) {
         if (!proxyPassword.empty()) {
             if (g_app.vault.unlocked()) {
                 std::string error;
-                if (saveCredential(proxyPasswordTarget(s.name), proxyPassword, &error)) {
-                    s.saveProxyPassword = true;
+                if (saveCredential(secrets::entryTarget(s.name, secrets::Kind::ProxyPassword),
+                                   proxyPassword, &error)) {
+                    secrets::setSaved(s, secrets::Kind::ProxyPassword, true);
                 } else {
                     guiLog("保存代理密码失败：" + error);
                 }
@@ -3262,8 +3195,12 @@ void mgrDelete(HWND hwnd) {
     if (g_mgr.selected < 0 || g_mgr.selected >= static_cast<int>(sessions.size())) return;
     const Session removed = sessions[static_cast<std::size_t>(g_mgr.selected)];
     const std::string name = removed.name;
-    const bool savedSecret = removed.savePassword || removed.saveKeyPassphrase;
-    const std::wstring secretName = removed.keyPath.empty() ? L"密码" : L"私钥口令";
+    // 私钥会话挂的叫私钥口令、其它叫密码：文案和条目名都由 kind 决定，别在这儿各写一份
+    const secrets::Kind secretKind =
+        removed.keyPath.empty() ? secrets::Kind::Password : secrets::Kind::KeyPassphrase;
+    const bool savedSecret = secrets::saved(removed, secrets::Kind::Password) ||
+                             secrets::saved(removed, secrets::Kind::KeyPassphrase);
+    const std::wstring secretName = secrets::label(secretKind);
     const std::wstring passwordNote =
         savedSecret
             ? (g_app.vault.unlocked()
@@ -3276,10 +3213,11 @@ void mgrDelete(HWND hwnd) {
                             passwordNote,
                         L"删除", L"取消"))
         return;
-    // 会话没了，口令也没有归属了：一并清掉，别在保险库里留孤儿
-    if (removed.savePassword) deleteCredential(credentialTarget(name));
-    if (removed.saveKeyPassphrase) deleteCredential(keyPassphraseTarget(name));
-    if (removed.saveProxyPassword) deleteCredential(proxyPasswordTarget(name));
+    // 会话没了，三类口令都没有归属了：一并清掉，别在保险库里留孤儿
+    for (const secrets::Kind kind :
+         {secrets::Kind::Password, secrets::Kind::KeyPassphrase, secrets::Kind::ProxyPassword}) {
+        if (secrets::saved(removed, kind)) deleteCredential(secrets::entryTarget(name, kind));
+    }
     g_app.store.remove(name);
     g_app.store.save();
 
@@ -3300,10 +3238,11 @@ void mgrClearPassword(HWND hwnd) {
     if (g_mgr.selected < 0 || g_mgr.selected >= static_cast<int>(sessions.size())) return;
     if (!mgrConfirmDiscard()) return;
     Session session = sessions[static_cast<std::size_t>(g_mgr.selected)];
-    const bool keyMode = !session.keyPath.empty();
-    const bool saved = keyMode ? session.saveKeyPassphrase : session.savePassword;
-    const std::wstring what = keyMode ? L"私钥口令" : L"密码";
-    if (!saved) {
+    // 私钥会话清的是私钥口令，其它清的是密码：同一件事，只差条目名和文案
+    const secrets::Kind kind =
+        session.keyPath.empty() ? secrets::Kind::Password : secrets::Kind::KeyPassphrase;
+    const std::wstring what = secrets::label(kind);
+    if (!secrets::saved(session, kind)) {
         messageInfo(L"没有保存" + what, L"这个会话没有保存过" + what + L"。");
         return;
     }
@@ -3318,16 +3257,12 @@ void mgrClearPassword(HWND hwnd) {
     if (!g_app.vault.unlocked() && secrets::filePresent() && !ensureVaultUnlocked()) return;
 
     std::string error;
-    const std::string target =
-        keyMode ? keyPassphraseTarget(session.name) : credentialTarget(session.name);
-    if (g_app.vault.unlocked() && !deleteCredential(target, &error)) {
+    if (g_app.vault.unlocked() &&
+        !deleteCredential(secrets::entryTarget(session.name, kind), &error)) {
         messageWarn(L"清除失败", toWide(error));
         return;
     }
-    if (keyMode)
-        session.saveKeyPassphrase = false;
-    else
-        session.savePassword = false;
+    secrets::setSaved(session, kind, false);
     g_app.store.upsert(session);
     g_app.store.save();
     mgrLoadSession(session);
@@ -3650,9 +3585,9 @@ void connectStoredSession(const std::string& name) {
     bool remember = target.savePassword;
 
     if (target.keyPath.empty()) {
+        const std::string entry = secrets::entryTarget(target.name, secrets::Kind::Password);
         std::string saved;
-        if (target.savePassword &&
-            loadStoredCredential(credentialTarget(target.name), target.name, "密码", saved)) {
+        if (target.savePassword && loadStoredCredential(entry, target.name, "密码", saved)) {
             password = toWide(saved);
             wipeString(saved);
         } else {
@@ -3663,12 +3598,12 @@ void connectStoredSession(const std::string& name) {
                 remember = vaultReadyForSave("密码");
                 if (remember) {
                     // 等连接成功再写：口令刚被服务器拒绝的话不该被保存
-                    g_app.pendingCredentialTarget = credentialTarget(target.name);
+                    g_app.pendingCredentialTarget = entry;
                     g_app.pendingCredentialSession = target.name;
                 }
             } else if (target.savePassword) {
                 // 用户这次取消了勾选：把旧的条目一起删掉
-                deleteCredential(credentialTarget(target.name));
+                deleteCredential(entry);
                 target.savePassword = false;
                 g_app.store.upsert(target);
                 g_app.store.save();
@@ -3678,9 +3613,10 @@ void connectStoredSession(const std::string& name) {
     std::wstring keyPassphrase;
     bool rememberKey = target.saveKeyPassphrase;
     if (!target.keyPath.empty() && privateKeyNeedsPassphrase(target.keyPath)) {
+        const std::string entry = secrets::entryTarget(target.name, secrets::Kind::KeyPassphrase);
         std::string saved;
         if (target.saveKeyPassphrase &&
-            loadStoredCredential(keyPassphraseTarget(target.name), target.name, "私钥口令", saved)) {
+            loadStoredCredential(entry, target.name, "私钥口令", saved)) {
             keyPassphrase = toWide(saved);
             wipeString(saved);
         } else {
@@ -3693,11 +3629,11 @@ void connectStoredSession(const std::string& name) {
             if (rememberKey) {
                 rememberKey = vaultReadyForSave("私钥口令");
                 if (rememberKey) {
-                    g_app.pendingKeyCredentialTarget = keyPassphraseTarget(target.name);
+                    g_app.pendingKeyCredentialTarget = entry;
                     g_app.pendingKeyCredentialSession = target.name;
                 }
             } else if (target.saveKeyPassphrase) {
-                deleteCredential(keyPassphraseTarget(target.name));
+                deleteCredential(entry);
                 target.saveKeyPassphrase = false;
                 g_app.store.upsert(target);
                 g_app.store.save();

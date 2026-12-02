@@ -2462,6 +2462,119 @@ void promptDialogRegression() {
           "上次保存的失效时优先说这件事");
 }
 
+// ui_secrets 的「编辑一条会话之后，它挂的口令怎么办」判定。用真保险库（临时文件）：
+// 「搬家失败时旧条目留不留」这种事只有在真后端上才看得出来。
+void secretSyncRegression() {
+    using Kind = secrets::Kind;
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("rshell-secret-" + std::to_string(GetCurrentProcessId()) + ".vault");
+    DeleteFileW(path.c_str());
+
+    Vault vault;
+    std::string error;
+    check(Vault::create(path.native(), L"探针主密码", vault, 1000, &error),
+          "给回归测试建一个临时保险库");
+    setCredentialVault(&vault);
+
+    auto seed = [&](const std::string& name, Kind kind, const char* value) {
+        check(saveCredential(secrets::entryTarget(name, kind), value, &error),
+              ("把 " + name + " 的口令写进临时保险库").c_str());
+    };
+    auto base = [](const char* name) {
+        Session session;
+        session.name = name;
+        session.host = "127.0.0.1";
+        session.port = 22;
+        session.user = "u";
+        session.keyPath = "C:/keys/id_ed25519";
+        session.proxyUrl = "socks5://127.0.0.1:1080";
+        session.proxyUser = "pu";
+        session.savePassword = session.saveKeyPassphrase = session.saveProxyPassword = true;
+        return session;
+    };
+
+    // 1) 只改了名字：条目搬到新名下，旧条目清掉，标记留在会话上
+    Session renamedOld = base("只改名");
+    Session renamedNew = renamedOld;
+    renamedNew.name = "只改名-新";
+    seed("只改名", Kind::Password, "hunter1");
+    check(secrets::syncAfterEdit(renamedOld, renamedNew, Kind::Password) == secrets::Synced::Moved,
+          "只改名 -> 条目搬家");
+    check(secrets::saved(renamedNew, Kind::Password), "搬家之后标记还在会话上");
+    std::string read;
+    check(loadCredential(secrets::entryTarget(renamedNew.name, Kind::Password), read) &&
+              read == "hunter1",
+          "新名字读得到原来那份密码");
+    check(!hasCredential(secrets::entryTarget(renamedOld.name, Kind::Password)),
+          "旧名字的条目清掉了");
+
+    // 2) 换了主机：旧密码不再适用，删条目 + 复位标记
+    Session hostOld = base("换主机");
+    Session hostNew = hostOld;
+    hostNew.host = "10.0.0.1";
+    seed("换主机", Kind::Password, "hunter2");
+    check(secrets::syncAfterEdit(hostOld, hostNew, Kind::Password) == secrets::Synced::Invalidated,
+          "换主机 -> 旧密码作废");
+    check(!secrets::saved(hostNew, Kind::Password), "作废之后标记复位");
+    check(!hasCredential(secrets::entryTarget(hostOld.name, Kind::Password)), "作废时旧条目删掉了");
+
+    // 3) 代理口令看的是代理本身：改主机不影响它，改代理地址才作废
+    Session proxyOld = base("改代理");
+    Session proxyHostChanged = proxyOld;
+    proxyHostChanged.host = "10.0.0.1";
+    Session proxyUrlChanged = proxyOld;
+    proxyUrlChanged.proxyUrl = "socks5://127.0.0.1:8080";
+    seed("改代理", Kind::ProxyPassword, "proxy1");
+    check(secrets::syncAfterEdit(proxyOld, proxyHostChanged, Kind::ProxyPassword) == secrets::Synced::Kept,
+          "只改主机不作废代理口令");
+    check(secrets::saved(proxyHostChanged, Kind::ProxyPassword), "代理口令标记还在");
+    check(secrets::syncAfterEdit(proxyOld, proxyUrlChanged, Kind::ProxyPassword) ==
+              secrets::Synced::Invalidated,
+          "换了代理地址 -> 旧代理口令作废");
+    check(!hasCredential(secrets::entryTarget(proxyOld.name, Kind::ProxyPassword)),
+          "作废时代理口令条目也删掉");
+
+    // 4) 什么都没改：照旧，条目一个都不动
+    Session keptOld = base("没改动");
+    Session keptNew = keptOld;
+    seed("没改动", Kind::Password, "hunter3");
+    check(secrets::syncAfterEdit(keptOld, keptNew, Kind::Password) == secrets::Synced::Kept,
+          "没改动 -> 照旧");
+    check(hasCredential(secrets::entryTarget(keptNew.name, Kind::Password)), "照旧 = 条目还在");
+
+    // 5) 本来没存过：不把表单里带着的标记当成存过，也不新增条目
+    Session noneOld = base("没存过");
+    noneOld.savePassword = false;
+    Session noneNew = noneOld;
+    noneNew.savePassword = true;  // 表单里带着的标记
+    check(secrets::syncAfterEdit(noneOld, noneNew, Kind::Password) == secrets::Synced::Kept,
+          "本来没存过 -> 不算搬家也不算作废");
+    check(!secrets::saved(noneNew, Kind::Password), "没存过就别把表单里的标记认成存过");
+    check(!hasCredential(secrets::entryTarget(noneNew.name, Kind::Password)), "没存过就不该有条目");
+
+    // 6) 搬到一半保险库锁了：标记复位，但旧条目一个都没丢、新名下也没写
+    Session lockedOld = base("锁着搬家");
+    Session lockedNew = lockedOld;
+    lockedNew.name = "锁着搬家-新";
+    seed("锁着搬家", Kind::Password, "hunter4");
+    vault.lock();
+    check(secrets::syncAfterEdit(lockedOld, lockedNew, Kind::Password) == secrets::Synced::MoveFailed,
+          "保险库锁着 -> 搬家失败");
+    check(!secrets::saved(lockedNew, Kind::Password), "搬家失败后标记复位");
+    vault = Vault();  // 锁着的这份不再用，重新打开一份验证条目还在
+    Vault reopened;
+    check(Vault::open(path.native(), L"探针主密码", reopened, &error), "重新打开临时保险库");
+    setCredentialVault(&reopened);
+    check(hasCredential(secrets::entryTarget(lockedOld.name, Kind::Password)),
+          "失败的那次搬家没把旧条目删掉");
+    check(!hasCredential(secrets::entryTarget(lockedNew.name, Kind::Password)),
+          "失败的那次搬家也没往新名字里写");
+
+    reopened.lock();
+    setCredentialVault(&g_app.vault);  // 后端接回应用自己那份（探针里它是锁着的）
+    DeleteFileW(path.c_str());
+}
+
 void updateToggleRegression() {
     const bool before = g_app.updateCheckOnStart;
     SendMessageW(g_app.main, WM_COMMAND, MAKEWPARAM(IDM_TOGGLE_UPDATE_CHECK, 0), 0);
@@ -3686,6 +3799,7 @@ int main(int argc, char** argv) {
         submenuHoverRegression();
         fileIconKindRegression();
         promptDialogRegression();
+        secretSyncRegression();
         updateToggleRegression();
         fileEditRegression();
         transferListRegression();

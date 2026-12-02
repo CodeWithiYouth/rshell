@@ -134,6 +134,10 @@ Windows 下默认 `/MT` 静态链接 MSVC 运行库：单文件分发，目标�
 对比时注意 CMake 默认的 `/DWIN32 /D_WINDOWS /EHsc` 不能整块覆盖掉——少了 `/EHsc` 会悄悄换掉
 异常模型，量出来的是假数字。
 
+跨版本比体积要用同一来源：本地 MSVC 与 GitHub `windows-2022` runner 的工具集不同，同一个 tree 的
+产物能差 10~16 KB（v1.3.7 本地 1,798,144 / CI 1,811,456）。本地对本地、GitHub asset 对 GitHub
+asset，两边混着比会得出对不上的降幅。
+
 ## 运行环境要求
 
 `rshell-gui.exe` 与 `rshell.exe` 开箱即用：不需要安装、不需要管理员权限。

@@ -3752,7 +3752,7 @@ void mcpApprovalCardRegression() {
                   "MCP approval card floats above the main window");
             RECT rc{};
             GetClientRect(card, &rc);
-            const McpCardButtons buttons = mcpCardButtons(rc);
+            const mcpui::Buttons buttons = mcpui::buttons(rc);
             const RECT& target = allow ? buttons.allow : buttons.deny;
             PostMessageW(card, WM_LBUTTONUP, 0,
                          MAKELPARAM((target.left + target.right) / 2,
@@ -3880,6 +3880,9 @@ int main(int argc, char** argv) {
         vaultui::configure(vaultHost());
         // 检查更新那一层同理：状态栏、重排、「是不是正在退出」都要宿主
         updateui::configure(updateHost());
+        // MCP 审批卡同理：主窗口句柄和「是不是正在退出」都得交进去，
+        // 没交的话 requestApproval() 连该把卡片投给谁都找不到。
+        mcpui::configure(mcpApprovalHost());
         tweenRegression();
         stateRegression();
         shellOutputBufferRegression();

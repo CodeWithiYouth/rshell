@@ -266,6 +266,7 @@ if(WIN32)
         src/ui_vault.cpp       # 密码保险库的「新建 / 解锁」对话框与菜单入口
         src/ui_placement.cpp   # 窗口几何：最小 / 默认尺寸、上次位置的保存与还原
         src/ui_update.cpp      # 检查更新的界面：版本胶囊、下载与更新助手交接
+        src/ui_mcp_approval.cpp # MCP 高危工具的悬浮审批卡
         src/ui_log.cpp         # ~/.rshell/gui.log 轻量日志
         src/terminal.cpp
         src/ssh_shell.cpp
@@ -348,6 +349,7 @@ if(RSHELL_BUILD_TESTS)
             src/ui_gdi.cpp src/ui_fonts.cpp src/ui_dialog.cpp src/ui_menu.cpp src/ui_fileicons.cpp
             src/ui_message.cpp src/ui_prompt.cpp src/ui_secrets.cpp
             src/ui_sessions.cpp src/ui_vault.cpp src/ui_placement.cpp src/ui_update.cpp
+            src/ui_mcp_approval.cpp
             src/ui_log.cpp
             src/ai_panel.cpp src/ai_tab.cpp src/ai_ssh_backend.cpp src/md_render.cpp
             src/update_check.cpp ${RSHELL_AI_SOURCES})

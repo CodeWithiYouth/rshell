@@ -64,6 +64,7 @@
 #include "ui_message.h"
 #include "ui_metrics.h"
 #include "ui_placement.h"
+#include "ui_update.h"
 #include "ui_post.h"
 #include "ui_prompt.h"
 #include "ui_secrets.h"
@@ -98,8 +99,6 @@ enum : UINT {
     WM_FS_EVENT = WM_APP + 5,     // lParam = FsEvent*（UI 线程负责释放）
     WM_FS_STATS = WM_APP + 6,     // lParam = RemoteStats*（UI 线程负责释放）
     WM_ASK_HOSTKEY = WM_APP + 7,  // lParam = HostKeyRequest*（工作线程同步等待）
-    WM_UPDATE_AVAILABLE = WM_APP + 9,  // lParam = ReleaseInfo*（UI 线程释放）
-    WM_UPDATE_DOWNLOADED = WM_APP + 10, // lParam = UpdateDownload*
     WM_FS_CONFLICT = WM_APP + 11,
     WM_SHELL_FLUSH = WM_APP + 12, // One pending notification per connection.
     WM_MCP_RESOLVE_HOST = WM_APP + 13,  // lParam = McpResolveRequest*（HTTP 线程同步等待）
@@ -298,16 +297,11 @@ struct App : SessionState {
     int aiDockWanted = 0;
     bool fsCollapsed = false;  // 远端文件面板折叠成一条窄栏
     placement::Saved windowPlacement;  // 主窗口上次关闭时的位置 / 尺寸（ui_placement.h）
-    // 新版本提示：标签栏右侧的小胶囊
-    std::string updateTag;
-    std::string updateUrl;
-    bool updateNewer = false;  // true = 该版本比当前新；false = 只是当前发布的版本链接
-    RECT updateChip{};
-    bool hoverUpdateChip = false;
-    bool updateCheckManual = false;
+    // 检查更新在界面上的那几样（版本胶囊、上次检查结果、正在下载…）都在 updateui::State
+    // 里（ui_update.h）。只有「启动时检查更新」这个开关留在这儿：它和分栏宽度一样是 ui.ini 的键。
+    updateui::State update;
     bool updateCheckOnStart = true;
-    bool updateDownloading = false;
-    ReleaseInfo updateRelease;
+
     // 远端文件的本地编辑副本：下载到 ~/.rshell/edit，编辑器保存后自动回传。
     // editorPath 为空表示用系统默认程序打开。
     std::wstring editorPath;
@@ -4556,99 +4550,23 @@ int splitterAt(POINT pt) {
 }
 
 // ---------------------------------------------------------------- 检查更新
+//
+// 检查、下载、启动更新助手，加上标题栏那颗版本胶囊（绘制、命中测试、悬停提示、
+// 点下去的三选一），全在 ui_update.{h,cpp}：那一层只认交进来的 Host 和 window 参数。
+// 下面交的是它够不到的三件事：状态栏怎么写、主窗口要不要重排、程序是不是正在退出。
 
-void beginUpdateDownload() {
-    if (g_app.updateDownloading) { setStatus(L"正在下载更新，请稍候…"); return; }
-    wchar_t executable[32768]{};
-    const DWORD length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
-    if (!length || length >= std::size(executable)) {
-        messageError(L"无法更新", L"无法确定当前程序的位置。");
-        return;
-    }
-    const std::wstring path(executable, length);
-    const ReleaseInfo release = g_app.updateRelease;
-    const HWND window = g_app.main;
-    g_app.updateDownloading = true;
-    setStatus(L"正在下载并校验 " + toWide(release.tag) + L" …");
-    std::thread([window, release, path]() {
-        std::unique_ptr<UpdateDownload> result(new UpdateDownload(downloadRelease(release, path)));
-        // 交出去之后就读不到 stagedPath 了，先把半截文件的路径记下来
-        const std::wstring staged = result->stagedPath;
-        const bool delivered = g_applicationClosing.load()
-                                   ? false
-                                   : postPayload(window, WM_UPDATE_DOWNLOADED, 0, result.release());
-        if (!delivered && !staged.empty()) DeleteFileW(staged.c_str());
-    }).detach();
+updateui::Host updateHost() {
+    updateui::Host host;
+    host.status = [](const std::wstring& text, bool error) { setStatus(text, error); };
+    host.relayout = []() {
+        if (!g_app.main) return;
+        layoutMain(g_app.main);
+        InvalidateRect(g_app.main, nullptr, FALSE);
+    };
+    host.closing = []() { return g_applicationClosing.load(); };
+    return host;
 }
 
-MessageSpec updatePromptSpec(const ReleaseInfo& info) {
-    MessageSpec spec;
-    spec.kind = 3;
-    spec.title = L"发现新版本 " + toWide(info.tag);
-    spec.text = L"当前版本 " + toWide(appVersion()) + L"，最新版本 " + toWide(info.tag) +
-                L"。是否下载更新并重启？\n\n更新将关闭当前连接和正在进行的传输。";
-    spec.buttons = {L"是", L"GitHub", L"否"};
-    spec.defaultIndex = 2;
-    return spec;
-}
-
-void promptForUpdate() {
-    if (!g_app.updateNewer) { openInBrowser(g_app.updateUrl); return; }
-    const int choice = showMessage(updatePromptSpec(g_app.updateRelease));
-    if (choice == 0) beginUpdateDownload();
-    else if (choice == 1) openInBrowser(g_app.updateUrl);
-}
-
-void startUpdateCheck(bool manual) {
-    if (!g_app.main) return;
-    g_app.updateCheckManual = manual;
-    HWND window = g_app.main;
-    std::thread([window]() {
-        ReleaseInfo info = fetchLatestRelease(appVersion());
-        if (g_applicationClosing.load()) return;
-        postPayload(window, WM_UPDATE_AVAILABLE, 0, new ReleaseInfo(std::move(info)));
-    }).detach();
-}
-
-// 收到检查结果：版本胶囊始终指向最新发布；有新版时额外用强调色并提示一次
-void handleUpdateResult(const ReleaseInfo& info) {
-    const std::wstring current = toWide(appVersion());
-    const bool manual = g_app.updateCheckManual;
-    g_app.updateCheckManual = false;
-
-    if (!info.ok) {
-        guiLog("检查更新失败：" + info.error);
-        if (manual) {
-            messageInfo(L"检查更新失败",
-                        L"没能连上 GitHub：\n" + toWide(info.error) +
-                            L"\n\n可以稍后再试，或直接打开 https://github.com/CodeWithiYouth/rshell/releases");
-        }
-        return;
-    }
-    guiLog("检查更新：" + info.tag + "（当前 " + std::string(appVersion()) + "）");
-    // 不管有没有新版，都把最新发布号挂在标题栏：点一下就能去 Release 页面
-    if (!info.tag.empty()) {
-        g_app.updateTag = info.tag;
-        g_app.updateUrl = info.url.empty()
-                              ? std::string("https://github.com/CodeWithiYouth/rshell/releases")
-                              : info.url;
-        g_app.updateNewer = info.newer;
-        g_app.updateRelease = info;
-        if (g_app.main) {
-            layoutMain(g_app.main);
-            InvalidateRect(g_app.main, nullptr, FALSE);
-        }
-    }
-    if (!info.newer) {
-        if (manual) messageInfo(L"已是最新版本", L"当前版本 " + current + L"，没有更新的发布。");
-        return;
-    }
-
-    setStatus(L"发现新版本 " + toWide(info.tag) + L"，点标签栏右上角可以查看");
-    if (manual) {
-        promptForUpdate();
-    }
-}
 
 void layoutMain(HWND hwnd) {
     if (!foregroundSession()) return;
@@ -5332,30 +5250,13 @@ void paintTitleBar(HDC dc, const RECT& rc) {
     const int pillLeft = pillRight - pillW;
 
     // 版本提示：贴在连接状态药丸左边，点一下打开发布页。
-    // 有新版本时用强调色和 ↑；没有新版时显示当前发布号，保持可点击。
-    if (!g_app.updateTag.empty()) {
-        const std::wstring label =
-            (g_app.updateNewer ? L"↑ " : L"") + toWide(g_app.updateTag);
-        const int chipH = dp(20);
-        const int chipW = textWidth(dc, label, g_app.tinyFont) + dp(18);
-        g_app.updateChip = RECT{pillLeft - dp(8) - chipW, (h - chipH) / 2,
-                                pillLeft - dp(8), (h - chipH) / 2 + chipH};
-        const std::uint32_t chipBg =
-            g_app.updateNewer
-                ? ui::mix(ui::accent, ui::bgPanel, g_app.hoverUpdateChip ? 0.68 : 0.84)
-                : (g_app.hoverUpdateChip ? ui::bgHover : ui::bgCard);
-        const std::uint32_t chipBorder =
-            g_app.updateNewer ? ui::mix(ui::accent, ui::bgPanel, 0.45) : ui::borderSoft;
-        fillRoundRect(dc, g_app.updateChip, chipH / 2, chipBg, chipBorder);
-        drawText(dc, label, g_app.updateChip,
-                 g_app.updateNewer ? ui::accent : ui::textDim, g_app.tinyFont,
-                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    } else {
-        g_app.updateChip = RECT{};
-    }
+    // 画法、配色和那个矩形都在 ui_update.cpp：这里只告诉它画在多高、药丸左边在哪儿。
+    updateui::paintChip(dc, h, pillLeft, g_app.update);
 
     // 当前会话名（放不下就省略号；有新版本提示时给它让位）
-    const int nameLimit = IsRectEmpty(&g_app.updateChip) ? pillLeft : g_app.updateChip.left;
+    const int nameLimit =
+        IsRectEmpty(&g_app.update.chip) ? pillLeft : g_app.update.chip.left;
+
     const int subMaxW = nameLimit - x - dp(12);
     if (subMaxW > dp(36)) {
         fillCircle(dc, x + dp(1), h / 2, dp(2), ui::textFaint);
@@ -7287,11 +7188,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             setUiDpi(wincompat::windowDpi(hwnd));
             loadUiLayout();  // 上次拖好的分栏宽度
             // 版本胶囊常驻：即使关闭自动更新检查，也能看到当前版本并点进发布页
-            if (g_app.updateTag.empty()) {
-                g_app.updateTag = std::string("v") + appVersion();
-                g_app.updateUrl =
-                    "https://github.com/CodeWithiYouth/rshell/releases";
-            }
+            updateui::seedFallback(g_app.update);
             if (g_app.updateCheckOnStart) SetTimer(hwnd, kUpdateCheckTimer, 4000, nullptr);
 
             g_app.list = CreateWindowExW(
@@ -7336,7 +7233,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // 自绘按钮区域交回客户区处理。版本胶囊也在这里：否则标题栏会把
             // 它当成 HTCAPTION，点击变成拖动窗口，永远收不到 WM_LBUTTONDOWN。
             if (hitTitleButton(client) >= 0 || hitAiButton(client) || hitButton(client) >= 0 ||
-                (!IsRectEmpty(&g_app.updateChip) && PtInRect(&g_app.updateChip, client))) {
+                updateui::chipHit(g_app.update, client)) {
                 return HTCLIENT;
             }
 
@@ -7396,14 +7293,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int button = hitButton(pt);
             const int titleButton = hitTitleButton(pt);
             const bool aiHover = hitAiButton(pt);
-            const bool updateHover = !IsRectEmpty(&g_app.updateChip) && PtInRect(&g_app.updateChip, pt);
-            if (updateHover != g_app.hoverUpdateChip) {
-                g_app.hoverUpdateChip = updateHover;
+            if (updateui::hoverChip(g_app.update, pt)) {
                 // 悬停时在底栏说明一下，避免只看颜色不知道能点
-                if (updateHover && !g_app.updateTag.empty()) {
-                    setStatus(g_app.updateNewer ? L"点击选择更新方式" :
-                              L"点击打开 " + toWide(g_app.updateTag) + L" 的 Release 页面");
-                }
+                const std::wstring hint = updateui::hoverHint(g_app.update);
+                if (!hint.empty()) setStatus(hint);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             // 下载胶囊 / 列表里的悬停状态
@@ -7465,9 +7358,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN: {
             const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             hideStatusHint();
-            if (!IsRectEmpty(&g_app.updateChip) && PtInRect(&g_app.updateChip, pt)) {
-                guiLog("点击更新提示：" + g_app.updateUrl);
-                promptForUpdate();
+            if (updateui::chipHit(g_app.update, pt)) {
+                updateui::clickChip(g_app.update, hwnd);
                 return 0;
             }
             // 分栏分隔条：按下就开始拖
@@ -7607,7 +7499,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RECT client;
                 GetClientRect(hwnd, &client);
                 const StatusLayout status = statusGeometry(client);
-                if (!IsRectEmpty(&g_app.updateChip) && PtInRect(&g_app.updateChip, pt)) {
+                if (updateui::chipHit(g_app.update, pt)) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;
                 }
@@ -7665,7 +7557,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 flushShellOutput();
             } else if (wp == kUpdateCheckTimer) {
                 KillTimer(hwnd, kUpdateCheckTimer);
-                startUpdateCheck(false);
+                updateui::start(g_app.update, hwnd, false);
             } else if (wp == kReconnectTimer) {
                 if (g_app.main) KillTimer(hwnd, sessionTimerId(g_app.tabId, kReconnectTimer));
                 runAutoReconnectAttempt();
@@ -7936,7 +7828,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 case IDM_CHECK_UPDATE:
                     setStatus(L"正在检查新版本…");
-                    startUpdateCheck(true);
+                    updateui::start(g_app.update, hwnd, true);
                     return 0;
                 case IDM_TOGGLE_UPDATE_CHECK:
                     g_app.updateCheckOnStart = !g_app.updateCheckOnStart;
@@ -8174,36 +8066,17 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        case WM_UPDATE_AVAILABLE: {
+        case updateui::kAvailableMessage: {
+            // 检查结果交回 ui_update：版本胶囊、状态栏提示和那个三选一都在那儿
             auto info = takePayload<ReleaseInfo>(lp);
             if (g_applicationClosing.load()) return 0;
-            if (info) handleUpdateResult(*info);
+            if (info) updateui::handleResult(g_app.update, hwnd, *info);
             return 0;
         }
-        case WM_UPDATE_DOWNLOADED: {
+        case updateui::kDownloadedMessage: {
+            // 下载结果（可能没送到）也交回 ui_update：成功时它启动更新助手并关本窗口
             auto result = takePayload<UpdateDownload>(lp);
-            g_app.updateDownloading = false;
-            if (!result) return 0;
-            if (g_applicationClosing.load()) {
-                if (!result->stagedPath.empty()) DeleteFileW(result->stagedPath.c_str());
-                return 0;
-            }
-            if (!result->ok) {
-                setStatus(L"更新下载失败", true);
-                messageError(L"更新失败", L"无法下载或验证更新，当前程序没有改变。", toWide(result->error));
-                return 0;
-            }
-            wchar_t executable[32768]{};
-            const DWORD length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
-            std::string error;
-            if (!length || length >= std::size(executable) ||
-                !launchUpdateHelper(std::wstring(executable, length), result->stagedPath, error)) {
-                DeleteFileW(result->stagedPath.c_str());
-                setStatus(L"更新启动失败", true);
-                messageError(L"更新失败", L"无法启动更新助手，当前程序没有改变。", toWide(error));
-                return 0;
-            }
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            updateui::finishDownload(g_app.update, hwnd, result.get());
             return 0;
         }
         case WM_ASK_HOSTKEY: {
@@ -8509,6 +8382,7 @@ int runGui(HINSTANCE inst, int showCommand) {
     // 保险库那一层（ui_vault.h）在这里交一次宿主：它要指到的东西都活到进程结束
     // （g_app 里的保险库和会话清单、状态栏、主窗口重画），之后各处直接调 vaultui::xxx()。
     vaultui::configure(vaultHost());
+    updateui::configure(updateHost());  // 状态栏 / 重排 / 是否正在退出，都只读这里的 g_app
 
     // 上次是最大化就还原最大化；启动参数明确要求最小化时仍然尊重启动参数
     if (restored && g_app.windowPlacement.maximized && showCommand != SW_SHOWMINIMIZED &&

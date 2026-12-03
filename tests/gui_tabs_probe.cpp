@@ -3518,8 +3518,8 @@ void transferListRegression() {
 
 // 检查更新：发现新版本时，标题栏出现可点击的提示胶囊
 void updateCheckRegression() {
-    check(!g_app.updateTag.empty(), "the title bar exposes the current version");
-    check(!g_app.updateNewer, "the current version is not marked as an update");
+    check(!g_app.update.tag.empty(), "the title bar exposes the current version");
+    check(!g_app.update.newer, "the current version is not marked as an update");
     check(aboutText().find(toWide(appVersion())) != std::wstring::npos,
           "the About dialog shows the current version");
 
@@ -3528,12 +3528,12 @@ void updateCheckRegression() {
     newer.tag = "v99.9.9";
     newer.url = "https://example.invalid/rshell";
     newer.newer = true;
-    g_app.updateCheckManual = false;
-    handleUpdateResult(newer);
-    check(g_app.updateTag == "v99.9.9", "a newer release is remembered");
-    check(g_app.updateUrl == "https://example.invalid/rshell", "its page url is remembered");
-    check(g_app.updateNewer, "a newer release is highlighted");
-    const MessageSpec prompt = updatePromptSpec(newer);
+    g_app.update.checkManual = false;
+    updateui::handleResult(g_app.update, g_app.main, newer);
+    check(g_app.update.tag == "v99.9.9", "a newer release is remembered");
+    check(g_app.update.url == "https://example.invalid/rshell", "its page url is remembered");
+    check(g_app.update.newer, "a newer release is highlighted");
+    const MessageSpec prompt = updateui::promptSpec(newer);
     check(prompt.buttons.size() == 3 && prompt.buttons[0] == L"是" &&
           prompt.buttons[1] == L"GitHub" && prompt.buttons[2] == L"否" && prompt.defaultIndex == 2,
           "update confirmation offers yes, GitHub and no with no as the default");
@@ -3575,13 +3575,13 @@ void updateCheckRegression() {
         DeleteDC(dc);
         ReleaseDC(nullptr, screen);
     }
-    check(!IsRectEmpty(&g_app.updateChip), "the title bar shows an update chip");
-    check(g_app.updateChip.left > 0 && g_app.updateChip.right < g_app.titleAi.left,
+    check(!IsRectEmpty(&g_app.update.chip), "the title bar shows an update chip");
+    check(g_app.update.chip.left > 0 && g_app.update.chip.right < g_app.titleAi.left,
           "the update chip sits left of the AI button");
     {
         // 标题栏默认走 HTCAPTION；版本胶囊必须命中客户区，否则点击会被当成拖动窗口
-        POINT center{(g_app.updateChip.left + g_app.updateChip.right) / 2,
-                     (g_app.updateChip.top + g_app.updateChip.bottom) / 2};
+        POINT center{(g_app.update.chip.left + g_app.update.chip.right) / 2,
+                     (g_app.update.chip.top + g_app.update.chip.bottom) / 2};
         ClientToScreen(g_app.main, &center);
         const LRESULT hit = SendMessageW(g_app.main, WM_NCHITTEST, 0,
                                          MAKELPARAM(center.x, center.y));
@@ -3589,15 +3589,15 @@ void updateCheckRegression() {
     }
 
     // 同版本也保留版本胶囊，只是不再标成“有新版”，仍然能点进发布页
-    g_app.updateTag.clear();
-    g_app.updateUrl.clear();
+    g_app.update.tag.clear();
+    g_app.update.url.clear();
     ReleaseInfo same;
     same.ok = true;
     same.tag = std::string("v") + appVersion();
-    handleUpdateResult(same);
-    check(g_app.updateTag == same.tag && !g_app.updateNewer,
+    updateui::handleResult(g_app.update, g_app.main, same);
+    check(g_app.update.tag == same.tag && !g_app.update.newer,
           "the same version still exposes a release link");
-    check(g_app.updateUrl == "https://github.com/CodeWithiYouth/rshell/releases",
+    check(g_app.update.url == "https://github.com/CodeWithiYouth/rshell/releases",
           "the same version falls back to the releases page");
     {
         RECT client{};
@@ -3608,13 +3608,13 @@ void updateCheckRegression() {
         DeleteDC(dc);
         ReleaseDC(nullptr, screen);
     }
-    check(!IsRectEmpty(&g_app.updateChip), "the current version chip stays visible");
+    check(!IsRectEmpty(&g_app.update.chip), "the current version chip stays visible");
 
     // 请求失败只在日志里记一笔，保留上一次的版本胶囊
     ReleaseInfo failed;
     failed.error = "network down";
-    handleUpdateResult(failed);
-    check(g_app.updateTag == same.tag, "a failed check keeps the last known version");
+    updateui::handleResult(g_app.update, g_app.main, failed);
+    check(g_app.update.tag == same.tag, "a failed check keeps the last known version");
 }
 
 void titleAiButtonRegression() {
@@ -3878,6 +3878,8 @@ int main(int argc, char** argv) {
         // 保险库那一层同理（菜单文字、锁定/解锁命令都要宿主）：探针不调 wWinMain，
         // 所以这里交的和 wWinMain 交的是同一份。
         vaultui::configure(vaultHost());
+        // 检查更新那一层同理：状态栏、重排、「是不是正在退出」都要宿主
+        updateui::configure(updateHost());
         tweenRegression();
         stateRegression();
         shellOutputBufferRegression();

@@ -102,7 +102,7 @@ Windows 下默认 `/MT` 静态链接 MSVC 运行库：单文件分发，目标�
 | --- | --- | --- |
 | `src/app/` | 入口与两个前端：`main.cpp` 加 `cli.*` / `console_io.*` / `sftp_shell.*`（CLI），`gui_main.cpp`（GUI 主窗口、菜单与消息分发） | rshell / rshell-gui |
 | `src/core/` | CLI 与 GUI 共用的功能核心：SSH 会话与 shell、SFTP 客户端、`remote_fs`、会话存储、口令与保险库、终端模拟器（`terminal`）、INI、HTTP 客户端、JSON/SSE 解析、更新检查、Win32 兼容与体积约定用的那些小工具 | rshell_core |
-| `src/ui/` | 只在 GUI 里的界面层：绘制原语与字体、对话框 / 菜单 / 消息框 / 输入框、DPI 与 post 消息，以及拆出去的各个面板（会话管理、保险库、窗口几何、检查更新、MCP 审批卡、终端网格） | rshell-gui |
+| `src/ui/` | 只在 GUI 里的界面层：绘制原语与字体、对话框 / 菜单 / 消息框 / 输入框、DPI 与 post 消息，以及拆出去的各个面板（会话管理、保险库、窗口几何、检查更新、MCP 审批卡、MCP 服务开关、终端网格） | rshell-gui |
 | `src/ai/` | AI 助手：客户端、工具与代理、会话、搜索、设置、性能日志、Markdown（`md` 解析 / `md_render` 排版）、AI 面板与标签页 | 仅 GUI 侧 |
 | `src/mcp/` | 内置 MCP 服务：协议、HTTP、工具后端 | 仅 GUI 侧 |
 | `src/res/` | `rshell.rc` 与 `resource.h`、图标 `rshell.ico`（由 `tools/make_icon.py` 生成） | rshell / rshell-gui |

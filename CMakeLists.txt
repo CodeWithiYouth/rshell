@@ -279,6 +279,7 @@ if(WIN32)
         src/ui/ui_placement.cpp   # 窗口几何：最小 / 默认尺寸、上次位置的保存与还原
         src/ui/ui_update.cpp      # 检查更新的界面：版本胶囊、下载与更新助手交接
         src/ui/ui_mcp_approval.cpp # MCP 高危工具的悬浮审批卡
+        src/ui/ui_mcp_settings.cpp # MCP 服务的开关、权限与连接信息
         src/ui/ui_terminal_paint.cpp # 终端网格绘制：分段、字体切段、光标与组字串
         src/ui/ui_log.cpp         # ~/.rshell/gui.log 轻量日志
         src/core/terminal.cpp
@@ -362,7 +363,7 @@ if(RSHELL_BUILD_TESTS)
             src/ui/ui_gdi.cpp src/ui/ui_fonts.cpp src/ui/ui_dialog.cpp src/ui/ui_menu.cpp src/ui/ui_fileicons.cpp
             src/ui/ui_message.cpp src/ui/ui_prompt.cpp src/ui/ui_secrets.cpp
             src/ui/ui_sessions.cpp src/ui/ui_vault.cpp src/ui/ui_placement.cpp src/ui/ui_update.cpp
-            src/ui/ui_mcp_approval.cpp src/ui/ui_terminal_paint.cpp
+            src/ui/ui_mcp_approval.cpp src/ui/ui_mcp_settings.cpp src/ui/ui_terminal_paint.cpp
             src/ui/ui_log.cpp
             src/ai/ai_panel.cpp src/ai/ai_tab.cpp src/ai/ai_ssh_backend.cpp src/ai/md_render.cpp
             src/core/update_check.cpp ${RSHELL_AI_SOURCES})

@@ -66,6 +66,7 @@
 #include "ui_placement.h"
 #include "ui_update.h"
 #include "ui_mcp_approval.h"
+#include "ui_mcp_settings.h"
 #include "ui_terminal_paint.h"
 #include "ui_post.h"
 #include "ui_prompt.h"
@@ -286,13 +287,9 @@ struct App : SessionState {
     bool aiOpen = false;   // 右侧 AI 面板是否展开
     bool aiFull = false;   // 展开时是否全屏
     // 内置 MCP 服务：把已连接的会话暴露给 Claude Desktop / Cursor 等客户端。
-    // 只监听 127.0.0.1，配置（端口、令牌、权限）存在 ui.ini。
-    std::unique_ptr<McpServer> mcpServer;
-    bool mcpEnabled = false;
-    int mcpPort = 8765;
-    std::string mcpToken;
-    bool mcpAllowWrite = false;
-    bool mcpAllowCommand = false;
+    // 只监听 127.0.0.1；这几样就是 ui.ini 里的那几个键（开关、端口、令牌、权限），
+    // 菜单上的开停与权限处理在 ui_mcp_settings，服务本体在 src/mcp/。
+    mcpui::Server mcp;
     // 分栏宽度（0 = 按窗口自动算）；拖过分隔条后记住，存在 ~/.rshell/ui.ini
     int sidebarWanted = 0;  // 拖拽后的期望宽度（0 = 自动）
     int aiDockWanted = 0;
@@ -4184,24 +4181,24 @@ void loadUiLayout() {
                 continue;
             }
             if (key == "mcptoken") {
-                g_app.mcpToken = value;
+                g_app.mcp.token = value;
                 continue;
             }
             // 开关一律按开关读：写成 0 就是关，不能因为「0 就当没写」又变回开
             if (key == "mcp") {
-                g_app.mcpEnabled = parseBoolFlag(value, g_app.mcpEnabled);
+                g_app.mcp.enabled = parseBoolFlag(value, g_app.mcp.enabled);
                 continue;
             }
             if (key == "mcpwrite") {
-                g_app.mcpAllowWrite = parseBoolFlag(value, g_app.mcpAllowWrite);
+                g_app.mcp.allowWrite = parseBoolFlag(value, g_app.mcp.allowWrite);
                 continue;
             }
             if (key == "mcpcommand") {
-                g_app.mcpAllowCommand = parseBoolFlag(value, g_app.mcpAllowCommand);
+                g_app.mcp.allowCommand = parseBoolFlag(value, g_app.mcp.allowCommand);
                 continue;
             }
             if (key == "mcpport") {
-                g_app.mcpPort = parseIntRange(value, g_app.mcpPort, 1, 65535);
+                g_app.mcp.port = parseIntRange(value, g_app.mcp.port, 1, 65535);
                 continue;
             }
             if (key == "fscollapsed") {
@@ -4222,14 +4219,14 @@ void loadUiLayout() {
     auto envFlag = [](const char* name, bool& target) {
         if (const char* raw = std::getenv(name)) target = parseBoolFlag(raw, target);
     };
-    envFlag("RSHELL_MCP", g_app.mcpEnabled);
-    envFlag("RSHELL_MCP_WRITE", g_app.mcpAllowWrite);
-    envFlag("RSHELL_MCP_COMMAND", g_app.mcpAllowCommand);
+    envFlag("RSHELL_MCP", g_app.mcp.enabled);
+    envFlag("RSHELL_MCP_WRITE", g_app.mcp.allowWrite);
+    envFlag("RSHELL_MCP_COMMAND", g_app.mcp.allowCommand);
     if (const char* raw = std::getenv("RSHELL_MCP_PORT")) {
-        g_app.mcpPort = parseIntRange(raw, g_app.mcpPort, 1, 65535);
+        g_app.mcp.port = parseIntRange(raw, g_app.mcp.port, 1, 65535);
     }
     if (const char* raw = std::getenv("RSHELL_MCP_TOKEN")) {
-        if (*raw) g_app.mcpToken = raw;
+        if (*raw) g_app.mcp.token = raw;
     }
 }
 
@@ -4251,11 +4248,11 @@ void saveUiLayout() {
     out.number("aidock", aiLogical);
     out.flag("fscollapsed", g_app.fsCollapsed);
     out.flag("updatecheck", g_app.updateCheckOnStart);
-    out.flag("mcp", g_app.mcpEnabled);
-    out.number("mcpport", g_app.mcpPort);
-    out.flag("mcpwrite", g_app.mcpAllowWrite);
-    out.flag("mcpcommand", g_app.mcpAllowCommand);
-    if (!g_app.mcpToken.empty()) out.entry("mcptoken", g_app.mcpToken);
+    out.flag("mcp", g_app.mcp.enabled);
+    out.number("mcpport", g_app.mcp.port);
+    out.flag("mcpwrite", g_app.mcp.allowWrite);
+    out.flag("mcpcommand", g_app.mcp.allowCommand);
+    if (!g_app.mcp.token.empty()) out.entry("mcptoken", g_app.mcp.token);
     if (!g_app.editorPath.empty()) out.entry("editor", toUtf8(g_app.editorPath));
     placement::appendIni(g_app.windowPlacement, out);  // window / windowmax 那两行
     out.writeToFile(uiIniPath(), nullptr);
@@ -5920,13 +5917,13 @@ std::vector<popup::Item> buildMainMenu() {
                          g_app.editorPath.empty() ? L"选择文本编辑器…"
                                                   : L"更换文本编辑器…"));
     tools.push_back(sep());
-    tools.push_back(leaf(IDM_MCP, g_app.mcpEnabled ? L"MCP 服务 · 已开启" : L"MCP 服务 · 已关闭"));
-    tools.push_back(leaf(IDM_MCP_COPY, L"复制 MCP 连接信息", L"", g_app.mcpEnabled));
+    tools.push_back(leaf(IDM_MCP, g_app.mcp.enabled ? L"MCP 服务 · 已开启" : L"MCP 服务 · 已关闭"));
+    tools.push_back(leaf(IDM_MCP_COPY, L"复制 MCP 连接信息", L"", g_app.mcp.enabled));
     tools.push_back(leaf(IDM_MCP_WRITE,
-                         g_app.mcpAllowWrite ? L"MCP 允许写文件 · 已开启"
+                         g_app.mcp.allowWrite ? L"MCP 允许写文件 · 已开启"
                                              : L"MCP 允许写文件 · 已关闭"));
     tools.push_back(leaf(IDM_MCP_COMMAND,
-                         g_app.mcpAllowCommand ? L"MCP 允许执行命令 · 已开启"
+                         g_app.mcp.allowCommand ? L"MCP 允许执行命令 · 已开启"
                                                : L"MCP 允许执行命令 · 已关闭",
                          L"", true, true));
 
@@ -6216,13 +6213,9 @@ bool resolveMcpHost(const std::string& host, McpHostBinding& binding, std::strin
 }
 
 // 审批卡本体（卡片绘制与布局、排队、点完按钮唤醒等在另一头的 HTTP 线程）都在
-// ui_mcp_approval.{h,cpp}。下面只留 MCP 服务要的那句「问用户」，以及它够不到的两件事：
-// 主窗口在哪儿、程序是不是正在退出。
-
-bool approveMcpOperation(const ai::ToolRequestInfo& info, const std::string& hostLabel,
-                         const std::string& intent) {
-    return mcpui::requestApproval(info, hostLabel, intent);
-}
+// ui_mcp_approval.{h,cpp}；开关服务、改权限、生成令牌、复制连接信息在
+// ui_mcp_settings.{h,cpp}。下面只留这两层都够不到的东西：主窗口在哪儿、
+// 程序是不是正在退出、以及只有界面线程能做的「按会话名找工具后端」。
 
 mcpui::Host mcpApprovalHost() {
     mcpui::Host host;
@@ -6231,90 +6224,13 @@ mcpui::Host mcpApprovalHost() {
     return host;
 }
 
-std::wstring mcpClientInfo() {
-    std::wstring text = L"MCP 服务地址：http://127.0.0.1:" +
-                        std::to_wstring(g_app.mcpServer ? g_app.mcpServer->port() : g_app.mcpPort) +
-                        L"/mcp\nAuthorization: Bearer " + toWide(g_app.mcpToken) + L"\n\n";
-    text += L"已开启工具：list_dir、read_file";
-    if (g_app.mcpAllowWrite) text += L"、write_file";
-    if (g_app.mcpAllowCommand) text += L"、run_command";
-    text += L"\n\nhost 参数留空表示当前激活标签；填会话名可操作其它已打开的主机。";
-    return text;
-}
-
-// 启动/停止由 g_app.mcpEnabled 决定。interactive=true 表示用户刚点菜单，
-// 失败时可以直接弹提示；启动阶段只写状态栏，不打扰用户。
-void applyMcpSettings(bool interactive = false) {
-    if (!g_app.mcpEnabled) {
-        mcpui::cancelPending();
-        if (g_app.mcpServer && g_app.mcpServer->running()) {
-            g_app.mcpServer->stop();
-            setStatus(L"MCP 服务已关闭");
-        }
-        return;
-    }
-    if (!g_app.main || (g_app.mcpServer && g_app.mcpServer->running())) return;
-
-    bool newToken = false;
-    if (g_app.mcpToken.empty()) {
-        g_app.mcpToken = makeMcpToken();
-        newToken = true;
-    }
-    if (!g_app.mcpServer) g_app.mcpServer = std::make_unique<McpServer>();
-
-    McpServerConfig config;
-    config.port = g_app.mcpPort;
-    config.token = g_app.mcpToken;
-    config.allowWrite = g_app.mcpAllowWrite;
-    config.allowCommand = g_app.mcpAllowCommand;
-    config.approveHighRisk = approveMcpOperation;
-
-    std::string error;
-    if (!g_app.mcpServer->start(config, resolveMcpHost, error)) {
-        g_app.mcpEnabled = false;
-        const std::wstring message = L"MCP 服务启动失败：" + toWide(error);
-        setStatus(message, true);
-        if (interactive) messageWarn(L"MCP 服务启动失败", message);
-        return;
-    }
-
-    const std::wstring info = mcpClientInfo();
-    setStatus(L"MCP 服务已开启：http://127.0.0.1:" +
-              std::to_wstring(g_app.mcpServer->port()) + L"/mcp");
-    if (newToken) saveUiLayout();  // 令牌要落盘，下次启动才能保持同一份配置
-    if (interactive) {
-        copyTextToClipboard(info + L"\n\n（已复制到剪贴板）");
-        messageInfo(L"MCP 服务已开启", info + L"\n\n连接信息已复制到剪贴板。");
-    }
-}
-
-void toggleMcpServer() {
-    g_app.mcpEnabled = !g_app.mcpEnabled;
-    applyMcpSettings(true);
-    saveUiLayout();
-}
-
-void toggleMcpPermission(bool& flag) {
-    flag = !flag;
-    // 权限在启动时读入工具列表，改动后要重开监听才会生效。
-    if (g_app.mcpEnabled) {
-        mcpui::cancelPending();
-        if (g_app.mcpServer) g_app.mcpServer->stop();
-        applyMcpSettings(false);
-    }
-    saveUiLayout();
-    setStatus(g_app.mcpEnabled ? L"MCP 权限已更新" : L"已保存，MCP 服务未开启");
-}
-
-void copyMcpConnectionInfo() {
-    if (!g_app.mcpServer || !g_app.mcpServer->running()) {
-        messageInfo(L"MCP 服务未开启", L"先在「工具」菜单里打开 MCP 服务。");
-        return;
-    }
-    const std::wstring info = mcpClientInfo();
-    const bool copied = copyTextToClipboard(info);
-    messageInfo(L"MCP 连接信息",
-                info + (copied ? L"\n\n已复制到剪贴板。" : L"\n\n复制失败，请手动抄写。"));
+mcpui::ServerHost mcpSettingsHost() {
+    mcpui::ServerHost host;
+    host.mainWindow = []() { return g_app.main; };
+    host.status = [](const std::wstring& text, bool error) { setStatus(text, error); };
+    host.saved = []() { saveUiLayout(); };  // 新令牌、新权限都要写进 ui.ini
+    host.resolveHost = resolveMcpHost;
+    return host;
 }
 
 ai::AiTab* ensureAiPanel() {
@@ -7068,10 +6984,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             switch (id) {
                 case IDM_NEW_TAB: newSessionTab(); openSessionManager(); return 0;
         case IDM_AI_PANEL: toggleAiPanel(); return 0;
-                case IDM_MCP: toggleMcpServer(); return 0;
-                case IDM_MCP_COPY: copyMcpConnectionInfo(); return 0;
-                case IDM_MCP_WRITE: toggleMcpPermission(g_app.mcpAllowWrite); return 0;
-                case IDM_MCP_COMMAND: toggleMcpPermission(g_app.mcpAllowCommand); return 0;
+                case IDM_MCP: mcpui::toggleServer(g_app.mcp); return 0;
+                case IDM_MCP_COPY: mcpui::copyConnectionInfo(g_app.mcp); return 0;
+                case IDM_MCP_WRITE:
+                    mcpui::togglePermission(g_app.mcp, g_app.mcp.allowWrite);
+                    return 0;
+                case IDM_MCP_COMMAND:
+                    mcpui::togglePermission(g_app.mcp, g_app.mcp.allowCommand);
+                    return 0;
                 case IDM_CLOSE_TAB: closeSessionTab(g_activeTab); return 0;
                 case IDM_NEXT_TAB: cycleSessionTab(1); return 0;
                 case IDM_PREV_TAB: cycleSessionTab(-1); return 0;
@@ -7504,11 +7424,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_DESTROY:
             saveUiLayout();  // 退出前记住窗口位置/尺寸和分栏宽度
-            mcpui::cancelPending();
-            if (g_app.mcpServer) {
-                g_app.mcpServer->stop();
-                g_app.mcpServer.reset();
-            }
+            mcpui::shutdown(g_app.mcp);  // 排队的审批按拒绝处理，监听停掉
             KillTimer(hwnd, 1);
             finishUiAnimations();
             g_mainBackBuffer.reset();
@@ -7745,6 +7661,7 @@ int runGui(HINSTANCE inst, int showCommand) {
     vaultui::configure(vaultHost());
     updateui::configure(updateHost());  // 状态栏 / 重排 / 是否正在退出，都只读这里的 g_app
     mcpui::configure(mcpApprovalHost());  // 审批卡只要这两样：主窗口句柄、是否正在退出
+    mcpui::configureServer(mcpSettingsHost());  // 服务开关：再加状态栏、落盘、会话解析
 
     // 上次是最大化就还原最大化；启动参数明确要求最小化时仍然尊重启动参数
     if (restored && g_app.windowPlacement.maximized && showCommand != SW_SHOWMINIMIZED &&
@@ -7756,7 +7673,7 @@ int runGui(HINSTANCE inst, int showCommand) {
     UpdateWindow(window);
 
     // 内置 MCP 服务：上次开启过就随窗口一起启动（ui.ini 里 mcp=1）
-    applyMcpSettings();
+    mcpui::applyServer(g_app.mcp);
 
     // 布局定稿前会经历几次临时 resize（10x10 → 极小 → 正常），
     // 被顶出的空白行会写进回滚历史，表现为一启动就有“历史”和滚动条。

@@ -2106,7 +2106,7 @@ void mainMenuRegression() {
     check(tools[4].id == IDM_MCP && tools[5].id == IDM_MCP_COPY &&
               tools[6].id == IDM_MCP_WRITE && tools[7].id == IDM_MCP_COMMAND,
           "MCP controls live at the end of the tools submenu");
-    check(tools[4].text == (g_app.mcpEnabled ? L"MCP 服务 · 已开启" : L"MCP 服务 · 已关闭"),
+    check(tools[4].text == (g_app.mcp.enabled ? L"MCP 服务 · 已开启" : L"MCP 服务 · 已关闭"),
           "the MCP toggle shows its state");
 }
 
@@ -3775,7 +3775,7 @@ void mcpApprovalCardRegression() {
         bool approved = !allow;
         std::atomic<bool> finished{false};
         std::thread waiter([&] {
-            approved = approveMcpOperation(info, "8.148.6.178", "降低服务日志级别");
+            approved = mcpui::requestApproval(info, "8.148.6.178", "降低服务日志级别");
             finished.store(true);
         });
 
@@ -3827,6 +3827,67 @@ void mcpApprovalCardRegression() {
     runOnce(false, "MCP approval card is created for deny");
     runOnce(true, "MCP approval card is created for allow");
     if (!mainWasVisible) ShowWindow(g_app.main, SW_HIDE);
+}
+
+// MCP 服务开关（ui_mcp_settings）：起停、首次生成令牌后要落盘、改权限要重开监听。
+// 这里用探针自己的宿主（状态存字符串、落盘只数次数），所以不会真写 ~/.rshell/ui.ini。
+int g_mcpSavedCalls = 0;
+std::wstring g_mcpStatus;
+void mcpSavedProbe() { ++g_mcpSavedCalls; }
+void mcpStatusProbe(const std::wstring& text, bool) { g_mcpStatus = text; }
+
+void mcpServerSettingsRegression() {
+    mcpui::ServerHost host;
+    host.mainWindow = []() { return g_app.main; };
+    host.status = mcpStatusProbe;
+    host.saved = mcpSavedProbe;
+    host.resolveHost = resolveMcpHost;  // 只有界面线程能读会话标签数组
+    mcpui::configureServer(host);
+
+    mcpui::Server server;
+    server.port = 18765;  // 避开默认的 8765：真正的 rshell 可能正占着
+    server.enabled = true;
+
+    mcpui::applyServer(server);  // 启动阶段：只写状态栏，不弹提示
+    check(server.instance && server.instance->running(), "enabling MCP starts the listener");
+    check(server.instance && server.instance->port() == server.port,
+          "MCP listens on the configured port");
+    check(!server.token.empty(), "the first start generates an access token");
+    check(g_mcpSavedCalls == 1, "a new token is saved immediately");
+    check(g_mcpStatus.find(L"\u5df2\u5f00\u542f") != std::wstring::npos,
+          "startup writes the status bar only");
+
+    mcpui::applyServer(server);  // 已经开着：什么都不做
+    check(server.instance && server.instance->running(), "the listener survives a repeat call");
+    check(g_mcpSavedCalls == 1, "a running service is not restarted");
+
+    mcpui::togglePermission(server, server.allowWrite);
+    check(server.allowWrite, "the write permission toggles");
+    check(server.instance && server.instance->running(),
+          "a permission change restarts the listener so it takes effect");
+    check(g_mcpSavedCalls == 2, "a permission change is saved");
+    check(g_mcpStatus.find(L"\u6743\u9650\u5df2\u66f4\u65b0") != std::wstring::npos,
+          "a permission change reports the new state");
+
+    mcpui::toggleServer(server);
+    check(!server.enabled, "the menu toggle turns the service off");
+    check(!server.instance || !server.instance->running(), "turning it off stops the listener");
+    check(g_mcpSavedCalls == 3, "turning the service off is saved");
+    check(g_mcpStatus.find(L"\u5df2\u5173\u95ed") != std::wstring::npos,
+          "turning it off says so in the status bar");
+
+    server.enabled = true;  // 相当于 ui.ini 里 mcp=1 且 mcptoken 已有值
+    const std::string storedToken = server.token;
+    mcpui::applyServer(server);
+    check(server.instance && server.instance->running(),
+          "a stored token starts the service again without a new one");
+    check(server.token == storedToken, "a stored token is not rotated");
+    check(g_mcpSavedCalls == 3, "a stored token does not trigger another save");
+
+    mcpui::shutdown(server);
+    check(!server.instance || !server.instance->running(), "shutdown stops the listener");
+
+    mcpui::configureServer(mcpSettingsHost());  // 后面的测试用真正的宿主
 }
 
 // 后台触发的模态框：owner 是隐藏/最小化窗口时，对话框也必须落在可见工作区，
@@ -3932,6 +3993,7 @@ int main(int argc, char** argv) {
         // MCP 审批卡同理：主窗口句柄和「是不是正在退出」都得交进去，
         // 没交的话 requestApproval() 连该把卡片投给谁都找不到。
         mcpui::configure(mcpApprovalHost());
+        mcpui::configureServer(mcpSettingsHost());
         tweenRegression();
         stateRegression();
         shellOutputBufferRegression();
@@ -3985,6 +4047,7 @@ int main(int argc, char** argv) {
         windowPlacementRegression();
         dialogPlacementRegression();
         mcpApprovalCardRegression();
+        mcpServerSettingsRegression();
         buttonAndConnectionAnimationRegression();
         aiOpenAnimationRegression();
         mainPartialPaintRegression();

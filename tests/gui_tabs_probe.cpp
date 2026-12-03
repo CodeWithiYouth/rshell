@@ -393,15 +393,15 @@ void terminalPartialPaintRegression() {
     HBITMAP partialBitmap = CreateDIBSection(partial, &info, DIB_RGB_COLORS, &partialPixels, nullptr, 0);
     HGDIOBJ refOld = SelectObject(reference, refBitmap), partOld = SelectObject(partial, partialBitmap);
     g_app.cursorOn = true;
-    drawTerminalGrid(partial, width, height, true, true);
+    termpaint::drawGrid(partial, terminalPaintFrame(), width, height, true, true);
     g_app.cursorOn = false;
     const int top = g_app.termPadY + g_app.termData.cursorRow() * g_app.cellH;
     const RECT row{g_app.termPadX, top, width - g_app.scrollbarW, top + g_app.cellH};
     const int saved = SaveDC(partial);
     IntersectClipRect(partial, row.left, row.top, row.right, row.bottom);
-    drawTerminalGrid(partial, width, height, true, true, &row);
+    termpaint::drawGrid(partial, terminalPaintFrame(), width, height, true, true, &row);
     RestoreDC(partial, saved);
-    drawTerminalGrid(reference, width, height, true, true);
+    termpaint::drawGrid(reference, terminalPaintFrame(), width, height, true, true);
     GdiFlush();
     const bool equal = refPixels && partialPixels &&
         std::memcmp(refPixels, partialPixels, width * height * 4) == 0;
@@ -410,6 +410,55 @@ void terminalPartialPaintRegression() {
     g_app.termData = std::move(savedTerminal);
     g_app.currentSession = savedSession; g_app.cursorOn = savedCursor;
     check(equal, "partial cursor repaint matches a full repaint pixel for pixel");
+}
+
+// 选区与组字串交给绘制层时的换算：往回拖鼠标、单行、跨行三种情形都要判定一致
+void terminalPaintFrameRegression() {
+    const bool hadSelection = g_app.hasSelection;
+    const std::size_t hadStartLine = g_app.selStartLine, hadEndLine = g_app.selEndLine;
+    const int hadStartCol = g_app.selStartCol, hadEndCol = g_app.selEndCol;
+
+    auto select = [&](std::size_t line0, int col0, std::size_t line1, int col1) {
+        g_app.hasSelection = true;
+        g_app.selStartLine = line0;
+        g_app.selStartCol = col0;
+        g_app.selEndLine = line1;
+        g_app.selEndCol = col1;
+        return terminalPaintFrame().selection;
+    };
+
+    const termpaint::Selection row = select(3, 5, 3, 9);
+    check(row.covers(3, 5) && row.covers(3, 8) && !row.covers(3, 4) && !row.covers(3, 9) &&
+              !row.covers(2, 5) && !row.covers(4, 9),
+          "a single-row selection covers exactly its columns");
+    const termpaint::Selection rowBack = select(3, 9, 3, 5);
+    check(rowBack.covers(3, 5) && rowBack.covers(3, 8) && !rowBack.covers(3, 4) &&
+              !rowBack.covers(3, 9),
+          "dragging a selection backwards covers the same single row");
+
+    const termpaint::Selection block = select(2, 7, 5, 3);
+    check(block.covers(2, 7) && block.covers(2, 79) && !block.covers(2, 6) && block.covers(3, 0) &&
+              block.covers(4, 79) && block.covers(5, 0) && block.covers(5, 2) &&
+              !block.covers(5, 3) && !block.covers(1, 79) && !block.covers(6, 0),
+          "a multi-row selection cuts only its first and last row at their columns");
+    const termpaint::Selection blockBack = select(5, 3, 2, 7);
+    check(blockBack.covers(2, 7) && !blockBack.covers(2, 6) && blockBack.covers(3, 0) &&
+              blockBack.covers(5, 2) && !blockBack.covers(5, 3),
+          "dragging a multi-row selection backwards cuts the same two rows");
+
+    g_app.hasSelection = false;
+    check(!terminalPaintFrame().selection.covers(3, 5), "no selection means no highlight");
+
+    g_app.hasSelection = hadSelection;
+    g_app.selStartLine = hadStartLine;
+    g_app.selEndLine = hadEndLine;
+    g_app.selStartCol = hadStartCol;
+    g_app.selEndCol = hadEndCol;
+
+    // 组字串占多少列（汉字两列）：输入法候选框摆位靠它，组字覆盖层也靠它
+    check(termpaint::compositionCells(L"") == 0, "an empty composition takes no cells");
+    check(termpaint::compositionCells(L"ni hao") == 6, "ascii pinyin takes one cell per letter");
+    check(termpaint::compositionCells(L"你好ab") == 6, "a composed hanzi takes two cells each");
 }
 
 void aiOpenAnimationRegression() {
@@ -3888,6 +3937,7 @@ int main(int argc, char** argv) {
         shellOutputBufferRegression();
         terminalReceiveRegression();
         terminalPartialPaintRegression();
+        terminalPaintFrameRegression();
         panelScrollRegression();
         panelReasoningGroupingRegression();
         panelReadingAnchorRegression();

@@ -66,6 +66,7 @@
 #include "ui_placement.h"
 #include "ui_update.h"
 #include "ui_mcp_approval.h"
+#include "ui_terminal_paint.h"
 #include "ui_post.h"
 #include "ui_prompt.h"
 #include "ui_secrets.h"
@@ -431,7 +432,7 @@ struct App : SessionState {
     int swallowChar = -1;
 
     // ---- 输入法组字串 ----
-    // 组字串由终端自己画（见 drawImeComposition）：输入法自带的组字窗口正好
+    // 组字串由终端自己画（见 ui_terminal_paint.cpp）：输入法自带的组字窗口正好
     // 贴在光标格上，会把光标整个盖住，打字时看起来像“光标不闪了”。
     // imeCursorPos 是 IME 给的 GCS_CURSORPOS，单位是 UTF-16 码元。
     std::wstring imeComposition;
@@ -696,6 +697,8 @@ HFONT createFontChecked(int pixelSize, int weight, const wchar_t* face) {
     return available ? ui::makeFont(pixelSize, weight, face) : nullptr;
 }
 
+HFONT fontForChar(HDC dc, char32_t ch, bool bold);  // 定义在下面；交出去给 ui_terminal_paint
+
 void createFonts() {
     if (g_app.font) DeleteObject(g_app.font);
     if (g_app.fontBold) DeleteObject(g_app.fontBold);
@@ -755,6 +758,14 @@ void createFonts() {
                         dlg::Fonts{g_app.uiFont, g_app.uiFontBold, g_app.titleFont, g_app.tinyFont,
                                    g_app.font},
                         g_app.uiTextH);
+
+    // 终端网格的绘制层（ui_terminal_paint.h）同理：字体重建后把字体挑选和兜底字体交过去。
+    // 字形缓存仍归这里（fontForChar 在绘制热路径上，别让它跨编译单元）。
+    termpaint::Host paintHost;
+    paintHost.fontFor = fontForChar;
+    paintHost.mono = g_app.font;
+    paintHost.monoBold = g_app.fontBold;
+    termpaint::configure(paintHost);
 }
 
 // 字体是否包含该码点的字形。
@@ -838,324 +849,34 @@ using rshell::ui::wrappedHeight;
 void startGdiplus() { rshell::ui::initGdiplus(); }
 void stopGdiplus() { rshell::ui::shutdownGdiplus(); }
 
-bool isSelectedLine(std::size_t line, int col) {
-    if (!g_app.hasSelection) return false;
-    std::size_t from = std::min(g_app.selStartLine, g_app.selEndLine);
-    std::size_t to = std::max(g_app.selStartLine, g_app.selEndLine);
-    if (line < from || line > to) return false;
-    if (from == to) {
-        int lo = std::min(g_app.selStartCol, g_app.selEndCol);
-        int hi = std::max(g_app.selStartCol, g_app.selEndCol);
-        return col >= lo && col < hi;
-    }
-    if (line == from) {
-        int lo = (g_app.selStartLine <= g_app.selEndLine) ? g_app.selStartCol : g_app.selEndCol;
-        return col >= lo;
-    }
-    if (line == to) {
-        int hi = (g_app.selStartLine <= g_app.selEndLine) ? g_app.selEndCol : g_app.selStartCol;
-        return col < hi;
-    }
-    return true;
+// 网格怎么画（底色分段、文字按前景色/属性/字体切段、逐字符步进、下划线、搜索高亮、
+// 选区反色、方块光标、输入法组字覆盖层、滚动条滑块）都在 ui_terminal_paint.{h,cpp}。
+// 这里只把「这一帧要用的东西」从 App 抄一份交过去：几何、选区、搜索命中、组字串。
+
+termpaint::Frame terminalPaintFrame() {
+    termpaint::Frame frame;
+    frame.term = &g_app.termData;
+    frame.layout = termpaint::Layout{g_app.cellW, g_app.cellH, g_app.ascent, g_app.termPadX,
+                                     g_app.termPadY, g_app.scrollbarW};
+    // 往回拖鼠标时起点比终点晚，排成「首行/首列 + 末行/末列」再交出去
+    const bool forward = g_app.selStartLine <= g_app.selEndLine;
+    const bool singleLine = g_app.selStartLine == g_app.selEndLine;
+    frame.selection.active = g_app.hasSelection;
+    frame.selection.fromLine = std::min(g_app.selStartLine, g_app.selEndLine);
+    frame.selection.toLine = std::max(g_app.selStartLine, g_app.selEndLine);
+    frame.selection.fromCol = singleLine ? std::min(g_app.selStartCol, g_app.selEndCol)
+                                         : (forward ? g_app.selStartCol : g_app.selEndCol);
+    frame.selection.toCol = singleLine ? std::max(g_app.selStartCol, g_app.selEndCol)
+                                       : (forward ? g_app.selEndCol : g_app.selStartCol);
+    frame.search.matches = g_app.searchOpen ? &g_app.searchMatches : nullptr;
+    frame.search.index = g_app.searchIndex;
+    frame.composition.text = &g_app.imeComposition;
+    frame.composition.caretUnit = g_app.imeCursorPos;
+    frame.cursorOn = g_app.cursorOn;
+    frame.scrollbarHot = g_app.sbHover || g_app.sbDrag;
+    return frame;
 }
 
-void appendUtf16(std::wstring& out, char32_t ch) {
-    if (ch < 0x10000) {
-        out.push_back(static_cast<wchar_t>(ch));
-    } else {
-        char32_t v = ch - 0x10000;
-        out.push_back(static_cast<wchar_t>(0xD800 + (v >> 10)));
-        out.push_back(static_cast<wchar_t>(0xDC00 + (v & 0x3FF)));
-    }
-}
-
-// 组字串里的一个字符：码点、在 UTF-16 串里的下标（GCS_CURSORPOS 的单位）、列宽
-struct ImeGlyph {
-    char32_t ch = U' ';
-    std::size_t unit = 0;
-    int width = 1;
-};
-
-std::vector<ImeGlyph> decodeImeComposition() {
-    std::vector<ImeGlyph> glyphs;
-    const std::wstring& text = g_app.imeComposition;
-    for (std::size_t i = 0; i < text.size();) {
-        char32_t ch = text[i];
-        std::size_t next = i + 1;
-        if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < text.size()) {
-            const char32_t low = text[i + 1];
-            if (low >= 0xDC00 && low <= 0xDFFF) {
-                ch = 0x10000 + ((ch - 0xD800) << 10) + (low - 0xDC00);
-                next = i + 2;
-            }
-        }
-        ImeGlyph g;
-        g.ch = ch;
-        g.unit = i;
-        // 组字串里的拼音/汉字按终端列宽算，宽字符占两列
-        g.width = std::max(1, Terminal::charWidth(ch));
-        glyphs.push_back(g);
-        i = next;
-    }
-    return glyphs;
-}
-
-// 输入法组字串（正在敲的拼音）由终端自己画在光标格上，带下划线表示“尚未提交”；
-// 光标用终端自己的方块光标，跟着 IME 报告的组字位置一起闪。
-// 这样光标不会被输入法的组字窗口盖住，字高行高也与网格完全对齐。
-void drawImeComposition(HDC mem, int padX, int padY, int cw, int ch) {
-    Terminal& term = g_app.termData;
-    const int cols = term.cols();
-    const int x0 = padX + term.cursorCol() * cw;
-    const int y0 = padY + term.cursorRow() * ch;
-
-    const std::vector<ImeGlyph> glyphs = decodeImeComposition();
-    std::vector<int> glyphCol;  // 每个字符相对组字串起点的列
-    glyphCol.reserve(glyphs.size());
-    int total = 0;
-    for (const ImeGlyph& g : glyphs) {
-        glyphCol.push_back(total);
-        total += g.width;
-    }
-
-    // 组字光标停在哪个字符前面（GCS_CURSORPOS 是 UTF-16 下标）
-    int caretCol = total;
-    for (std::size_t i = 0; i < glyphs.size(); ++i) {
-        if (static_cast<int>(glyphs[i].unit) >= g_app.imeCursorPos) {
-            caretCol = glyphCol[i];
-            break;
-        }
-    }
-
-    SetBkMode(mem, TRANSPARENT);
-    SetTextAlign(mem, TA_LEFT | TA_BASELINE);
-    for (std::size_t i = 0; i < glyphs.size(); ++i) {
-        const ImeGlyph& g = glyphs[i];
-        const int col = glyphCol[i];
-        if (col >= cols) break;
-        const int x = x0 + col * cw;
-        const int w = std::min(g.width, cols - col) * cw;
-        fillRect(mem, RECT{x, y0, x + w, y0 + ch}, term.theme().bg);
-
-        std::wstring one;
-        appendUtf16(one, g.ch);
-        std::vector<INT> dx(one.size(), static_cast<INT>(w));
-        HFONT f = fontForChar(mem, g.ch, false);
-        HGDIOBJ oldFont = SelectObject(mem, f ? f : g_app.font);
-        SetTextColor(mem, toColorRef(term.theme().fg));
-        ExtTextOutW(mem, x, y0 + g_app.ascent, 0, nullptr, one.c_str(),
-                    static_cast<UINT>(one.size()), dx.data());
-        // 下划线：和真实终端一致，表示这段还没提交
-        HPEN pen = CreatePen(PS_SOLID, 1, toColorRef(term.theme().fg));
-        HGDIOBJ oldPen = SelectObject(mem, pen);
-        MoveToEx(mem, x, y0 + ch - 2, nullptr);
-        LineTo(mem, x + w, y0 + ch - 2);
-        SelectObject(mem, oldPen);
-        DeleteObject(pen);
-        SelectObject(mem, oldFont);
-    }
-
-    // 闪烁熄灭的那半个周期不画方块，光标看起来才是在闪
-    if (!g_app.cursorOn) return;
-    const int caret = std::clamp(caretCol, 0, std::max(0, cols - 1));
-    const int cx = x0 + caret * cw;
-    fillRect(mem, RECT{cx, y0, cx + cw, y0 + ch}, term.theme().cursor);
-    // 方块里的字符用底色再描一遍，否则光标格是空的
-    for (std::size_t i = 0; i < glyphs.size(); ++i) {
-        const ImeGlyph& g = glyphs[i];
-        const int col = glyphCol[i];
-        if (caret < col || caret >= col + g.width) continue;
-        std::wstring one;
-        appendUtf16(one, g.ch);
-        std::vector<INT> dx(one.size(), static_cast<INT>(g.width * cw));
-        HFONT f = fontForChar(mem, g.ch, false);
-        HGDIOBJ oldFont = SelectObject(mem, f ? f : g_app.font);
-        SetTextColor(mem, toColorRef(term.theme().bg));
-        ExtTextOutW(mem, x0 + col * cw, y0 + g_app.ascent, 0, nullptr, one.c_str(),
-                    static_cast<UINT>(one.size()), dx.data());
-        SelectObject(mem, oldFont);
-        break;
-    }
-}
-
-// 把终端网格绘制到指定 DC（WM_PAINT 与离屏渲染工具 --render 共用同一份逻辑）
-void drawTerminalGrid(HDC mem, int width, int height, bool focused, bool chrome = false,
-                      const RECT* dirty = nullptr) {
-    Terminal& term = g_app.termData;
-    const int cols = term.cols();
-    const int cw = g_app.cellW;
-    const int ch = g_app.cellH;
-    // chrome=true：窗口内绘制，终端是一张圆角卡片，四周留白、右侧留滚动条；
-    // chrome=false：--render 离屏出图，保持 1:1 纯网格，便于回归比对。
-    const int padX = chrome ? g_app.termPadX : 0;
-    const int padY = chrome ? g_app.termPadY : 0;
-    const int sbW = chrome ? g_app.scrollbarW : 0;
-    const int rows = std::max(1, (height - padY * 2) / (ch > 0 ? ch : 1));
-
-    if (chrome) {
-        fillRect(mem, RECT{0, 0, width, height}, ui::bgApp);
-        fillRoundRect(mem, RECT{0, 0, width - 1, height - 1}, dp(10), term.theme().bg, ui::border);
-    } else {
-        fillRect(mem, RECT{0, 0, width, height}, term.theme().bg);
-    }
-
-    const std::size_t history = term.scrollbackCount();
-    const int offset = std::min<int>(term.scrollOffset(), static_cast<int>(history));
-    const std::size_t firstLine = history - static_cast<std::size_t>(offset);
-    std::vector<std::uint32_t> searchColors;
-    if (chrome && g_app.searchOpen && !g_app.searchMatches.empty()) {
-        searchColors.resize(static_cast<std::size_t>(rows * cols));
-        auto it = std::lower_bound(g_app.searchMatches.begin(), g_app.searchMatches.end(), firstLine,
-                                  [](const TerminalMatch& m, std::size_t line) { return m.line < line; });
-        for (; it != g_app.searchMatches.end() && it->line < firstLine + rows; ++it) {
-            const bool current = it - g_app.searchMatches.begin() == g_app.searchIndex;
-            for (int col = it->column; col < std::min(cols, it->column + it->width); ++col)
-                searchColors[(it->line - firstLine) * cols + col] = current ? ui::warn : 0x514326;
-        }
-    }
-    auto searchColor = [&](int row, int col) -> std::uint32_t {
-        return searchColors.empty() ? 0 : searchColors[static_cast<std::size_t>(row * cols + col)];
-    };
-    SetBkMode(mem, TRANSPARENT);
-    // 基线对齐：不同回退字体的 ascent 不同，按基线绘制才能保证同一行文字上下对齐
-    SetTextAlign(mem, TA_LEFT | TA_BASELINE);
-
-    const int firstRow = dirty ? std::clamp(static_cast<int>(dirty->top - padY) / ch, 0, rows) : 0;
-    const int lastRow = dirty ? std::clamp(static_cast<int>(dirty->bottom - padY + ch - 1) / ch, 0, rows) : rows;
-    for (int row = firstRow; row < lastRow; ++row) {
-        const std::size_t lineIndex = firstLine + static_cast<std::size_t>(row);
-        const std::vector<Cell>& cells = term.lineAt(lineIndex);
-        if (cells.empty()) continue;
-        const int y = row * ch;
-        const int ty = y + g_app.ascent;
-
-        int col = 0;
-        while (col < cols) {
-            std::uint32_t bg = term.theme().bg;
-            if (col < static_cast<int>(cells.size())) {
-                const Cell& c = cells[static_cast<std::size_t>(col)];
-                bg = (c.flags & kFlagReverse) ? c.fg : c.bg;
-            }
-            if (searchColor(row, col)) bg = searchColor(row, col);
-            if (isSelectedLine(lineIndex, col)) bg = term.theme().selection;
-            int end = col + 1;
-            while (end < cols) {
-                std::uint32_t other = term.theme().bg;
-                if (end < static_cast<int>(cells.size())) {
-                    const Cell& c = cells[static_cast<std::size_t>(end)];
-                    other = (c.flags & kFlagReverse) ? c.fg : c.bg;
-                }
-                if (searchColor(row, end)) other = searchColor(row, end);
-                if (isSelectedLine(lineIndex, end)) other = term.theme().selection;
-                if (other != bg) break;
-                ++end;
-            }
-            SetBkColor(mem, toColorRef(bg));
-            RECT r{padX + col * cw, padY + y, padX + end * cw, padY + y + ch};
-            ExtTextOutW(mem, padX + col * cw, padY + y, ETO_OPAQUE, &r, L"", 0, nullptr);
-            col = end;
-        }
-
-        col = 0;
-        while (col < cols && col < static_cast<int>(cells.size())) {
-            const Cell& first = cells[static_cast<std::size_t>(col)];
-            std::uint32_t fg = (first.flags & kFlagReverse) ? first.bg : first.fg;
-            if (searchColor(row, col)) fg = searchColor(row, col) == ui::warn ? 0x10141D : ui::text;
-            if (isSelectedLine(lineIndex, col)) fg = term.theme().fg;
-            const std::uint8_t flags = first.flags;
-            const bool bold = (flags & kFlagBold) != 0;
-            std::wstring text;
-            std::vector<INT> dx;
-            const int startCol = col;
-            int end = col;
-            HFONT runFont = nullptr;  // 本段实际使用的字体（缺字形时会切到回退字体）
-            while (end < cols && end < static_cast<int>(cells.size())) {
-                const Cell& c = cells[static_cast<std::size_t>(end)];
-                std::uint32_t cfg = (c.flags & kFlagReverse) ? c.bg : c.fg;
-                if (searchColor(row, end)) cfg = searchColor(row, end) == ui::warn ? 0x10141D : ui::text;
-                if (isSelectedLine(lineIndex, end)) cfg = term.theme().fg;
-                const bool sameStyle = (cfg == fg) &&
-                                       ((c.flags & ~kFlagWideTail) == (flags & ~kFlagWideTail));
-                if (end > startCol && !sameStyle) break;
-                if (!(c.flags & kFlagWideTail)) {
-                    const char32_t ch32 = c.ch == 0 ? U' ' : c.ch;
-                    // 字体也要参与分段：Consolas 没有 ❯/▶/⏵ 和中文，必须换成有字形的字体
-                    HFONT want = fontForChar(mem, ch32, bold);
-                    if (end > startCol && want != runFont) break;
-                    runFont = want;
-                    const std::size_t before = text.size();
-                    appendUtf16(text, ch32);
-                    const int cellSpan = (c.flags & kFlagWide) ? 2 : 1;
-                    dx.push_back(static_cast<INT>(cellSpan * cw));
-                    for (std::size_t k = before + 1; k < text.size(); ++k) dx.push_back(0);
-                }
-                ++end;
-            }
-            if (!text.empty()) {
-                SetTextColor(mem, toColorRef(fg));
-                HGDIOBJ oldFont =
-                    SelectObject(mem, runFont ? runFont : (bold ? g_app.fontBold : g_app.font));
-                // 显式给出每个字符的步进，保证与字符网格严格对齐：
-                // 让 GDI 自己累加字宽会在长行上产生亚像素漂移，TUI 的边框会错位。
-                ExtTextOutW(mem, padX + startCol * cw, padY + ty, 0, nullptr, text.c_str(),
-                            static_cast<UINT>(text.size()), dx.data());
-                if (flags & kFlagUnderline) {
-                    HPEN pen = CreatePen(PS_SOLID, 1, toColorRef(fg));
-                    HGDIOBJ oldPen = SelectObject(mem, pen);
-                    MoveToEx(mem, padX + startCol * cw, padY + y + ch - 2, nullptr);
-                    LineTo(mem, padX + end * cw, padY + y + ch - 2);
-                    SelectObject(mem, oldPen);
-                    DeleteObject(pen);
-                }
-                SelectObject(mem, oldFont);
-            }
-            col = end;
-        }
-    }
-
-    // 光标 / 输入法组字串：正在组字时先画组字覆盖层，光标跟着 IME 的组字位置闪
-    if (focused && offset == 0 && !g_app.imeComposition.empty()) {
-        drawImeComposition(mem, padX, padY, cw, ch);
-    } else if (focused && g_app.cursorOn && term.cursorVisible() && offset == 0) {
-        const int cx = padX + term.cursorCol() * cw;
-        const int cy = padY + term.cursorRow() * ch;
-        RECT cr{cx, cy, cx + cw, cy + ch};
-        HBRUSH brush = CreateSolidBrush(toColorRef(term.theme().cursor));
-        FillRect(mem, &cr, brush);
-        DeleteObject(brush);
-        wchar_t glyph[2] = {L' ', 0};
-        const std::vector<Cell>& cells =
-            term.lineAt(history + static_cast<std::size_t>(term.cursorRow()));
-        if (term.cursorCol() < static_cast<int>(cells.size())) {
-            char32_t c = cells[static_cast<std::size_t>(term.cursorCol())].ch;
-            if (c > 0 && c < 0x10000) glyph[0] = static_cast<wchar_t>(c);
-        }
-        SetTextColor(mem, toColorRef(term.theme().bg));
-        HFONT cf = fontForChar(mem, static_cast<char32_t>(glyph[0]), false);
-        HGDIOBJ oldFont = SelectObject(mem, cf ? cf : g_app.font);
-        ExtTextOutW(mem, cx, cy + g_app.ascent, 0, nullptr, glyph, 1, nullptr);
-        SelectObject(mem, oldFont);
-    }
-
-    // 自绘滚动条：只在有历史输出时出现，滑块位置从底部算（offset=0 贴底）
-    if (chrome && sbW > 0) {
-        const int visible = term.rows();
-        const int maxOffset = static_cast<int>(history);
-        const int total = visible + maxOffset;
-        if (maxOffset > 0 && total > visible) {
-            const int trackTop = padY;
-            const int trackBottom = height - padY;
-            const int trackH = std::max(dp(20), trackBottom - trackTop);
-            const int thumbH = std::clamp(trackH * visible / total, dp(26), trackH);
-            const int pos = maxOffset - offset;
-            const int thumbY = trackTop + (trackH - thumbH) * pos / maxOffset;
-            RECT thumb{width - sbW + dp(3), thumbY, width - dp(3), thumbY + thumbH};
-            const bool active = g_app.sbHover || g_app.sbDrag;
-            fillRoundRect(mem, thumb, sbW / 2,
-                          ui::mix(ui::textFaint, term.theme().bg, active ? 0.62 : 0.34));
-        }
-    }
-}
 
 class TerminalDisplayScope {
 public:
@@ -1194,7 +915,8 @@ void paintTerminal(HWND hwnd) {
     const int paintState = SaveDC(back.dc());
     IntersectClipRect(back.dc(), ps.rcPaint.left, ps.rcPaint.top,
                       ps.rcPaint.right, ps.rcPaint.bottom);
-    drawTerminalGrid(back.dc(), width, height, GetFocus() == hwnd, true, &ps.rcPaint);
+    termpaint::drawGrid(back.dc(), terminalPaintFrame(), width, height,
+                          GetFocus() == hwnd, true, &ps.rcPaint);
     // 仅在首次打开的空终端显示引导，保留断开后的全部输出。
     if (g_app.currentSession.empty() && !g_app.connecting && !g_app.shell->running() &&
         g_app.termData.scrollbackCount() == 0 && width >= dp(320) && height >= dp(220)) {
@@ -1276,7 +998,7 @@ bool renderDumpToBmp(const std::wstring& dumpPath, const std::wstring& outPath, 
         return false;
     }
     HGDIOBJ oldBmp = SelectObject(mem, bmp);
-    drawTerminalGrid(mem, width, height, false);
+    termpaint::drawGrid(mem, terminalPaintFrame(), width, height, false);
     GdiFlush();
 
     // 诊断：RSHELL_FONT_DEBUG=1 时把「码点 -> 实际字体」写到 <out>.fonts.txt，
@@ -1721,7 +1443,7 @@ bool handleKeyDown(HWND hwnd, WPARAM key, bool alt) {
 // 自绘终端没有系统光标（没有 CreateCaret），IMM 无从得知组字窗口该摆在哪，
 // 于是组字串和候选框会落到屏幕左上角 (0,0)。这里把终端光标所在的格子告诉
 // 输入法：COMPOSITIONFORM / CANDIDATEFORM 用的都是客户区坐标，与
-// drawTerminalGrid 里画光标的那套坐标保持一致。
+// termpaint::drawGrid 里画光标的那套坐标保持一致。
 void updateImeWindow(HWND hwnd) {
     HIMC imc = ImmGetContext(hwnd);
     if (!imc) return;
@@ -1746,8 +1468,7 @@ void updateImeWindow(HWND hwnd) {
 
     // 候选列表：把整段组字串标成「别遮住」，输入法会贴着这块摆，
     // 而不是像 CFS_CANDIDATEPOS 那样直接压在拼音上。
-    int compCells = 0;
-    for (const ImeGlyph& g : decodeImeComposition()) compCells += g.width;
+    const int compCells = termpaint::compositionCells(g_app.imeComposition);
     const int areaLimit = std::max(cw, static_cast<int>(rc.right) - cx);
     const int areaW = std::min(std::max(cw * 2, compCells * cw), areaLimit);
     CANDIDATEFORM cand{};
@@ -1884,7 +1605,7 @@ LRESULT CALLBACK terminalProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_IME_STARTCOMPOSITION:
             // 组字开始：清掉上一次的组字串，把候选框挪到终端光标处。
-            // 组字串交给终端自己画（见 drawImeComposition），输入法自己的组字窗口
+            // 组字串交给终端自己画（见 ui_terminal_paint.cpp），输入法自己的组字窗口
             // 会被 WM_IME_SETCONTEXT 关掉，否则它正好盖住光标。
             g_app.imeComposition.clear();
             g_app.imeCursorPos = 0;

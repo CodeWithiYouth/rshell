@@ -1055,11 +1055,11 @@ void RemoteFs::runSample() {
                 double* targets[] = {&stats.load1, &stats.load5, &stats.load15};
                 for (std::size_t i = 0; i < words.size() && i < 3; ++i) {
                     const std::string& word = words[i];
-                    char* end = nullptr;
-                    const double value = std::strtod(word.c_str(), &end);
-                    if (end == word.c_str()) break;
+                    double value = 0.0;
+                    const std::size_t used = parseDecimal(word, value);
+                    if (used == 0) break;
                     *targets[i] = value;
-                    if (*end != '\0') break;
+                    if (used != word.size()) break;
                 }
                 break;
             }

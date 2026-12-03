@@ -1,9 +1,10 @@
 // ai_json.cpp
 #include "ai_json.h"
 
+#include "util.h"  // parseDecimal：JSON 数字走它，不走 libc 的 strtod
+
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 namespace rshell::ai {
@@ -245,9 +246,10 @@ private:
         }
         if (!digits) return fail("期望数字");
         const std::string literalText(text_.substr(start, pos_ - start));
-        char* end = nullptr;
-        const double value = std::strtod(literalText.c_str(), &end);
-        if (end == literalText.c_str() || *end != '\0') return fail("数字格式不合法");
+        double value = 0.0;
+        const std::size_t used = parseDecimal(literalText, value);
+        // 一个字符都没吃进去，或者只吃了前半截（"1.2.3"、"1e"），都算不合法
+        if (used == 0 || used != literalText.size()) return fail("数字格式不合法");
         out = Json::number(value);
         return true;
     }

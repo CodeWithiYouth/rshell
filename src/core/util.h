@@ -169,6 +169,22 @@ std::string formatProgress(std::uint64_t done, std::uint64_t total,
 std::string formatMode(unsigned int mode);             // -rw-r--r-- / drwxr-xr-x
 std::string formatTimestamp(std::int64_t unixSeconds); // 2026-10-20 14:30
 
+// ---------------------------------------------------------------- 数字解析
+// 十进制 → double。返回吃进去的字符数（0 = 开头就不是数字），剩下多少由调用方
+// 自己判断 —— 和 strtod 的 end 参数一个意思，调用方靠它区分「不是数字」和
+// 「中途只吃了一半」。
+//
+// 不用 libc 的 strtod：它为了「任何输入都精确舍入」把大整数除法、十进制幂表和
+// locale 锁整套带进来，实测只在 GUI 里就占 12,288 字节。rshell 要解析的数字只有
+// 两处：JSON 里的（token 数、耗时、工具参数）和 /proc 的负载值。
+//
+// 精度：按顺序收最多 18 位有效数字，多余的位只记数量、按比例缩放。收进来的位数
+// 在 2^53 以内、且缩放只用 10 的幂（double 精确到 1e22）时结果是正确舍入的，
+// 和 strtod 逐位相同；|指数| 超过 22 时改成连乘，误差几个 ULP 以内。
+// 不认十六进制浮点（0x1p3）、inf、nan —— 两处调用方递过来的都是已经框好的
+// 十进制词元（JSON 的数字、按空白切开的 /proc 字段），轮不到这些写法。
+std::size_t parseDecimal(std::string_view text, double& value);
+
 // ---------------------------------------------------------------- 终端
 bool stdoutIsTty();
 bool stdinIsTty();

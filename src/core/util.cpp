@@ -916,6 +916,107 @@ std::string formatTimestamp(std::int64_t unixSeconds) {
     return formatLocalTime(static_cast<std::time_t>(unixSeconds), false);
 }
 
+// ---------------------------------------------------------------- 数字解析
+
+std::size_t parseDecimal(std::string_view text, double& value) {
+    // 10 的幂。5^22 < 2^53，所以这张表里每一个数都是精确的，缩放一次到位。
+    // 放在函数里是为了让 /OPT:REF 把表和函数一起丢掉：CLI 用不到 parseDecimal，
+    // 表挂在文件级时它会被单独留在镜像里（实测 CLI 白占 512 字节）。
+    static constexpr double kDecimalPower[] = {
+        1.0,   1e1,   1e2,   1e3,   1e4,   1e5,   1e6,   1e7,   1e8,   1e9,
+        1e10,  1e11,  1e12,  1e13,  1e14,  1e15,  1e16,  1e17,  1e18,  1e19,
+        1e20,  1e21,  1e22,
+    };
+    // 有效数字收这么多位：uint64 装得下 19 位，收 18 位留出再乘 10 的余量。
+    static constexpr int kSignificantDigits = 18;
+
+    std::size_t i = 0;
+    bool negative = false;
+    if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+        negative = text[i] == '-';
+        ++i;
+    }
+
+    std::uint64_t mantissa = 0;  // 有效数字按出现顺序拼成的整数
+    int kept = 0;                // 已经拼进 mantissa 的位数
+    int extra = 0;               // 位数太多只能丢掉的位数（值按比例缩放回来）
+    int fraction = 0;            // 小数点后的位数
+    bool anyDigit = false;
+    const auto take = [&](char c) {
+        anyDigit = true;
+        if (kept < kSignificantDigits) {
+            mantissa = mantissa * 10 + static_cast<std::uint64_t>(c - '0');
+            ++kept;
+        } else {
+            ++extra;
+        }
+    };
+
+    while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+        take(text[i]);
+        ++i;
+    }
+    if (i < text.size() && text[i] == '.') {
+        ++i;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+            ++fraction;  // 小数点后每一位都要算进缩放，丢掉的位也一样
+            take(text[i]);
+            ++i;
+        }
+    }
+    if (!anyDigit) return 0;  // 「.」单独出现，strtod 也一个字符都不吃
+
+    int exponent = 0;
+    if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+        // 指数部分不成立时不吃这个 'e'：strtod 也停在 'e' 之前
+        std::size_t j = i + 1;
+        bool expNegative = false;
+        if (j < text.size() && (text[j] == '+' || text[j] == '-')) {
+            expNegative = text[j] == '-';
+            ++j;
+        }
+        const std::size_t firstDigit = j;
+        int power = 0;
+        while (j < text.size() && text[j] >= '0' && text[j] <= '9') {
+            if (power < 100000) power = power * 10 + (text[j] - '0');  // 大到能判断上溢就够了
+            ++j;
+        }
+        if (j != firstDigit) {
+            exponent = expNegative ? -power : power;
+            i = j;
+        }
+    }
+
+    if (mantissa == 0) {
+        value = negative ? -0.0 : 0.0;
+        return i;
+    }
+    const int scale = exponent + extra - fraction;
+    if (scale > 309) {  // 和 strtod 一样饱和成无穷
+        value = negative ? -HUGE_VAL : HUGE_VAL;
+        return i;
+    }
+    if (scale < -323) {  // 和 strtod 一样下溢成 0
+        value = negative ? -0.0 : 0.0;
+        return i;
+    }
+
+    double result = static_cast<double>(mantissa);
+    int rest = scale;
+    while (rest > 22) {
+        result *= kDecimalPower[22];
+        rest -= 22;
+    }
+    while (rest < -22) {
+        result /= kDecimalPower[22];
+        rest += 22;
+    }
+    result = rest >= 0 ? result * kDecimalPower[static_cast<std::size_t>(rest)]
+                       : result / kDecimalPower[static_cast<std::size_t>(-rest)];
+    value = negative ? -result : result;
+    return i;
+}
+
 // ---------------------------------------------------------------- 终端
 bool stdoutIsTty() {
 #ifdef _WIN32

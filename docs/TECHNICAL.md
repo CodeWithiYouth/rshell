@@ -121,7 +121,7 @@ Windows 下默认 `/MT` 静态链接 MSVC 运行库：单文件分发，目标�
 
 | 模块 | 职责 | 编进哪些目标 |
 | --- | --- | --- |
-| `util` | 路径与 UTF-8/宽字符转换、`BinaryFile` 文件读写、`readFileLines`、`writeFileAtomic`、定长字符集查找、时间戳、`PromptHooks` | core（CLI 与 GUI 共用） |
+| `util` | 路径与 UTF-8/宽字符转换、`BinaryFile` 文件读写、`readFileLines`、`writeFileAtomic`、定长字符集查找、时间戳、十进制数字解析（`parseDecimal`）、`PromptHooks` | core（CLI 与 GUI 共用） |
 | `console_io` | 控制台读写：`readLine` / `readPassword` 的实现、`consoleWrite` / `consoleErrorLine` | 仅 CLI |
 | `ini` | `sessions.ini` / `ai.ini` / `ui.ini` / `~/.rshell/config` 的同一套读法与写法（`IniDoc` / `IniWriter`） | core |
 | `secret` | 口令缓冲的擦除（不会被优化掉）、锁页、系统随机数 | core |
@@ -147,6 +147,11 @@ Windows 下默认 `/MT` 静态链接 MSVC 运行库：单文件分发，目标�
   GUI 里占 14.9 KB，而这里每次要扫的字符集只有 1~5 个字符；用 `util` 的
   `findFirstOf` / `findFirstNotOf` / `findLastOf` / `findLastNotOf`。同理 `strftime` 会连带
   把宽字符版 `wcsftime` 拖进来（约 7 KB），时间戳用 `formatTimestamp` / `isoNow`。
+- **十进制数字用 `util` 的 `parseDecimal`，不用 `std::strtod`。** libc 为了「任何输入都
+  精确舍入」把大整数除法、十进制幂表和 locale 锁整套带进来，实测只在 GUI 里就占 12,288 字节，
+  而 rshell 要解析的数字只有两处：JSON 里的（token 数、耗时、工具参数）和 `/proc` 的负载值。
+  收 18 位有效数字、缩放只用 10 的幂时结果和 `strtod` 逐位相同（单元测试拿 `strtod` 对拍
+  2,000 组），指数超出幂表后改成连乘，误差几个 ULP。
 - **口令明文谁最后持有谁负责擦**，用 `secret.h`。`std::fill` 填零会被编译器当死代码删掉。
 
 体积怎么量：`dumpbin -headers` 看各 section 的 virtual size；要按编译单元归因，就用

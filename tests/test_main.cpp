@@ -1,6 +1,7 @@
 // test_main.cpp - 纯函数单元测试（不依赖网络/SSH 服务器）
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -157,6 +158,80 @@ void testFormatting() {
     CHECK_EQ(formatMode(0120777), std::string("lrwxrwxrwx"));
     CHECK_EQ(formatMode(0104755), std::string("-rwsr-xr-x"));
     CHECK_EQ(formatMode(0), std::string("----------"));
+}
+
+
+// 自己写的十进制解析（产物里已经没有 strtod 了）：这里把 libc 的 strtod 当参照对拍。
+void testDecimalParsing() {
+    const auto want = [](const std::string& text) {
+        char* end = nullptr;
+        const double value = std::strtod(text.c_str(), &end);
+        return std::make_pair(value, static_cast<std::size_t>(end - text.c_str()));
+    };
+    const auto got = [](const std::string& text) {
+        double value = 0.0;
+        const std::size_t used = parseDecimal(text, value);
+        return std::make_pair(value, used);
+    };
+
+    // 实际会出现的写法：整数、小数、科学计数法、正负号、前导零
+    static const char* kCommon[] = {
+        "0", "1", "-1", "+1", "-0", "123", "123456789", "9007199254740991",
+        "0.5", ".5", "+.5", "0.25", "-0.5", "0.1", "0.7", "3.14159265358979",
+        "1.5e3", "-1.5e3", "1e-3", "1E+5", "2.5e-10", "1e22", "1e-22",
+        "00.100", "1e0", "1234567.891", "1000000", "0.000001", "1e6", "123456789012345678",
+    };
+    for (const char* text : kCommon) {
+        CHECK_EQ(got(text).second, want(text).second);
+        CHECK(got(text).first == want(text).first);  // 这个范围内两边都是正确舍入
+    }
+
+    // strtod 停在哪儿就停在哪儿：调用方靠这个分清「不是数字」和「只吃了一半」。
+    // 十六进制浮点（0x1p3）和 inf / nan 不在对拍范围里：两处调用方递过来的都是
+    // 已经框好的十进制词元，轮不到那些写法。
+    static const char* kPartial[] = {".", "-", "-.", "e5", "E", "1e", "1e+", "1.2.3",
+                                     "1abc", "1e5x", "1 2", "(1)", "abc1"};
+    for (const char* text : kPartial) {
+        CHECK_EQ(got(text).second, want(text).second);
+        CHECK(got(text).first == want(text).first);
+    }
+
+    // 生成一串普通十进制逐个对拍：位数不超过 12、指数在 ±15 以内时只用一次
+    // 乘/除 10 的幂，结果应该和 strtod 逐位相同，不是「差不多」
+    std::uint32_t seed = 20261203u;
+    for (int round = 0; round < 2000; ++round) {
+        seed = seed * 2654435761u + 1u;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%s%llu.%06llue%d", (seed & 1u) ? "-" : "",
+                      static_cast<unsigned long long>(seed % 1000000ull),
+                      static_cast<unsigned long long>((seed >> 12) % 1000000ull),
+                      static_cast<int>(seed % 31u) - 15);
+        CHECK_EQ(got(buf).second, want(buf).second);
+        CHECK(got(buf).first == want(buf).first);
+    }
+
+    // 10 的幂表之外要连乘，允许几个 ULP 的差；上溢、下溢和 strtod 一样饱和
+    static const char* kExtreme[] = {"1.7976931348623157e308", "1e308", "1e309",
+                                     "1e-400", "1.2e100", "-2.5e-100", "-1e310"};
+    for (const char* text : kExtreme) {
+        const auto a = got(text);
+        const auto b = want(text);
+        CHECK_EQ(a.second, b.second);
+        if (b.first == 0.0 || !std::isfinite(b.first)) {
+            CHECK(a.first == b.first);
+            continue;
+        }
+        CHECK(std::fabs(a.first - b.first) <= std::fabs(b.first) * 1e-12);
+    }
+
+    // 大数整数：JSON 里的 token 计数这类要能精确还原
+    double big = 0.0;
+    CHECK_EQ(parseDecimal("1099511627776", big), static_cast<std::size_t>(13));
+    CHECK(big == 1099511627776.0);
+    CHECK(parseDecimal("1e100000", big) == 8);
+    CHECK(big == HUGE_VAL);
+    CHECK(parseDecimal("0.000", big) == 5);
+    CHECK(big == 0.0);
 }
 
 // 这次瘦身换掉的几件标准库工具，都拿它们原来的参照实现当对照跑一遍
@@ -1999,6 +2074,16 @@ void testAiJson() {
     Json number;
     CHECK(Json::parse("-1.5e3", number));
     CHECK_EQ(number.asInt(), -1500);
+    CHECK(Json::parse("1e2", number));
+    CHECK_EQ(number.asInt(), 100);
+    CHECK(Json::parse("0.000", number));
+    CHECK_EQ(number.asNumber(), 0.0);
+    // 只吃了前半截的一律算不合法（以前靠 strtod 的 end 判断，现在靠自己数位数）
+    CHECK(!Json::parse("{\"a\":1e}", keep, &error));
+    CHECK(!Json::parse("{\"a\":1.2.3}", keep, &error));
+    CHECK(!Json::parse("{\"a\":1e+}", keep, &error));
+    CHECK(Json::parse("{\"a\":1.5e-2}", keep));
+    CHECK_EQ(keep.find("a")->asNumber(), 0.015);
 }
 
 void testAiSse() {
@@ -3390,6 +3475,7 @@ int main() {
     testRemotePaths();
     testGlob();
     testFormatting();
+    testDecimalParsing();
     testFileIoAndSearchHelpers();
     testRemoteTarget();
     testModeParsing();

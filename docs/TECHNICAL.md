@@ -93,6 +93,26 @@ Windows 下默认 `/MT` 静态链接 MSVC 运行库：单文件分发，目标�
 `dumpbin /dependents build\modern\rshell-gui.exe` 复核，确认没有多出
 `libcrypto-*.dll` 依赖。
 
+## 源码目录
+
+`src/` 按层分六个目录。include 仍写裸文件名（`#include "util.h"`），靠 CMake 的 include
+搜索路径解析，所以搬目录不用改几百处 include；找文件按下面的层名找。
+
+| 目录 | 里面是什么 | 编进哪些目标 |
+| --- | --- | --- |
+| `src/app/` | 入口与两个前端：`main.cpp` 加 `cli.*` / `console_io.*` / `sftp_shell.*`（CLI），`gui_main.cpp`（GUI 主窗口、菜单与消息分发） | rshell / rshell-gui |
+| `src/core/` | CLI 与 GUI 共用的功能核心：SSH 会话与 shell、SFTP 客户端、`remote_fs`、会话存储、口令与保险库、终端模拟器（`terminal`）、INI、HTTP 客户端、JSON/SSE 解析、更新检查、Win32 兼容与体积约定用的那些小工具 | rshell_core |
+| `src/ui/` | 只在 GUI 里的界面层：绘制原语与字体、对话框 / 菜单 / 消息框 / 输入框、DPI 与 post 消息，以及拆出去的各个面板（会话管理、保险库、窗口几何、检查更新、MCP 审批卡、终端网格） | rshell-gui |
+| `src/ai/` | AI 助手：客户端、工具与代理、会话、搜索、设置、性能日志、Markdown（`md` 解析 / `md_render` 排版）、AI 面板与标签页 | 仅 GUI 侧 |
+| `src/mcp/` | 内置 MCP 服务：协议、HTTP、工具后端 | 仅 GUI 侧 |
+| `src/res/` | `rshell.rc` 与 `resource.h`、图标 `rshell.ico`（由 `tools/make_icon.py` 生成） | rshell / rshell-gui |
+
+依赖方向：`app → ui / ai / mcp / core`，`ui → core`，`ai → core`，`mcp → core`；
+**`core` 不 include 任何界面层文件**（它只认 `util.h` 里的 `PromptHooks`，见下面「共享层」）。
+反方向的例外只有三处，都是有意的：`ai_panel.cpp` / `ai_tab.cpp` / `md_render.cpp` 要用 `ui_*`
+的绘制原语；`ui_mcp_approval.h` 和 `mcp_server.h` 要用 `ai_tools.h` 里的 `ToolRequestInfo`。
+目录位置和编译归属是两件事：`http_win`、`ai_json` 在 `src/core/`，但仍只在 GUI 侧目标里编译。
+
 ## 共享层
 
 同一件事在四五个文件里各写一遍，是这类界面代码最常见的错误来源：改一处配色、一处字体兜底、
@@ -361,7 +381,7 @@ Win7 兼容构建的 KEX 有 `diffie-hellman-*` 和 `curve25519-sha256`（内嵌
 - 未引入任何第三方 UI 库：界面全部由 GDI 自绘，圆角/圆点走系统自带的
   `gdiplus.dll`，暗色边框与窗口圆角走 `dwmapi.dll`。
   没有拖拽动画或贴边分屏之外的系统特效，Win10 上窗口是直角（Win11 自动圆角）。
-- 应用图标（任务栏 / 标题栏 / exe 文件本身）编译进资源：`src/rshell.rc` 引用
+- 应用图标（任务栏 / 标题栏 / exe 文件本身）编译进资源：`src/res/rshell.rc` 引用
   `src/res/rshell.ico`（16~256 共 9 档），图标由 `tools/make_icon.py` 用 Pillow
   生成（纯几何，不依赖任何字体或素材），改了配色重跑一次脚本即可：
 
@@ -374,7 +394,7 @@ Win7 兼容构建的 KEX 有 `diffie-hellman-*` 和 `curve25519-sha256`（内嵌
 rshell **不使用 Windows 凭据管理器**（`CredWriteW` / `CredReadW` /
 `CredDeleteW` 那一套）。凭据管理器按「当前登录用户」解密，同一账户下运行的
 任何程序调一次 `CredReadW` 就能读到口令，安全边界太弱。这里只保留密码保险库
-（`src/credential_store.cpp` 负责接入，`src/vault.{h,cpp}` 负责加密）：
+（`src/core/credential_store.cpp` 负责接入，`src/vault.{h,cpp}` 负责加密）：
 
 - `sessions.ini` 只写 `savepassword=1` / `savekeypassphrase=1` 标记，口令本身不写进会话文件；
 - 登录密码条目名 `rshell/<会话名>`，私钥口令条目名 `rshell/<会话名>/key-passphrase`，
@@ -425,7 +445,7 @@ rshell **不使用 Windows 凭据管理器**（`CredWriteW` / `CredReadW` /
   验证失败；条目区 AAD 绑定 magic 和版本，尾部 tag 同时充当完整性校验；
 - 未知类型的 slot 会被跳过，后续加新解锁方式时旧版本仍能读文件。
 
-实现细节（`src/vault.cpp`）：
+实现细节（`src/core/vault.cpp`）：
 
 - 派生与加密走 CNG：`BCryptDeriveKeyPBKDF2`、`BCryptEncrypt`（GCM 模式）、
   `BCryptGenRandom`，都是系统 DLL（`bcrypt.lib` / `ncrypt.lib`），不增加分发文件；

@@ -1,8 +1,8 @@
 // GUI 状态回归使用隐藏窗口，不发送真实键鼠输入，不读取用户的会话配置。
-#include "../src/gui_main.cpp"
-#include "../src/md_render.h"
-#include "../src/ai_settings.h"
-#include "../src/ui_animation.h"
+#include "../src/app/gui_main.cpp"
+#include "../src/ai/md_render.h"
+#include "../src/ai/ai_settings.h"
+#include "../src/ui/ui_animation.h"
 #include <cmath>
 #include <fstream>
 #include <future>

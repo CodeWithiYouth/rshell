@@ -4,4 +4,4 @@
 // 图标是 tools/make_icon.py 生成的（多尺寸 ICO：16~256），改设计后重跑脚本即可。
 #include "resource.h"
 
-IDI_RSHELL ICON "res/rshell.ico"
+IDI_RSHELL ICON "rshell.ico"

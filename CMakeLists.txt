@@ -37,7 +37,7 @@ if(WIN32 AND RSHELL_WINDOWS7_COMPAT)
     add_compile_definitions(WINVER=0x0601 _WIN32_WINNT=0x0601 NTDDI_VERSION=0x06010000)
 endif()
 
-# 图标资源（src/rshell.rc -> src/res/rshell.ico）需要 RC 语言；
+# 图标资源（src/res/rshell.rc -> src/res/rshell.ico）需要 RC 语言；
 # 图标由 tools/make_icon.py 生成，改了设计重跑一次脚本即可。
 if(WIN32)
     enable_language(RC)
@@ -58,7 +58,7 @@ if(MSVC)
     # 实测终端解析吞吐（24 MB 回放）与 /O2 完全一致，因此默认整体用 /Os。
     add_compile_options(/Os)
     # 少数热点仍用 /O2：终端解析、SFTP 传输缓冲、字符串工具（实测体积代价 < 1 KB）
-    set_source_files_properties(src/terminal.cpp src/sftp_client.cpp src/util.cpp
+    set_source_files_properties(src/core/terminal.cpp src/core/sftp_client.cpp src/core/util.cpp
         PROPERTIES COMPILE_OPTIONS "/O2")
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     # vcpkg 的 *-static 三元组使用 /MT 运行库，必须保持一致
@@ -175,26 +175,38 @@ message(STATUS "libssh2 target: ${RSHELL_LIBSSH2_TARGET}")
 # 核心库（可复用于 GUI / 单元测试）
 # ---------------------------------------------------------------------------
 add_library(rshell_core STATIC
-    src/util.cpp
-    src/ini.cpp              # sessions.ini / ai.ini / ui.ini / config 共用同一套读写
-    src/config.cpp
-    src/progress.cpp
-    src/secret.cpp             # 口令/密钥的内存卫生：清零、锁页、随机字节
-    src/credential_store.cpp
-    src/protected_secret.cpp
-    src/vault.cpp
-    src/ssh_session.cpp
-    src/proxy.cpp
-    src/sftp_client.cpp
+    src/core/util.cpp
+    src/core/ini.cpp              # sessions.ini / ai.ini / ui.ini / config 共用同一套读写
+    src/core/config.cpp
+    src/core/progress.cpp
+    src/core/secret.cpp             # 口令/密钥的内存卫生：清零、锁页、随机字节
+    src/core/credential_store.cpp
+    src/core/protected_secret.cpp
+    src/core/vault.cpp
+    src/core/ssh_session.cpp
+    src/core/proxy.cpp
+    src/core/sftp_client.cpp
 )
 
 if(WIN32)
     # 拖出下载用的虚拟文件数据对象（OLE）
-    target_sources(rshell_core PRIVATE src/dnd_virtual_file.cpp)
+    target_sources(rshell_core PRIVATE src/core/dnd_virtual_file.cpp)
     target_link_libraries(rshell_core PUBLIC ole32 shell32)
 endif()
 
-target_include_directories(rshell_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# src/ 按层分了目录：app（入口与两个前端）/ core（CLI 与 GUI 共用的功能核心）/
+# ui（只在 GUI 里的界面层）/ ai / mcp / res（图标与资源 ID）。
+# include 仍写裸文件名（#include "util.h"），靠下面这些搜索路径解析：源码里几百处
+# include 一处都不用改，也不会因为漏改一处编译不过；代价是 include 行本身看不出
+# 文件在哪个目录，找文件按上面的层名找。
+target_include_directories(rshell_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/app
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ai
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mcp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/res)
 # rshell 一律按 Unicode 编译：核心和 GUI 都是 std::wstring + W 后缀 API。
 # 这个开关挂在构建上而不是散在各 .cpp 里，是因为共享头（ui_dialog.h、ui_menu.h）里的
 # LPCWSTR 默认参数依赖它——漏掉任何一个 TU，同一个头就会按 ANSI 口味展开、编译不过。
@@ -215,14 +227,14 @@ endif()
 # CLI 可执行文件
 # ---------------------------------------------------------------------------
 add_executable(rshell
-    src/main.cpp
-    src/cli.cpp
-    src/sftp_shell.cpp
-    src/console_io.cpp     # 控制台版 readLine/readPassword：只有 CLI 需要，GUI 不链
+    src/app/main.cpp
+    src/app/cli.cpp
+    src/app/sftp_shell.cpp
+    src/app/console_io.cpp     # 控制台版 readLine/readPassword：只有 CLI 需要，GUI 不链
 )
 if(WIN32)
     # exe 图标（资源管理器里显示的那个）
-    target_sources(rshell PRIVATE src/rshell.rc)
+    target_sources(rshell PRIVATE src/res/rshell.rc)
 endif()
 target_link_libraries(rshell PRIVATE rshell_core)
 
@@ -237,49 +249,49 @@ if(WIN32)
     # AI 功能只编进 GUI：CLI 不接入，体积保持 0 增量。
     # winhttp 也只挂在 rshell_gui 上，rshell_core 不感知 HTTP。
     set(RSHELL_AI_SOURCES
-        src/http_win.cpp
-        src/ai_json.cpp
-        src/ai_perf.cpp
-        src/ai_client.cpp
-        src/ai_tools.cpp
-        src/ai_agent.cpp
-        src/ai_session.cpp
-        src/ai_search.cpp
-        src/ai_settings.cpp
-        src/md.cpp
-        src/mcp_protocol.cpp
-        src/mcp_http.cpp
-        src/mcp_server.cpp
+        src/core/http_win.cpp
+        src/core/ai_json.cpp   # JSON / SSE 解析：AI、检查更新、MCP 三处共用，所以不在 ai/
+        src/ai/ai_perf.cpp
+        src/ai/ai_client.cpp
+        src/ai/ai_tools.cpp
+        src/ai/ai_agent.cpp
+        src/ai/ai_session.cpp
+        src/ai/ai_search.cpp
+        src/ai/ai_settings.cpp
+        src/ai/md.cpp
+        src/mcp/mcp_protocol.cpp
+        src/mcp/mcp_http.cpp
+        src/mcp/mcp_server.cpp
     )
 
     add_executable(rshell_gui WIN32
-        src/gui_main.cpp
-        src/ui_gdi.cpp         # GUI / AI 面板共用的绘制原语与文本度量
-        src/ui_fonts.cpp       # 字体创建与「字体是否装了」探测
-        src/ui_dialog.cpp      # 自绘对话框的控件层
-        src/ui_menu.cpp        # 自绘弹出菜单（☰ 主菜单 / 文件区右键菜单共用）
-        src/ui_fileicons.cpp   # 按扩展名自绘的文件类型图标
-        src/ui_message.cpp     # 自绘消息框（信息/警告/错误/询问）
-        src/ui_prompt.cpp      # 单行输入与口令对话框
-        src/ui_secrets.cpp     # 保险库状态与「口令存到哪里」的界面文案
-        src/ui_sessions.cpp    # 会话管理窗口（列表 + 表单 + 保存/删除/清除口令）
-        src/ui_vault.cpp       # 密码保险库的「新建 / 解锁」对话框与菜单入口
-        src/ui_placement.cpp   # 窗口几何：最小 / 默认尺寸、上次位置的保存与还原
-        src/ui_update.cpp      # 检查更新的界面：版本胶囊、下载与更新助手交接
-        src/ui_mcp_approval.cpp # MCP 高危工具的悬浮审批卡
-        src/ui_terminal_paint.cpp # 终端网格绘制：分段、字体切段、光标与组字串
-        src/ui_log.cpp         # ~/.rshell/gui.log 轻量日志
-        src/terminal.cpp
-        src/ssh_shell.cpp
-        src/session_store.cpp
-        src/remote_fs.cpp
+        src/app/gui_main.cpp
+        src/ui/ui_gdi.cpp         # GUI / AI 面板共用的绘制原语与文本度量
+        src/ui/ui_fonts.cpp       # 字体创建与「字体是否装了」探测
+        src/ui/ui_dialog.cpp      # 自绘对话框的控件层
+        src/ui/ui_menu.cpp        # 自绘弹出菜单（☰ 主菜单 / 文件区右键菜单共用）
+        src/ui/ui_fileicons.cpp   # 按扩展名自绘的文件类型图标
+        src/ui/ui_message.cpp     # 自绘消息框（信息/警告/错误/询问）
+        src/ui/ui_prompt.cpp      # 单行输入与口令对话框
+        src/ui/ui_secrets.cpp     # 保险库状态与「口令存到哪里」的界面文案
+        src/ui/ui_sessions.cpp    # 会话管理窗口（列表 + 表单 + 保存/删除/清除口令）
+        src/ui/ui_vault.cpp       # 密码保险库的「新建 / 解锁」对话框与菜单入口
+        src/ui/ui_placement.cpp   # 窗口几何：最小 / 默认尺寸、上次位置的保存与还原
+        src/ui/ui_update.cpp      # 检查更新的界面：版本胶囊、下载与更新助手交接
+        src/ui/ui_mcp_approval.cpp # MCP 高危工具的悬浮审批卡
+        src/ui/ui_terminal_paint.cpp # 终端网格绘制：分段、字体切段、光标与组字串
+        src/ui/ui_log.cpp         # ~/.rshell/gui.log 轻量日志
+        src/core/terminal.cpp
+        src/core/ssh_shell.cpp
+        src/core/session_store.cpp
+        src/core/remote_fs.cpp
         ${RSHELL_AI_SOURCES}
-        src/ai_ssh_backend.cpp   # 依赖 RemoteFs，只编进 GUI
-        src/ai_panel.cpp         # GDI 自绘面板，只编进 GUI
-        src/ai_tab.cpp           # AI 标签页：子窗口 + 工作线程
-        src/md_render.cpp        # Markdown 的 GDI 排版
-        src/update_check.cpp     # 检查 GitHub 新版本（只编进 GUI）
-        src/rshell.rc
+        src/ai/ai_ssh_backend.cpp   # 依赖 RemoteFs，只编进 GUI
+        src/ai/ai_panel.cpp         # GDI 自绘面板，只编进 GUI
+        src/ai/ai_tab.cpp           # AI 标签页：子窗口 + 工作线程
+        src/ai/md_render.cpp        # Markdown 的 GDI 排版
+        src/core/update_check.cpp     # 检查 GitHub 新版本（只编进 GUI）
+        src/res/rshell.rc
     )
     target_compile_definitions(rshell_gui PRIVATE RSHELL_VERSION="${PROJECT_VERSION}")
     if(RSHELL_ENABLE_DIAGNOSTICS)
@@ -333,7 +345,7 @@ endif()
 
 if(RSHELL_BUILD_TESTS)
     enable_testing()
-    add_executable(rshell_tests tests/test_main.cpp src/terminal.cpp src/session_store.cpp)
+    add_executable(rshell_tests tests/test_main.cpp src/core/terminal.cpp src/core/session_store.cpp)
     if(WIN32)
         # AI 的 JSON / SSE 解析是纯逻辑，放进单元测试；CLI 仍不包含
         target_sources(rshell_tests PRIVATE ${RSHELL_AI_SOURCES})
@@ -346,14 +358,14 @@ if(RSHELL_BUILD_TESTS)
     if(WIN32)
         # 隐藏窗口回归：直接调用 GUI 的标签、事件分发及连接清理路径。
         add_executable(rshell_gui_tabs_probe tests/gui_tabs_probe.cpp
-            src/terminal.cpp src/ssh_shell.cpp src/session_store.cpp src/remote_fs.cpp
-            src/ui_gdi.cpp src/ui_fonts.cpp src/ui_dialog.cpp src/ui_menu.cpp src/ui_fileicons.cpp
-            src/ui_message.cpp src/ui_prompt.cpp src/ui_secrets.cpp
-            src/ui_sessions.cpp src/ui_vault.cpp src/ui_placement.cpp src/ui_update.cpp
-            src/ui_mcp_approval.cpp src/ui_terminal_paint.cpp
-            src/ui_log.cpp
-            src/ai_panel.cpp src/ai_tab.cpp src/ai_ssh_backend.cpp src/md_render.cpp
-            src/update_check.cpp ${RSHELL_AI_SOURCES})
+            src/core/terminal.cpp src/core/ssh_shell.cpp src/core/session_store.cpp src/core/remote_fs.cpp
+            src/ui/ui_gdi.cpp src/ui/ui_fonts.cpp src/ui/ui_dialog.cpp src/ui/ui_menu.cpp src/ui/ui_fileicons.cpp
+            src/ui/ui_message.cpp src/ui/ui_prompt.cpp src/ui/ui_secrets.cpp
+            src/ui/ui_sessions.cpp src/ui/ui_vault.cpp src/ui/ui_placement.cpp src/ui/ui_update.cpp
+            src/ui/ui_mcp_approval.cpp src/ui/ui_terminal_paint.cpp
+            src/ui/ui_log.cpp
+            src/ai/ai_panel.cpp src/ai/ai_tab.cpp src/ai/ai_ssh_backend.cpp src/ai/md_render.cpp
+            src/core/update_check.cpp ${RSHELL_AI_SOURCES})
         target_compile_definitions(rshell_gui_tabs_probe PRIVATE
             RSHELL_VERSION="${PROJECT_VERSION}" RSHELL_ENABLE_DIAGNOSTICS=1)
         target_link_libraries(rshell_gui_tabs_probe PRIVATE rshell_core
@@ -370,12 +382,12 @@ if(RSHELL_BUILD_TESTS)
 
         # AI 工具链对真实 SSH/SFTP 的冒烟测试（需先启动 tests/sftp_test_server.py）
         add_executable(rshell_ai_probe tests/ai_tools_probe.cpp
-            src/remote_fs.cpp src/ai_ssh_backend.cpp ${RSHELL_AI_SOURCES})
+            src/core/remote_fs.cpp src/ai/ai_ssh_backend.cpp ${RSHELL_AI_SOURCES})
         target_link_libraries(rshell_ai_probe PRIVATE rshell_core winhttp)
 
         # 不联网检查跨线程取消作用域与排队任务撤销；可另外连接测试服务器做回归。
         add_executable(rshell_remote_cancel_probe tests/remote_cancel_probe.cpp
-            src/remote_fs.cpp src/ai_ssh_backend.cpp ${RSHELL_AI_SOURCES})
+            src/core/remote_fs.cpp src/ai/ai_ssh_backend.cpp ${RSHELL_AI_SOURCES})
         target_link_libraries(rshell_remote_cancel_probe PRIVATE rshell_core winhttp)
         add_test(NAME rshell_remote_cancel COMMAND rshell_remote_cancel_probe)
 
@@ -389,15 +401,15 @@ if(RSHELL_BUILD_TESTS)
         # 限速本地 fixture 验证传输期间同一连接上的交互/FIFO/取消隔离。
         # python tests/transfer_interaction_e2e.py --exe <此目标路径>
         add_executable(rshell_transfer_interaction_probe tests/transfer_interaction_probe.cpp
-            src/remote_fs.cpp)
+            src/core/remote_fs.cpp)
         target_link_libraries(rshell_transfer_interaction_probe PRIVATE rshell_core)
     endif()
 
     # 无 GUI 的交互式 shell 冒烟测试（配合 tests/sftp_test_server.py 使用）
-    add_executable(rshell_shell_probe tests/shell_probe.cpp src/ssh_shell.cpp)
+    add_executable(rshell_shell_probe tests/shell_probe.cpp src/core/ssh_shell.cpp)
     target_link_libraries(rshell_shell_probe PRIVATE rshell_core)
 
     # 离屏回放：把抓到的原始输出喂给终端模拟器并打印文本网格（排查 TUI 渲染问题）
-    add_executable(rshell_term_replay tests/replay.cpp src/terminal.cpp)
+    add_executable(rshell_term_replay tests/replay.cpp src/core/terminal.cpp)
     target_link_libraries(rshell_term_replay PRIVATE rshell_core)
 endif()

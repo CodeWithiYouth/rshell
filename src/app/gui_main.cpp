@@ -58,6 +58,7 @@
 #include "ui_gdi.h"
 #include "ui_gdiplus.h"
 #include "ui_fileicons.h"
+#include "ui_filelist.h"   // 远端文件列表：行几何、滚动边界、命中与整面板绘制
 #include "ui_fonts.h"
 #include "ui_menu.h"
 #include "ui_log.h"
@@ -2553,40 +2554,27 @@ void showTerminalSearch(bool show) {
 // 连上之后左侧从会话列表切换成远端文件树。所有远端操作都在 RemoteFs 的
 // 独立线程里跑，UI 只负责画和派发，不会因为列大目录而卡住终端。
 
-int fileItemH() { return dp(32); }
-int filePad() { return dp(4); }
-
-int fileMaxScroll() {
-    if (!g_app.list) return 0;
-    RECT rc;
-    GetClientRect(g_app.list, &rc);
-    const int n = static_cast<int>(g_app.fsEntries.size());
-    const int content = filePad() * 2 + n * fileItemH();
-    return std::max(0, content - static_cast<int>(rc.bottom));
+// 行高、滚动边界、点中了哪一行、整面板绘制全在 ui_filelist.{h,cpp}；
+// 这里只把当前标签页的列表状态递进去，几何规矩只有一份。
+filelistui::View fileListUiView() {
+    return filelistui::View{&g_app.fsEntries, g_app.fsSel, g_app.fsHover, g_app.fsScroll};
 }
 
-int fileIndexFromPoint(int x, int y) {
-    if (!g_app.list) return -1;
-    RECT rc;
-    GetClientRect(g_app.list, &rc);
-    if (x < 0 || x >= rc.right || y < 0 || y >= rc.bottom) return -1;
-    const int local = y + g_app.fsScroll - filePad();
-    if (local < 0) return -1;
-    const int index = local / fileItemH();
-    if (index < 0 || index >= static_cast<int>(g_app.fsEntries.size())) return -1;
-    return index;
+filelistui::State fileListUiState() {
+    filelistui::State state;
+    state.view = fileListUiView();
+    state.fonts = filelistui::Fonts{g_app.uiFont, g_app.uiFontBold, g_app.tinyFont};
+    state.accepting = fsAcceptsOperations();
+    state.loading = g_app.fsLoading;
+    state.failed = g_app.fsFailed;
+    state.recoveryPending = g_app.fsRecoveryPending;
+    state.connecting = g_app.connecting;
+    state.shellRunning = g_app.shell->running();
+    state.error = g_app.fsError;
+    return state;
 }
 
-void fileEnsureVisible(int index) {
-    if (!g_app.list || index < 0) return;
-    RECT rc;
-    GetClientRect(g_app.list, &rc);
-    const int top = filePad() + index * fileItemH();
-    const int bottom = top + fileItemH();
-    if (top - g_app.fsScroll < 0) g_app.fsScroll = top;
-    if (bottom - g_app.fsScroll > rc.bottom) g_app.fsScroll = bottom - rc.bottom + filePad();
-    g_app.fsScroll = std::clamp(g_app.fsScroll, 0, fileMaxScroll());
-}
+int fileListMaxScroll() { return filelistui::maxScroll(fileListUiView(), g_app.list); }
 
 const RemoteEntry* selectedFileEntry() {
     if (g_app.fsSel < 0 || g_app.fsSel >= static_cast<int>(g_app.fsEntries.size())) return nullptr;
@@ -3531,142 +3519,6 @@ void openFileContextMenu(HWND hwnd, POINT screenPt) {
     if (id > 0) SendMessageW(g_app.main, WM_COMMAND, MAKEWPARAM(id, 0), 0);
 }
 
-RECT fileChannelRetryRect(HWND hwnd) {
-    RECT rc{};
-    if (!hwnd || !g_app.fsFailed || !g_app.shell->running() || g_app.fsRecoveryPending) return rc;
-    GetClientRect(hwnd, &rc);
-    if (rc.bottom < dp(70)) return RECT{};
-    const int center = rc.right / 2;
-    return RECT{std::max(dp(8), center - dp(52)), rc.bottom - dp(42),
-                std::min(static_cast<int>(rc.right) - dp(8), center + dp(52)), rc.bottom - dp(10)};
-}
-
-void paintFileList(HWND hwnd) {
-    PAINTSTRUCT ps;
-    HDC dc = BeginPaint(hwnd, &ps);
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    if (rc.right <= 0 || rc.bottom <= 0) {
-        EndPaint(hwnd, &ps);
-        return;
-    }
-    HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
-    fillRect(mem, rc, ui::bgPanel);
-
-    if (!fsAcceptsOperations()) {
-        const int top = std::max(dp(10), std::min(dp(72), static_cast<int>(rc.bottom) / 5));
-        const int center = rc.right / 2;
-        paintFileIcon(mem, RECT{center - dp(16), top, center + dp(16), top + dp(32)},
-                      FileKind::Folder);
-        const std::wstring text = g_app.fsRecoveryPending ? L"文件通道正在重试…"
-                                   : g_app.fsFailed ? L"文件通道连接失败"
-                                   : (g_app.connecting || g_app.shell->running()) ? L"文件通道连接中…"
-                                                      : L"浏览远端文件";
-        drawText(mem, text, RECT{dp(12), top + dp(46), rc.right - dp(12), top + dp(70)},
-                 g_app.fsFailed ? ui::danger : ui::textDim, g_app.uiFontBold,
-                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (!g_app.fsError.empty()) {
-            const int bottom = g_app.fsFailed && g_app.shell->running() && !g_app.fsRecoveryPending
-                                   ? std::max(top + dp(78), static_cast<int>(rc.bottom) - dp(52)) : rc.bottom;
-            drawText(mem, toWide(g_app.fsError), RECT{dp(12), top + dp(78), rc.right - dp(12), bottom},
-                     ui::textFaint, g_app.tinyFont, DT_LEFT | DT_TOP | DT_WORDBREAK);
-        } else if (!g_app.connecting && !g_app.shell->running()) {
-            drawText(mem, L"连接主机后，在这里浏览文件\n支持上传、下载与拖放传输",
-                     RECT{dp(12), top + dp(78), rc.right - dp(12), rc.bottom}, ui::textFaint,
-                     g_app.tinyFont, DT_CENTER | DT_TOP | DT_WORDBREAK);
-        }
-        if (g_app.fsFailed && g_app.shell->running() && !g_app.fsRecoveryPending && rc.bottom >= dp(70)) {
-            const RECT retry = fileChannelRetryRect(hwnd);
-            if (retry.right > retry.left)
-                dlg::paintButton(mem, retry, L"重试文件连接", false, false, false, false, true);
-        }
-    } else if (!g_app.fsError.empty()) {
-        drawText(mem, L"无法读取目录", RECT{dp(12), dp(10), rc.right - dp(12), dp(30)}, ui::danger,
-                 g_app.uiFont, DT_LEFT | DT_TOP | DT_SINGLELINE);
-        drawText(mem, toWide(g_app.fsError), RECT{dp(12), dp(32), rc.right - dp(12), dp(96)},
-                 ui::textDim, g_app.tinyFont, DT_LEFT | DT_TOP | DT_WORDBREAK);
-    } else if (g_app.fsEntries.empty() && g_app.fsLoading) {
-        // 高延迟链路下列目录要等，先明确告诉用户在加载，而不是画成「空目录」
-        const int top = std::max(dp(10), std::min(dp(72), static_cast<int>(rc.bottom) / 5));
-        const int center = rc.right / 2;
-        const int box = dp(22);
-        // 三个点轮流亮（跟着主窗口 530ms 的定时器重绘，不需要额外定时器）
-        const int phase = static_cast<int>((GetTickCount64() / 500) % 3);
-        for (int i = 0; i < 3; ++i) {
-            const bool on = i == phase;
-            fillCircle(mem, center - dp(14) + i * dp(14), top + box / 2, on ? dp(4) : dp(3),
-                       on ? ui::accent : ui::mix(ui::accent, ui::bgPanel, 0.72));
-        }
-        drawText(mem, L"正在加载目录",
-                 RECT{dp(12), top + box + dp(10), rc.right - dp(12), top + box + dp(34)},
-                 ui::textDim, g_app.uiFontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        drawText(mem, L"远端响应慢时会多等一会儿",
-                 RECT{dp(12), top + box + dp(36), rc.right - dp(12), top + box + dp(58)},
-                 ui::textFaint, g_app.tinyFont, DT_CENTER | DT_TOP | DT_WORDBREAK);
-    } else if (g_app.fsEntries.empty()) {
-        drawText(mem, L"空目录", RECT{dp(12), dp(10), rc.right - dp(12), dp(30)}, ui::textFaint,
-                 g_app.tinyFont, DT_LEFT | DT_TOP | DT_SINGLELINE);
-    } else if (g_app.fsLoading) {
-        // 刷新（列表还在）：顶部挂一行细提示，不遮挡已有条目
-        drawText(mem, L"正在刷新…", RECT{dp(12), dp(8), rc.right - dp(12), dp(28)}, ui::accent,
-                 g_app.tinyFont, DT_RIGHT | DT_TOP | DT_SINGLELINE);
-    }
-
-    const int count = static_cast<int>(g_app.fsEntries.size());
-    for (int i = 0; i < count; ++i) {
-        const int top = filePad() + i * fileItemH() - g_app.fsScroll;
-        if (top + fileItemH() < 0 || top > rc.bottom) continue;
-        RECT item{dp(2), top, rc.right - dp(2), top + fileItemH()};
-        const bool selected = i == g_app.fsSel;
-        const bool hovered = i == g_app.fsHover;
-        if (selected || hovered) {
-            fillRoundRect(mem, item, dp(5), selected ? ui::bgActive : ui::bgHover);
-            if (selected)
-                fillRoundRect(mem, RECT{item.left, top + dp(8), item.left + dp(3),
-                                       top + fileItemH() - dp(8)}, dp(2), ui::accent);
-        }
-
-        const RemoteEntry& entry = g_app.fsEntries[static_cast<std::size_t>(i)];
-        // 类型图标：文件夹 / 代码 / 可执行 / 图片 / 音视频 / 压缩包 / 文档…
-        // 同一套画法在拖动浮层里还会用一次（尺寸更大），见 paintFileIcon。
-        const int iconSide = dp(16);
-        RECT iconBox{dp(7), top + (fileItemH() - iconSide) / 2, dp(7) + iconSide,
-                     top + (fileItemH() + iconSide) / 2};
-        paintFileIcon(mem, iconBox, fileKindOf(entry));
-
-        const std::wstring name = toWide(entry.name);
-        const std::wstring sizeText =
-            entry.isDir() ? std::wstring() : toWide(formatBytes(entry.size));
-        const int sizeW = sizeText.empty() ? 0 : textWidth(mem, sizeText, g_app.tinyFont) + dp(8);
-        RECT nameRc{iconBox.right + dp(8), top, rc.right - dp(8) - sizeW, top + fileItemH()};
-        drawText(mem, ellipsize(mem, name, g_app.uiFont, nameRc.right - nameRc.left), nameRc,
-                 entry.isDir() ? ui::text : ui::textDim, g_app.uiFont,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (!sizeText.empty()) {
-            drawText(mem, sizeText,
-                     RECT{rc.right - dp(8) - sizeW, top, rc.right - dp(8), top + fileItemH()},
-                     ui::textFaint, g_app.tinyFont, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        }
-    }
-
-    const int maxScroll = fileMaxScroll();
-    if (maxScroll > 0) {
-        const int trackH = std::max<int>(dp(20), rc.bottom - filePad() * 2);
-        const int thumbH = std::max(dp(24), trackH * trackH / (trackH + maxScroll));
-        const int thumbY = filePad() + (trackH - thumbH) * g_app.fsScroll / maxScroll;
-        fillRoundRect(mem, RECT{rc.right - dp(5), thumbY, rc.right - dp(2), thumbY + thumbH},
-                      dp(2), ui::mix(ui::textFaint, ui::bgApp, 0.35));
-    }
-
-    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-    EndPaint(hwnd, &ps);
-}
-
 // ---- 文件通道（独立 SSH 连接）的生命周期 ----
 
 ConnectionOptions makeRemoteOptions(const Session& session, const std::wstring& password,
@@ -4010,7 +3862,7 @@ void handleFsEvent(const FsEvent& event) {
                     break;
                 }
             }
-            g_app.fsScroll = std::clamp(g_app.fsScroll, 0, fileMaxScroll());
+            g_app.fsScroll = std::clamp(g_app.fsScroll, 0, fileListMaxScroll());
             break;
         }
         case FsEventKind::Done: {
@@ -4388,17 +4240,17 @@ LRESULT CALLBACK fileListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DragAcceptFiles(hwnd, TRUE);  // 允许把本地文件拖进来上传
             return 0;
         case WM_PAINT:
-            paintFileList(hwnd);
+            filelistui::paint(hwnd, fileListUiState());
             return 0;
         case WM_ERASEBKGND:
             return 1;
         case WM_SIZE:
-            g_app.fsScroll = std::clamp(g_app.fsScroll, 0, fileMaxScroll());
+            g_app.fsScroll = std::clamp(g_app.fsScroll, 0, fileListMaxScroll());
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_MOUSEMOVE: {
             const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            const int index = fileIndexFromPoint(pt.x, pt.y);
+            const int index = filelistui::indexAt(fileListUiView(), g_app.list, pt.x, pt.y);
             if (index != g_app.fsHover) {
                 g_app.fsHover = index;
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -4429,7 +4281,7 @@ LRESULT CALLBACK fileListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN: {
             SetFocus(hwnd);
             const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            const int index = fileIndexFromPoint(pt.x, pt.y);
+            const int index = filelistui::indexAt(fileListUiView(), g_app.list, pt.x, pt.y);
             if (index >= 0 && index != g_app.fsSel) {
                 g_app.fsSel = index;
                 updateButtons();
@@ -4442,13 +4294,14 @@ LRESULT CALLBACK fileListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_LBUTTONUP: {
             g_app.fsDragArmed = false;
-            const RECT retry = fileChannelRetryRect(hwnd);
+            const RECT retry = filelistui::retryButton(fileListUiState(), g_app.list);
             const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (retry.right > retry.left && PtInRect(&retry, pt)) retryFileChannel();
             return 0;
         }
         case WM_LBUTTONDBLCLK: {
-            const int index = fileIndexFromPoint(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            const int index =
+                filelistui::indexAt(fileListUiView(), g_app.list, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             if (index >= 0) {
                 g_app.fsSel = index;
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -4467,7 +4320,7 @@ LRESULT CALLBACK fileListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // 右键点在某一项上就先选中它，菜单里的「下载 / 删除」才有的放矢
             POINT client = screen;
             ScreenToClient(hwnd, &client);
-            const int index = fileIndexFromPoint(client.x, client.y);
+            const int index = filelistui::indexAt(fileListUiView(), g_app.list, client.x, client.y);
             if (index >= 0 && index != g_app.fsSel) {
                 g_app.fsSel = index;
                 updateButtons();
@@ -4482,8 +4335,8 @@ LRESULT CALLBACK fileListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                          GET_WHEEL_DELTA_WPARAM(wp))) return 0;
             const int notches = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
             if (notches != 0) {
-                g_app.fsScroll = std::clamp(g_app.fsScroll - notches * (fileItemH() * 2), 0,
-                                            fileMaxScroll());
+                g_app.fsScroll = std::clamp(g_app.fsScroll - notches * (filelistui::itemHeight() * 2),
+                                            0, fileListMaxScroll());
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -4494,7 +4347,7 @@ LRESULT CALLBACK fileListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (count > 0) {
                     const int base = g_app.fsSel < 0 ? 0 : g_app.fsSel;
                     g_app.fsSel = std::clamp(base + (wp == VK_DOWN ? 1 : -1), 0, count - 1);
-                    fileEnsureVisible(g_app.fsSel);
+                    g_app.fsScroll = filelistui::ensureVisible(fileListUiView(), g_app.fsSel, g_app.list);
                     updateButtons();
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }

@@ -271,6 +271,7 @@ if(WIN32)
         src/ui/ui_dialog.cpp      # 自绘对话框的控件层
         src/ui/ui_menu.cpp        # 自绘弹出菜单（☰ 主菜单 / 文件区右键菜单共用）
         src/ui/ui_fileicons.cpp   # 按扩展名自绘的文件类型图标
+        src/ui/ui_filelist.cpp    # 远端文件列表：行几何、滚动、命中与绘制
         src/ui/ui_message.cpp     # 自绘消息框（信息/警告/错误/询问）
         src/ui/ui_prompt.cpp      # 单行输入与口令对话框
         src/ui/ui_secrets.cpp     # 保险库状态与「口令存到哪里」的界面文案
@@ -362,7 +363,7 @@ if(RSHELL_BUILD_TESTS)
         add_executable(rshell_gui_tabs_probe tests/gui_tabs_probe.cpp
             src/core/terminal.cpp src/core/ssh_shell.cpp src/core/session_store.cpp src/core/remote_fs.cpp
             src/ui/ui_gdi.cpp src/ui/ui_fonts.cpp src/ui/ui_dialog.cpp src/ui/ui_menu.cpp src/ui/ui_fileicons.cpp
-            src/ui/ui_message.cpp src/ui/ui_prompt.cpp src/ui/ui_secrets.cpp
+            src/ui/ui_filelist.cpp src/ui/ui_message.cpp src/ui/ui_prompt.cpp src/ui/ui_secrets.cpp
             src/ui/ui_sessions.cpp src/ui/ui_vault.cpp src/ui/ui_placement.cpp src/ui/ui_update.cpp
             src/ui/ui_mcp_approval.cpp src/ui/ui_mcp_settings.cpp src/ui/ui_terminal_paint.cpp
             src/ui/ui_transfers.cpp src/ui/ui_log.cpp

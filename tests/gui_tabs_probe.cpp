@@ -1062,7 +1062,7 @@ void networkRegression(int port, const std::string& upload, const std::string& d
         RECT mainClient{}; GetClientRect(g_app.main, &mainClient);
         const StatusLayout failedStatus = statusGeometry(mainClient);
         check(!IsRectEmpty(&failedStatus.reconnect), "file-channel retry is available on the status bar");
-        const RECT retry = fileChannelRetryRect(g_app.list);
+        const RECT retry = filelistui::retryButton(fileListUiState(), g_app.list);
         check(!IsRectEmpty(&retry), "file-channel failure offers a retry button");
         SendMessageW(g_app.list, WM_LBUTTONUP, 0,
                      MAKELPARAM((retry.left + retry.right) / 2, (retry.top + retry.bottom) / 2));
@@ -1941,6 +1941,95 @@ void fsLoadingRegression() {
     g_app.fsError.clear();
     g_app.fsEntries.clear();
     g_app.fsQuietPath.clear();
+}
+
+// ui_filelist 的几何与命中：行高、滚动边界、点中了哪一行、重试按钮什么时候在
+void fileListGeometryRegression() {
+    std::vector<RemoteEntry> savedEntries = g_app.fsEntries;
+    const int savedSel = g_app.fsSel;
+    const int savedHover = g_app.fsHover;
+    const int savedScroll = g_app.fsScroll;
+    g_app.fsEntries.assign(40, RemoteEntry{});
+    g_app.fsSel = 0;
+    g_app.fsHover = -1;
+    g_app.fsScroll = 0;
+
+    RECT client{};
+    GetClientRect(g_app.list, &client);
+    const int rowH = filelistui::itemHeight();
+    const int pad = filelistui::padding();
+    check(rowH == dp(32) && pad == dp(4), "file list rows keep their 32px height and 4px padding");
+    const int content = pad * 2 + 40 * rowH;
+    check(fileListMaxScroll() == std::max(0, content - static_cast<int>(client.bottom)),
+          "the scroll limit follows the rows actually in the list");
+
+    // 命中：一行的首末像素都算这一行，最后一行之下没有行
+    check(filelistui::indexAt(fileListUiView(), g_app.list, client.right / 2, pad) == 0,
+          "the top of the first row selects it");
+    check(filelistui::indexAt(fileListUiView(), g_app.list, client.right / 2, pad + rowH - 1) == 0,
+          "the last pixel of a row still belongs to it");
+    check(filelistui::indexAt(fileListUiView(), g_app.list, client.right / 2, pad + rowH) == 1,
+          "the next pixel starts the following row");
+    g_app.fsScroll = fileListMaxScroll();
+    const int lastTop = pad + 39 * rowH - g_app.fsScroll;
+    check(lastTop >= 0 && lastTop + rowH <= client.bottom,
+          "fully scrolled, the last row sits inside the viewport");
+    check(filelistui::indexAt(fileListUiView(), g_app.list, client.right / 2, lastTop + rowH / 2) == 39,
+          "when fully scrolled the last row is still hit-testable");
+    check(filelistui::indexAt(fileListUiView(), g_app.list, -1, pad) == -1 &&
+          filelistui::indexAt(fileListUiView(), g_app.list, client.right, pad) == -1,
+          "points outside the client area hit nothing");
+
+    // ensureVisible：把目标行带进视口；越界下标不改变滚动位置
+    g_app.fsScroll = filelistui::ensureVisible(fileListUiView(), 39, g_app.list);
+    check(g_app.fsScroll == fileListMaxScroll(), "ensuring the last row visible scrolls to the end");
+    g_app.fsScroll = filelistui::ensureVisible(fileListUiView(), 0, g_app.list);
+    check(g_app.fsScroll == pad &&
+          filelistui::indexAt(fileListUiView(), g_app.list, client.right / 2, 0) == 0,
+          "ensuring the first row visible brings it to the top of the viewport");
+    check(filelistui::ensureVisible(fileListUiView(), 999, g_app.list) == g_app.fsScroll,
+          "an out-of-range index leaves the scroll position alone");
+
+    // 重试按钮只在「文件通道失败、终端还活着、没在重试」时出现
+    filelistui::State state = fileListUiState();
+    state.failed = true;
+    state.recoveryPending = false;
+    state.shellRunning = true;
+    const RECT retry = filelistui::retryButton(state, g_app.list);
+    check(!IsRectEmpty(&retry) && retry.left < retry.right && retry.top < retry.bottom,
+          "a failed file channel with a live terminal offers a retry button");
+    state.recoveryPending = true;
+    RECT hidden = filelistui::retryButton(state, g_app.list);
+    check(IsRectEmpty(&hidden), "while recovery is pending the retry button disappears");
+    state.recoveryPending = false;
+    state.failed = false;
+    hidden = filelistui::retryButton(state, g_app.list);
+    check(IsRectEmpty(&hidden), "a healthy file channel has nothing to retry");
+    state.failed = true;
+    state.shellRunning = false;
+    hidden = filelistui::retryButton(state, g_app.list);
+    check(IsRectEmpty(&hidden), "with no live terminal there is nothing to retry into");
+
+    // 交给绘制层的状态确实抄自当前会话的字段
+    const bool readyWas = g_app.fsReady;
+    const bool failedWas = g_app.fsFailed;
+    const bool recoveryWas = g_app.fsRecoveryPending;
+    g_app.fsReady = true;
+    g_app.fsFailed = false;
+    g_app.fsRecoveryPending = false;
+    const filelistui::State wired = fileListUiState();
+    check(wired.accepting == fsAcceptsOperations() && wired.view.entries == &g_app.fsEntries &&
+          wired.view.selected == g_app.fsSel && wired.view.scroll == g_app.fsScroll &&
+          wired.error == g_app.fsError,
+          "the paint state mirrors the session's list fields");
+    g_app.fsReady = readyWas;
+    g_app.fsFailed = failedWas;
+    g_app.fsRecoveryPending = recoveryWas;
+
+    g_app.fsEntries = std::move(savedEntries);
+    g_app.fsSel = savedSel;
+    g_app.fsHover = savedHover;
+    g_app.fsScroll = savedScroll;
 }
 
 // 分栏分隔条：能拖、拖完记住宽度；SFTP 面板有刷新按钮
@@ -4051,6 +4140,7 @@ int main(int argc, char** argv) {
         statusHintRegression();
         autoReconnectRegression();
         fsLoadingRegression();
+        fileListGeometryRegression();
         splitterRegression();
         fsCollapseRegression();
         pasteFocusRegression();

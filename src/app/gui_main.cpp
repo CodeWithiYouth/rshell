@@ -54,6 +54,7 @@
 #include "shell_output_buffer.h"
 #include "terminal.h"
 #include "update_check.h"
+#include "ui_chrome.h"     // 标题栏、侧栏按钮与 UI 动画状态机
 #include "ui_dialog.h"
 #include "ui_gdi.h"
 #include "ui_gdiplus.h"
@@ -430,24 +431,9 @@ App g_app;
 
 // Shared UI transitions stay outside SessionState: background SSH events may
 // temporarily swap that state, but must never retarget foreground animations.
-constexpr UINT_PTR kUiAnimationTimer = 0x7fff0001;
-constexpr int kTitleMotionBase = -100;
-constexpr int kAiMotionId = -110;
-struct ButtonMotion {
-    int id = 0;
-    RECT bounds{};
-    ui::Tween hover{0.0f}, press{0.0f};
-    bool repaint = false;
-};
-struct UiMotion {
-    std::array<ButtonMotion, 16> buttons{};
-    std::size_t count = 0;
-    UINT_PTR tabId = 0;
-    int connectionKey = -1;
-    std::uint32_t connectionFrom = ui::textFaint, connectionTo = ui::textFaint;
-    ui::Tween connectionFade{1.0f}, feedback{1.0f};
-    bool enabled = true, timerArmed = false, connectionRepaint = false;
-} g_uiMotion;
+// 状态机本体（UiMotion / g_motion / 时序）在 src/ui/ui_chrome.cpp；
+// 这里只留 mainProc 过滤 WM_TIMER 用的旧名字。
+constexpr UINT_PTR kUiAnimationTimer = chromeui::kMotionTimer;
 
 // 主窗口双缓冲（与终端各一份：两者尺寸不同，共用一个会来回重建）
 ui::BackBuffer g_mainBackBuffer;
@@ -4461,459 +4447,131 @@ bool hitAiButton(POINT pt) {
            pt.y < r.bottom;
 }
 
-// 标题栏按钮的矢量图标：不依赖任何字体，缺字风险为零
-void drawTitleGlyph(HDC dc, int kind, const RECT& rc, std::uint32_t color, bool maximized) {
-    const int cx = (rc.left + rc.right) / 2;
-    const int cy = (rc.top + rc.bottom) / 2;
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, dp(1)), toColorRef(color));
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    switch (kind) {
-        case 0: {  // 汉堡：三条横线
-            const int w = dp(7);
-            for (int i = -1; i <= 1; ++i) {
-                MoveToEx(dc, cx - w, cy + i * dp(4) + (i > 0 ? 1 : 0), nullptr);
-                LineTo(dc, cx + w + 1, cy + i * dp(4) + (i > 0 ? 1 : 0));
-            }
-            break;
-        }
-        case 1:  // 最小化
-            MoveToEx(dc, cx - dp(5), cy, nullptr);
-            LineTo(dc, cx + dp(5) + 1, cy);
-            break;
-        case 2: {  // 最大化 / 还原
-            HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            if (maximized) {
-                Rectangle(dc, cx - dp(6), cy - dp(4), cx + dp(3), cy + dp(4) + 1);
-                Rectangle(dc, cx - dp(3), cy - dp(6), cx + dp(6), cy + dp(2) + 1);
-            } else {
-                Rectangle(dc, cx - dp(5), cy - dp(5), cx + dp(5) + 1, cy + dp(5) + 1);
-            }
-            SelectObject(dc, oldBrush);
-            break;
-        }
-        default:  // 关闭
-            MoveToEx(dc, cx - dp(5), cy - dp(5), nullptr);
-            LineTo(dc, cx + dp(5) + 1, cy + dp(5) + 1);
-            MoveToEx(dc, cx + dp(5), cy - dp(5), nullptr);
-            LineTo(dc, cx - dp(5) + 1, cy + dp(5) + 1);
-            break;
+// 标题栏、侧栏按钮与动画状态机：绘制、矢量图标、几何与状态机本体都在
+// src/ui/ui_chrome.cpp。三类策略留在这里：buttonEnabled（按钮什么时候可点）、
+// 命中测试（点击落在谁头上）、动画什么时候收（WM_SIZE / WM_DESTROY 等）。
+// titleButtons / titleAi 也继续由宿主持有 —— WM_NCHITTEST 排除、主菜单锚点
+// 和探针都读它们，paintTitleBar 画完把返回的布局镜像回去。
+
+bool uiMotionAllowed() { return chromeui::motionAllowed(g_app.main); }
+
+void readUiAnimationPreference() { chromeui::readMotionPreference(); }
+
+float buttonMotionAmount(int id, bool press, ULONGLONG now) {
+    return chromeui::motionAmount(id, press, now);
+}
+
+bool uiAnimationsActive(ULONGLONG now) { return chromeui::motionActive(now); }
+
+std::uint32_t animatedConnectionColor(ULONGLONG now) { return chromeui::connectionColor(now); }
+
+RECT buttonPaintBounds(RECT bounds) { return chromeui::motionPaintBounds(bounds); }
+
+// 把 g_app 抄成状态机的一帧：侧栏按钮的 hover/press 在这里按 buttonEnabled
+// 算好（策略不出这一层），连接五态原样带上。
+chromeui::MotionFrame chromeMotionFrame() {
+    chromeui::MotionFrame frame;
+    frame.hwnd = g_app.main;
+    frame.titleH = g_app.titleH;
+    frame.statusH = g_app.statusH;
+    for (const auto& b : g_app.buttons) {
+        if (frame.buttonCount == frame.buttons.size()) break;
+        const bool hovered = buttonEnabled(b.id) && g_app.hoverButton == b.id;
+        auto& slot = frame.buttons[frame.buttonCount++];
+        slot.id = b.id;
+        slot.rc = b.rc;
+        slot.hover = hovered;
+        slot.press = hovered && g_app.pressButton == b.id;
     }
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-}
-
-// AI 助手的图标：四角星芒（内凹的腰 + 一颗小星）。纯矢量，不依赖任何字体。
-// 只画形状不画文字，因为图标按钮在窄标题栏里根本没有放文字的位置。
-void drawSparkle(HDC dc, int cx, int cy, int radius, std::uint32_t color) {
-    if (radius <= 0) return;
-    const float r = static_cast<float>(radius);
-    const float waist = r * 0.30f;  // 腰离中心越近，星芒越尖
-    const float axisX[4] = {0.0f, 1.0f, 0.0f, -1.0f};  // 上 右 下 左
-    const float axisY[4] = {-1.0f, 0.0f, 1.0f, 0.0f};
-    std::vector<Gdiplus::PointF> pts;
-    pts.reserve(8);
-    for (int i = 0; i < 4; ++i) {
-        const int next = (i + 1) % 4;
-        pts.emplace_back(static_cast<float>(cx) + axisX[i] * r,
-                         static_cast<float>(cy) + axisY[i] * r);
-        pts.emplace_back(static_cast<float>(cx) + (axisX[i] + axisX[next]) * waist,
-                         static_cast<float>(cy) + (axisY[i] + axisY[next]) * waist);
-    }
-    fillPoints(dc, pts, color);
-}
-
-bool uiMotionAllowed() {
-    return g_uiMotion.enabled && IsWindowVisible(g_app.main) && !IsIconic(g_app.main);
-}
-
-void readUiAnimationPreference() {
-    BOOL enabled = TRUE;
-    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0);
-    wchar_t disabled[2]{};
-    g_uiMotion.enabled = enabled && !GetEnvironmentVariableW(
-        L"RSHELL_DISABLE_ANIMATIONS", disabled, 2);
-}
-
-ButtonMotion* buttonMotion(int id) {
-    for (std::size_t i = 0; i < g_uiMotion.count; ++i)
-        if (g_uiMotion.buttons[i].id == id) return &g_uiMotion.buttons[i];
-    return nullptr;
-}
-
-bool uiAnimationsActive(ULONGLONG now) {
-    if (g_uiMotion.connectionFade.active(now) || g_uiMotion.feedback.active(now)) return true;
-    for (std::size_t i = 0; i < g_uiMotion.count; ++i) {
-        const auto& b = g_uiMotion.buttons[i];
-        if (b.hover.active(now) || b.press.active(now)) return true;
-    }
-    return false;
-}
-
-void finishUiAnimations() {
-    for (auto& b : g_uiMotion.buttons) { b.hover.finish(); b.press.finish(); }
-    g_uiMotion.connectionFade.finish();
-    g_uiMotion.feedback.finish();
-    if (g_uiMotion.timerArmed) KillTimer(g_app.main, kUiAnimationTimer);
-    g_uiMotion.timerArmed = false;
-}
-
-std::uint32_t animatedConnectionColor(ULONGLONG now) {
-    return ui::mix(g_uiMotion.connectionFrom, g_uiMotion.connectionTo,
-                   g_uiMotion.connectionFade.value(now));
-}
-
-RECT buttonPaintBounds(RECT bounds) {
-    // GDI+ centers the outline on the path; its antialiasing reaches beyond
-    // the hit rectangle. Repaint those edge pixels on every color transition.
-    InflateRect(&bounds, dp(2), dp(2));
-    return bounds;
+    frame.hoverTitleBtn = g_app.hoverTitleBtn;
+    frame.pressTitleBtn = g_app.pressTitleBtn;
+    frame.hoverTitleAi = g_app.hoverTitleAi;
+    frame.pressTitleAi = g_app.pressTitleAi;
+    frame.tabId = g_selectedTabId;
+    frame.connecting = g_app.connecting;
+    frame.shellRunning = g_app.shell->running();
+    frame.fsFailed = g_app.fsFailed;
+    frame.fsRecoveryPending = g_app.fsRecoveryPending;
+    frame.fsReady = g_app.fsReady;
+    frame.statusError = g_app.statusError;
+    return frame;
 }
 
 void syncUiAnimationTargets(ULONGLONG now, bool animate) {
-    auto target = [&](int id, const RECT& bounds, bool hover, bool press) {
-        auto* b = buttonMotion(id);
-        if (!b) {
-            if (g_uiMotion.count == g_uiMotion.buttons.size()) return;
-            b = &g_uiMotion.buttons[g_uiMotion.count++];
-            b->id = id;
-        }
-        b->bounds = buttonPaintBounds(bounds);
-        b->hover.to(hover ? 1.0f : 0.0f, now, animate ? 120 : 0);
-        b->press.to(press ? 1.0f : 0.0f, now, animate ? 70 : 0);
-        b->repaint = b->repaint || b->hover.active(now) || b->press.active(now);
-    };
-    for (const auto& b : g_app.buttons) {
-        const bool hovered = buttonEnabled(b.id) && g_app.hoverButton == b.id;
-        target(b.id, b.rc, hovered, hovered && g_app.pressButton == b.id);
-    }
-    RECT rc{};
-    GetClientRect(g_app.main, &rc);
-    for (int i = 0; i < 4; ++i) {
-        const RECT bounds{rc.right - dp(46) * (4 - i), 0,
-                          rc.right - dp(46) * (3 - i), g_app.titleH};
-        target(kTitleMotionBase - i, bounds, g_app.hoverTitleBtn == i,
-               g_app.hoverTitleBtn == i && g_app.pressTitleBtn == i);
-    }
-    const RECT ai{rc.right - dp(46) * 5 - dp(4), 0,
-                  rc.right - dp(46) * 4 - dp(4), g_app.titleH};
-    target(kAiMotionId, ai, g_app.hoverTitleAi, g_app.hoverTitleAi && g_app.pressTitleAi);
-
-    const bool connected = g_app.shell->running();
-    const int key = g_app.connecting ? 1 : connected ?
-        (g_app.fsFailed ? 3 : g_app.fsRecoveryPending ? 4 : g_app.fsReady ? 2 : 5) :
-        (g_app.statusError ? 6 : 0);
-    const std::uint32_t color = g_app.connecting || key == 3 || key == 4 ? ui::warn :
-        connected ? ui::success : g_app.statusError ? ui::danger : ui::textFaint;
-    const bool changedTab = g_uiMotion.tabId != g_selectedTabId;
-    if (changedTab || g_uiMotion.connectionKey != key) {
-        const bool transition = animate && !changedTab && g_uiMotion.connectionKey >= 0;
-        g_uiMotion.connectionFrom = animatedConnectionColor(now);
-        g_uiMotion.connectionTo = color;
-        g_uiMotion.connectionFade.snap(transition ? 0.0f : 1.0f);
-        g_uiMotion.connectionFade.to(1.0f, now, transition ? 220 : 0);
-        g_uiMotion.feedback.snap(transition ? 0.0f : 1.0f);
-        g_uiMotion.feedback.to(1.0f, now, transition ? 600 : 0);
-        g_uiMotion.connectionKey = key;
-        g_uiMotion.tabId = g_selectedTabId;
-        g_uiMotion.connectionRepaint = transition;
-    }
-    if (!animate) finishUiAnimations();
-    else if (!g_uiMotion.timerArmed && uiAnimationsActive(now)) {
-        g_uiMotion.timerArmed = SetTimer(g_app.main, kUiAnimationTimer, 16, nullptr) != 0;
-        if (!g_uiMotion.timerArmed) finishUiAnimations();
-    }
+    chromeui::syncMotion(now, animate, chromeMotionFrame());
 }
 
 void updateUiAnimations(ULONGLONG now) {
-    syncUiAnimationTargets(now, true);
-    for (std::size_t i = 0; i < g_uiMotion.count; ++i) {
-        auto& b = g_uiMotion.buttons[i];
-        if (b.repaint) InvalidateRect(g_app.main, &b.bounds, FALSE);
-        b.repaint = b.hover.active(now) || b.press.active(now);
-    }
-    if (g_uiMotion.connectionRepaint) {
-        RECT rc{};
-        GetClientRect(g_app.main, &rc);
-        const RECT title{0, 0, rc.right, g_app.titleH};
-        const RECT status{0, rc.bottom - g_app.statusH, rc.right, rc.bottom};
-        InvalidateRect(g_app.main, &title, FALSE);
-        InvalidateRect(g_app.main, &status, FALSE);
-        g_uiMotion.connectionRepaint = g_uiMotion.connectionFade.active(now) ||
-                                      g_uiMotion.feedback.active(now);
-    }
-    if (!uiAnimationsActive(now)) finishUiAnimations();
+    chromeui::updateMotion(now, chromeMotionFrame());
 }
 
-float buttonMotionAmount(int id, bool press, ULONGLONG now) {
-    const auto* b = buttonMotion(id);
-    return b ? (press ? b->press.value(now) : b->hover.value(now)) : 0.0f;
+void finishUiAnimations() { chromeui::finishMotion(g_app.main); }
+
+chromeui::TitleState chromeTitleState() {
+    chromeui::TitleState state;
+    state.fonts = chromeui::Fonts{g_app.uiFont, g_app.uiFontBold, g_app.titleFont, g_app.tinyFont};
+    state.titleH = g_app.titleH;
+    state.maximized = IsZoomed(g_app.main) != FALSE;
+    state.aiOpen = g_app.aiOpen;
+    state.connecting = g_app.connecting;
+    state.shellRunning = g_app.shell->running();
+    state.session = g_app.currentSession;
+    state.update = &g_app.update;
+    return state;
 }
 
-// 标题栏：logo + 应用名 + 当前会话 + 连接状态药丸 + 菜单/最小化/最大化/关闭
 void paintTitleBar(HDC dc, const RECT& rc) {
-    const int h = g_app.titleH;
-    if (h <= 0) return;
-    fillRect(dc, RECT{0, 0, rc.right, h}, ui::bgPanel);
-    drawHLine(dc, 0, rc.right, h - 1, ui::border);
-
-    const int btnW = dp(46);
-    for (int i = 0; i < 4; ++i) {
-        g_app.titleButtons[i] =
-            RECT{rc.right - btnW * (4 - i), 0, rc.right - btnW * (3 - i), h};
-    }
-
-    // 右侧窗口按钮（关闭 hover 变红，是 Windows 用户的肌肉记忆）
-    const bool maximized = IsZoomed(g_app.main) != FALSE;
-    const ULONGLONG now = GetTickCount64();
-    for (int i = 0; i < 4; ++i) {
-        const float hover = buttonMotionAmount(kTitleMotionBase - i, false, now);
-        const float press = buttonMotionAmount(kTitleMotionBase - i, true, now);
-        const std::uint32_t hoverBg = (i == 3) ? ui::danger : ui::bgHover;
-        const auto bg = ui::mix(ui::bgPanel, hoverBg, hover);
-        fillRect(dc, g_app.titleButtons[i], ui::mix(bg, 0x000000, press * 0.18));
-        std::uint32_t glyph = ui::mix(ui::textDim, i == 3 ? 0xFFFFFF : ui::text, hover);
-        drawTitleGlyph(dc, i, g_app.titleButtons[i], glyph, maximized);
-    }
-
-    // AI 助手开关：紧挨菜单按钮左侧。图标按钮比文字按钮更省位置，
-    // 打开面板时整块高亮，这样不用看右侧面板也知道当前状态。
-    const int aiCellW = dp(46);
-    const int aiGap = dp(4);
-    g_app.titleAi = RECT{g_app.titleButtons[0].left - aiGap - aiCellW, 0,
-                         g_app.titleButtons[0].left - aiGap, h};
-    {
-        const RECT chip{g_app.titleAi.left + dp(7), dp(9), g_app.titleAi.right - dp(7),
-                        h - dp(9)};
-        const float hover = buttonMotionAmount(kAiMotionId, false, now);
-        const float press = buttonMotionAmount(kAiMotionId, true, now);
-        std::uint32_t chipBg = ui::bgCard;
-        std::uint32_t chipBorder = ui::borderSoft;
-        std::uint32_t glyph = ui::accent;
-        if (g_app.aiOpen) {
-            chipBg = ui::mix(ui::action, ui::bgPanel, 0.5);
-            chipBorder = ui::mix(ui::accent, ui::bgPanel, 0.4);
-            glyph = 0xFFFFFF;
-        }
-        chipBg = ui::mix(chipBg, g_app.aiOpen ? ui::mix(ui::action, ui::bgPanel, 0.22) : ui::bgHover, hover);
-        chipBorder = ui::mix(chipBorder, ui::mix(ui::accent, ui::bgPanel, 0.45), hover);
-        if (!g_app.aiOpen) glyph = ui::mix(glyph, 0xFFFFFF, hover * 0.3);
-        chipBg = ui::mix(chipBg, 0x000000, press * 0.18);
-        fillRoundRect(dc, chip, dp(8), chipBg, chipBorder);
-        const int cx = (chip.left + chip.right) / 2;
-        const int cy = (chip.top + chip.bottom) / 2;
-        drawSparkle(dc, cx - dp(1), cy + dp(1), dp(7), glyph);
-        drawSparkle(dc, cx + dp(6), cy - dp(6), dp(3), glyph);
-    }
-
-    // logo
-    const int box = dp(22);
-    RECT logo{dp(14), (h - box) / 2, dp(14) + box, (h - box) / 2 + box};
-    fillRoundRect(dc, logo, dp(6), ui::mix(ui::accent, ui::bgPanel, 0.85),
-                  ui::mix(ui::accent, ui::bgPanel, 0.55));
-    drawText(dc, L">_", logo, ui::accent, g_app.uiFontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    // 应用名
-    int x = logo.right + dp(10);
-    const int appW = textWidth(dc, L"rshell", g_app.titleFont);
-    RECT appRc{x, 0, x + appW + dp(2), h};
-    drawText(dc, L"rshell", appRc, ui::text, g_app.titleFont);
-    x = appRc.right + dp(10);
-
-    // 连接状态药丸（宽度随文字变化）
-    const wchar_t* pillLabel = L"未连接";
-    std::uint32_t pillColor = ui::textFaint;
-    if (g_app.connecting) {
-        pillLabel = L"连接中";
-        pillColor = ui::warn;
-    } else if (g_app.shell->running()) {
-        pillLabel = L"已连接";
-        pillColor = ui::success;
-    }
-    pillColor = animatedConnectionColor(now);
-    const int pillW = textWidth(dc, pillLabel, g_app.tinyFont) + dp(28);
-    const int pillRight = g_app.titleAi.left - dp(8);
-    const int pillLeft = pillRight - pillW;
-
-    // 版本提示：贴在连接状态药丸左边，点一下打开发布页。
-    // 画法、配色和那个矩形都在 ui_update.cpp：这里只告诉它画在多高、药丸左边在哪儿。
-    updateui::paintChip(dc, h, pillLeft, g_app.update);
-
-    // 当前会话名（放不下就省略号；有新版本提示时给它让位）
-    const int nameLimit =
-        IsRectEmpty(&g_app.update.chip) ? pillLeft : g_app.update.chip.left;
-
-    const int subMaxW = nameLimit - x - dp(12);
-    if (subMaxW > dp(36)) {
-        fillCircle(dc, x + dp(1), h / 2, dp(2), ui::textFaint);
-        x += dp(8);
-        const std::wstring subtitle =
-            g_app.currentSession.empty() ? L"SSH 工作空间" : toWide(g_app.currentSession);
-        RECT subRc{x, 0, x + subMaxW, h};
-        drawText(dc, ellipsize(dc, subtitle, g_app.uiFont, subMaxW), subRc, ui::textDim, g_app.uiFont);
-    }
-
-    const int pillH = dp(20);
-    RECT pill{pillLeft, (h - pillH) / 2, pillRight, (h - pillH) / 2 + pillH};
-    fillRoundRect(dc, pill, pillH / 2, ui::mix(pillColor, ui::bgPanel, 0.86),
-                  ui::mix(pillColor, ui::bgPanel, 0.6));
-    const float feedback = 1.0f - g_uiMotion.feedback.value(now);
-    if (feedback > 0.0f)
-        fillCircle(dc, pill.left + dp(9), (pill.top + pill.bottom) / 2,
-                   dp(7), ui::mix(ui::mix(pillColor, ui::bgPanel, 0.86), pillColor, feedback * 0.35));
-    fillCircle(dc, pill.left + dp(9), (pill.top + pill.bottom) / 2, dp(3), pillColor);
-    RECT pillText{pill.left + dp(16), pill.top, pill.right - dp(4), pill.bottom};
-    drawText(dc, pillLabel, pillText, pillColor, g_app.tinyFont,
-             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    const chromeui::TitleLayout layout = chromeui::paintTitleBar(dc, rc, chromeTitleState());
+    for (int i = 0; i < 4; ++i) g_app.titleButtons[i] = layout.buttons[i];
+    g_app.titleAi = layout.ai;
 }
 
-// 侧栏按钮：主按钮实心主色；连接后主按钮变“断开”（危险色描边）
-// 刷新图标：一段圆弧 + 箭头，纯矢量，不依赖字体里有没有 ↗↻ 这类符号
-void drawRefreshGlyph(HDC dc, const RECT& rc, std::uint32_t color) {
-    const int cx = (rc.left + rc.right) / 2;
-    const int cy = (rc.top + rc.bottom) / 2;
-    const int r = std::max(4, dp(6));
-    const int penW = std::max(1, dp(1));
-    HPEN pen = CreatePen(PS_SOLID, penW, toColorRef(color));
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    // 从正上方逆时针画到右侧，留出右上角的缺口给箭头
-    Arc(dc, cx - r, cy - r, cx + r + 1, cy + r + 1, cx, cy - r, cx + r, cy);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-    // 箭头：贴在上方缺口处，指向右
-    POINT arrow[3] = {{cx - dp(1), cy - r - dp(3)},
-                      {cx - dp(1), cy - r + dp(3)},
-                      {cx + dp(4), cy - r}};
-    HBRUSH brush = CreateSolidBrush(toColorRef(color));
-    HGDIOBJ old = SelectObject(dc, brush);
-    HGDIOBJ oldP = SelectObject(dc, GetStockObject(NULL_PEN));
-    Polygon(dc, arrow, 3);
-    SelectObject(dc, oldP);
-    SelectObject(dc, old);
-    DeleteObject(brush);
-}
-
-// 折叠/展开的箭头：往左指「收起来」，往右指「打开」
-void drawChevronGlyph(HDC dc, const RECT& rc, std::uint32_t color, bool pointRight) {
-    const int cx = (rc.left + rc.right) / 2;
-    const int cy = (rc.top + rc.bottom) / 2;
-    const int dx = dp(3);
-    const int dy = dp(4);
-    const int dir = pointRight ? 1 : -1;
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, dp(1) + (dp(1) == 0 ? 1 : 0)), toColorRef(color));
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    MoveToEx(dc, cx - dx * dir, cy - dy, nullptr);
-    LineTo(dc, cx + dx * dir,         cy);
-    LineTo(dc, cx - dx * dir, cy + dy);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-}
-
-// 电源图标：断线用（圆圈缺口 + 顶部竖线）
-void drawPowerGlyph(HDC dc, const RECT& rc, std::uint32_t color) {
-    const int cx = (rc.left + rc.right) / 2;
-    const int cy = (rc.top + rc.bottom) / 2;
-    const int r = std::max(4, dp(5));
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, dp(1)), toColorRef(color));
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    // 从左上 45° 顺时针绕过底部到右上，顶部留口
-    Arc(dc, cx - r, cy - r + dp(1), cx + r + 1, cy + r + 1, cx - r, cy, cx + r, cy);
-    MoveToEx(dc, cx, cy - r - dp(2), nullptr);
-    LineTo(dc, cx, cy - dp(1));
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-}
-
-// 未连接时的「会话列表」图标：三条横线
-void drawListGlyph(HDC dc, const RECT& rc, std::uint32_t color) {
-    const int cx = (rc.left + rc.right) / 2;
-    const int cy = (rc.top + rc.bottom) / 2;
-    const int half = std::max(4, dp(5));
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, dp(1)), toColorRef(color));
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    for (int i = -1; i <= 1; ++i) {
-        MoveToEx(dc, cx - half, cy + i * dp(4), nullptr);
-        LineTo(dc, cx + half, cy + i * dp(4));
-    }
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-}
-
-void paintButtons(HDC dc) {
-    const bool connected = g_app.shell->running();
-    const ULONGLONG now = GetTickCount64();
+// 每颗侧栏按钮画什么由命令号解析：文字（两档字重）或矢量图标。
+chromeui::ButtonsState chromeButtonsState() {
+    chromeui::ButtonsState state;
+    state.ui = g_app.uiFont;
+    state.uiBold = g_app.uiFontBold;
+    state.connected = g_app.shell->running();
+    const bool hasSession = selectedSession() != nullptr;
     for (const auto& b : g_app.buttons) {
-        const RECT painted = buttonPaintBounds(b.rc);
-        if (!RectVisible(dc, &painted)) continue;
-        const bool enabled = buttonEnabled(b.id);
-        const float hover = enabled ? buttonMotionAmount(b.id, false, now) : 0.0f;
-        const float press = enabled ? buttonMotionAmount(b.id, true, now) : 0.0f;
-        std::uint32_t bg = ui::bgCard;
-        std::uint32_t fg = ui::textDim;
-        std::uint32_t border = ui::borderSoft;
-
-        const bool primarySolid = b.primary && !connected;
-        if (primarySolid) {
-            if (!enabled) {
-                bg = ui::mix(ui::action, ui::bgApp, 0.62);
-                fg = ui::mix(0xFFFFFF, ui::bgApp, 0.35);
-            } else {
-                bg = ui::mix(ui::mix(ui::action, ui::actionHover, hover), ui::actionPressed, press);
-                fg = 0xFFFFFF;
-            }
-        } else if (b.primary) {
-            bg = ui::mix(ui::mix(ui::bgCard, ui::bgHover, hover),
-                         ui::mix(ui::bgCard, 0x000000, 0.15), press);
-            fg = ui::mix(ui::danger, ui::text, 0.45);
-            border = ui::mix(ui::danger, ui::bgApp, 0.45);
-        } else {
-            if (!enabled) {
-                bg = ui::mix(ui::bgCard, ui::bgApp, 0.5);
-                fg = ui::mix(ui::textFaint, ui::bgApp, 0.35);
-            } else {
-                bg = ui::mix(ui::mix(ui::bgCard, ui::bgHover, hover),
-                             ui::mix(ui::bgHover, 0x000000, 0.12), press);
-                fg = ui::mix(ui::textDim, ui::text, hover);
-            }
-        }
-
-        fillRoundRect(dc, b.rc, dp(6), bg, border);
-
-        std::wstring label;
+        if (state.count == state.buttons.size()) break;
+        auto& btn = state.buttons[state.count++];
+        btn.id = b.id;
+        btn.rc = b.rc;
+        btn.primary = b.primary;
+        btn.enabled = buttonEnabled(b.id);
         switch (b.id) {
             case ID_BTN_ACTION:
-                label = connected ? L"断开连接" : (selectedSession() ? L"重新连接" : L"打开会话列表…");
+                btn.label = state.connected ? L"断开连接"
+                                             : (hasSession ? L"重新连接" : L"打开会话列表…");
                 break;
             case IDM_RECONNECT:
-                label = L"重新连接";
+                btn.label = L"重新连接";
                 break;
             case ID_BTN_FS_UP:
-                label = L"↑";
+                btn.label = L"↑";
                 break;
             default:
                 break;
         }
         if (b.id == ID_BTN_FS_REFRESH) {
-            drawRefreshGlyph(dc, b.rc, fg);
+            btn.glyph = chromeui::Glyph::Refresh;
         } else if (b.id == ID_BTN_FS_TOGGLE) {
-            drawChevronGlyph(dc, b.rc, fg, g_app.fsCollapsed);
+            btn.glyph = chromeui::Glyph::Chevron;
+            btn.chevronRight = g_app.fsCollapsed;
         } else if (b.id == ID_BTN_ACTION && g_app.fsCollapsed) {
             // 窄栏里只放图标：连上 = 电源（断开），没连 = 三条线（会话列表）
-            if (g_app.shell->running()) {
-                drawPowerGlyph(dc, b.rc, fg);
-            } else {
-                drawListGlyph(dc, b.rc, fg);
-            }
+            btn.glyph = state.connected ? chromeui::Glyph::Power : chromeui::Glyph::List;
         } else if (b.id == ID_BTN_FS_UP) {
-            drawText(dc, label, b.rc, fg, g_app.uiFont, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            btn.glyph = chromeui::Glyph::TextPlain;
         } else {
-            drawText(dc, label, b.rc, fg, g_app.uiFontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            btn.glyph = chromeui::Glyph::TextBold;
         }
     }
+    return state;
 }
+
+void paintButtons(HDC dc) { chromeui::paintButtons(dc, chromeButtonsState()); }
 
 // ---------------------------------------------------------------- 状态栏
 //
@@ -4947,7 +4605,7 @@ statusui::State statusBarState() {
     state.vaultUnlocked = g_app.vault.unlocked();
     state.vaultFile = secrets::filePresent();
     state.dotColor = animatedConnectionColor(now);
-    state.dotGlow = 1.0f - g_uiMotion.feedback.value(now);
+    state.dotGlow = chromeui::connectionGlow(now);
     state.transfers = &g_app.transfers;
     return state;
 }
@@ -5737,7 +5395,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_app.main = hwnd;
-            g_uiMotion = UiMotion{};
+            chromeui::g_motion = chromeui::UiMotion{};
             readUiAnimationPreference();
             g_applicationClosing.store(false);
             initializeSessionTabs();
@@ -6188,7 +5846,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_SETTINGCHANGE:
             readUiAnimationPreference();
-            if (!g_uiMotion.enabled) {
+            if (!chromeui::g_motion.enabled) {
                 finishUiAnimations();
                 if (g_app.aiTab) g_app.aiTab->finishOpenAnimation();
                 InvalidateRect(hwnd, nullptr, FALSE);

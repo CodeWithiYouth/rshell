@@ -96,18 +96,18 @@ void tweenRegression() {
 
 void buttonAndConnectionAnimationRegression() {
     const auto closeEnough = [](float a, float b) { return std::abs(a - b) < 0.00001f; };
-    const UiMotion savedMotion = g_uiMotion;
+    const chromeui::UiMotion savedMotion = chromeui::g_motion;
     const int savedHover = g_app.hoverButton, savedPress = g_app.pressButton;
     const int savedTitleHover = g_app.hoverTitleBtn, savedTitlePress = g_app.pressTitleBtn;
     const bool savedAiHover = g_app.hoverTitleAi, savedAiPress = g_app.pressTitleAi;
     const bool savedConnecting = g_app.connecting, savedError = g_app.statusError;
     finishUiAnimations();
-    g_uiMotion = UiMotion{};
+    chromeui::g_motion = chromeui::UiMotion{};
     g_app.hoverButton = g_app.pressButton = g_app.hoverTitleBtn = g_app.pressTitleBtn = -1;
     g_app.hoverTitleAi = g_app.pressTitleAi = false;
     g_app.connecting = g_app.statusError = false;
     syncUiAnimationTargets(1000, false);
-    check(!g_uiMotion.timerArmed && !uiAnimationsActive(1000), "initial UI colors do not arm an idle animation timer");
+    check(!chromeui::g_motion.timerArmed && !uiAnimationsActive(1000), "initial UI colors do not arm an idle animation timer");
     const auto toggle = std::find_if(g_app.buttons.begin(), g_app.buttons.end(),
         [](const App::UiButton& button) { return button.id == ID_BTN_FS_TOGGLE; });
     check(toggle != g_app.buttons.end(), "the file-panel toggle is available for hover animation checks");
@@ -117,7 +117,7 @@ void buttonAndConnectionAnimationRegression() {
 
     SendMessageW(g_app.main, WM_MOUSEMOVE, 0, position);
     syncUiAnimationTargets(1100, true);
-    check(g_app.hoverButton == ID_BTN_FS_TOGGLE && g_uiMotion.timerArmed &&
+    check(g_app.hoverButton == ID_BTN_FS_TOGGLE && chromeui::g_motion.timerArmed &&
               closeEnough(buttonMotionAmount(ID_BTN_FS_TOGGLE, false, 1100), 0.0f),
           "hover starts a finite transition from the current button color");
     updateUiAnimations(1130);
@@ -125,7 +125,7 @@ void buttonAndConnectionAnimationRegression() {
     check(entering > 0.0f && entering < 1.0f, "hover passes through an intermediate color");
     syncUiAnimationTargets(1160, true);
     updateUiAnimations(1220);
-    check(closeEnough(buttonMotionAmount(ID_BTN_FS_TOGGLE, false, 1220), 1.0f) && !g_uiMotion.timerArmed,
+    check(closeEnough(buttonMotionAmount(ID_BTN_FS_TOGGLE, false, 1220), 1.0f) && !chromeui::g_motion.timerArmed,
           "repeated hover state stops at the original transition endpoint");
 
     SendMessageW(g_app.main, WM_LBUTTONDOWN, MK_LBUTTON, position);
@@ -145,7 +145,7 @@ void buttonAndConnectionAnimationRegression() {
     check(leaving > 0.0f && leaving < 1.0f, "mouse leave fades through the hover color instead of sticking");
     updateUiAnimations(1520);
     check(closeEnough(buttonMotionAmount(ID_BTN_FS_TOGGLE, false, 1520), 0.0f) &&
-              !g_uiMotion.timerArmed && !uiAnimationsActive(1520),
+              !chromeui::g_motion.timerArmed && !uiAnimationsActive(1520),
           "hover leave ends completely and removes the shared animation timer");
 
     SendMessageW(g_app.main, WM_MOUSEMOVE, 0, position);
@@ -159,44 +159,146 @@ void buttonAndConnectionAnimationRegression() {
 
     g_app.connecting = true;
     syncUiAnimationTargets(2000, true);
-    const int connectingKey = g_uiMotion.connectionKey;
-    check(g_uiMotion.connectionTo == ui::warn && g_uiMotion.feedback.active(2000) && g_uiMotion.timerArmed,
+    const int connectingKey = chromeui::g_motion.connectionKey;
+    check(chromeui::g_motion.connectionTo == ui::warn && chromeui::g_motion.feedback.active(2000) && chromeui::g_motion.timerArmed,
           "entering the connecting state starts a brief state feedback transition");
     const auto connectionBeforeRetarget = animatedConnectionColor(2110);
     g_app.connecting = false;
     g_app.statusError = true;
     syncUiAnimationTargets(2110, true);
-    check(g_uiMotion.connectionKey != connectingKey && g_uiMotion.connectionTo == ui::danger &&
+    check(chromeui::g_motion.connectionKey != connectingKey && chromeui::g_motion.connectionTo == ui::danger &&
               animatedConnectionColor(2110) == connectionBeforeRetarget,
           "an arriving connection error retargets continuously to the error color");
     updateUiAnimations(2710);
-    check(animatedConnectionColor(2710) == ui::danger && !g_uiMotion.feedback.active(2710) &&
-              !g_uiMotion.timerArmed && !uiAnimationsActive(2710),
+    check(animatedConnectionColor(2710) == ui::danger && !chromeui::g_motion.feedback.active(2710) &&
+              !chromeui::g_motion.timerArmed && !uiAnimationsActive(2710),
           "connection feedback settles and never leaves a permanent frame timer");
 
     g_app.hoverButton = ID_BTN_FS_TOGGLE;
     syncUiAnimationTargets(3000, true);
-    check(g_uiMotion.timerArmed, "the visibility guard test starts with a pending animation");
+    check(chromeui::g_motion.timerArmed, "the visibility guard test starts with a pending animation");
     SendMessageW(g_app.main, WM_TIMER, kUiAnimationTimer, 0);
-    check(!g_uiMotion.timerArmed && !uiAnimationsActive(3000),
+    check(!chromeui::g_motion.timerArmed && !uiAnimationsActive(3000),
           "the real animation timer handler settles motion when the main window is hidden");
     g_app.hoverButton = -1;
     syncUiAnimationTargets(3100, false);
     g_app.hoverButton = ID_BTN_FS_TOGGLE;
     syncUiAnimationTargets(3200, true);
     SendMessageW(g_app.main, WM_SIZE, SIZE_MINIMIZED, 0);
-    check(!g_uiMotion.timerArmed && !uiAnimationsActive(3200),
+    check(!chromeui::g_motion.timerArmed && !uiAnimationsActive(3200),
           "minimize settles pending button and connection transitions");
     finishUiAnimations();
     g_app.hoverButton = savedHover; g_app.pressButton = savedPress;
     g_app.hoverTitleBtn = savedTitleHover; g_app.pressTitleBtn = savedTitlePress;
     g_app.hoverTitleAi = savedAiHover; g_app.pressTitleAi = savedAiPress;
     g_app.connecting = savedConnecting; g_app.statusError = savedError;
-    g_uiMotion = savedMotion;
-    g_uiMotion.timerArmed = false;
+    chromeui::g_motion = savedMotion;
+    chromeui::g_motion.timerArmed = false;
 }
 
 void saveDcBmp(HDC dc, int width, int height, const char* path);
+
+// 标题栏几何、状态镜像与动画状态机的标题栏分支
+void chromeUiRegression() {
+    const auto closeEnough = [](float a, float b) { return std::abs(a - b) < 0.00001f; };
+
+    // 纯几何：右侧 4+1 块等宽贴边，AI 开关在菜单按钮左边留 4dp 缝
+    const chromeui::TitleLayout layout = chromeui::titleLayout(1000, 40);
+    check(layout.buttons[3].right == 1000 && layout.buttons[0].left == 1000 - 4 * dp(46),
+          "title buttons fill the right edge as one row of 46dp cells");
+    bool cells = true;
+    for (int i = 0; i < 4; ++i) {
+        const RECT& cell = layout.buttons[i];
+        cells = cells && cell.top == 0 && cell.bottom == 40 &&
+                cell.right - cell.left == dp(46);
+    }
+    check(cells, "every title button spans the full title-bar height");
+    check(layout.ai.left == layout.buttons[0].left - dp(4) - dp(46) &&
+              layout.ai.right == layout.buttons[0].left - dp(4) && layout.ai.bottom == 40,
+          "the AI chip sits one 4dp gap left of the menu button");
+
+    // 画一遍标题栏：命中矩形由宿主镜像回 g_app，几何与 titleLayout 同源
+    const int savedTitleHover = g_app.hoverTitleBtn, savedPressTitleBtn = g_app.pressTitleBtn;
+    const bool savedAiHover = g_app.hoverTitleAi, savedPressAi = g_app.pressTitleAi;
+    g_app.hoverTitleBtn = g_app.pressTitleBtn = -1;
+    g_app.hoverTitleAi = g_app.pressTitleAi = false;
+    HDC screen = GetDC(nullptr);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = 64; info.bmiHeader.biHeight = -32;
+    info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
+    void* pixels = nullptr;
+    HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    HDC scratch = bitmap ? CreateCompatibleDC(screen) : nullptr;
+    check(scratch != nullptr, "create a scratch bitmap for the title-bar paint");
+    HGDIOBJ old = SelectObject(scratch, bitmap);
+    paintTitleBar(scratch, RECT{0, 0, 900, g_app.titleH});
+    const chromeui::TitleLayout expected = chromeui::titleLayout(900, g_app.titleH);
+    check(g_app.titleButtons[0].left == expected.buttons[0].left &&
+              g_app.titleButtons[3].right == 900 && g_app.titleAi.left == expected.ai.left,
+          "painting mirrors the layout back into the hit-test rects");
+    // 再用真实客户区画一遍：把命中矩形还原成真实窗口几何，不留 900 宽的假值
+    RECT realClient{};
+    GetClientRect(g_app.main, &realClient);
+    paintTitleBar(scratch, realClient);
+    SelectObject(scratch, old); DeleteObject(bitmap); DeleteDC(scratch);
+    ReleaseDC(nullptr, screen);
+
+    // 两个状态适配器都原样抄 g_app
+    const chromeui::TitleState titleState = chromeTitleState();
+    check(titleState.titleH == g_app.titleH && titleState.aiOpen == g_app.aiOpen &&
+              titleState.connecting == g_app.connecting &&
+              titleState.shellRunning == g_app.shell->running() &&
+              titleState.session == g_app.currentSession &&
+              titleState.update == &g_app.update &&
+              titleState.maximized == (IsZoomed(g_app.main) != FALSE),
+          "the title state adapter copies window state verbatim");
+    const chromeui::ButtonsState buttonsState = chromeButtonsState();
+    bool mirrored = buttonsState.count > 0 && buttonsState.count == g_app.buttons.size() &&
+                    buttonsState.connected == g_app.shell->running();
+    bool glyphs = true;
+    for (std::size_t i = 0; i < buttonsState.count; ++i) {
+        const chromeui::Button& btn = buttonsState.buttons[i];
+        const auto& source = g_app.buttons[i];
+        mirrored = mirrored && btn.id == source.id && btn.rc.left == source.rc.left &&
+                   btn.rc.right == source.rc.right && btn.primary == source.primary &&
+                   btn.enabled == buttonEnabled(source.id);
+        if (source.id == ID_BTN_FS_UP)
+            glyphs = glyphs && btn.glyph == chromeui::Glyph::TextPlain && btn.label == L"↑";
+        if (source.id == ID_BTN_FS_REFRESH)
+            glyphs = glyphs && btn.glyph == chromeui::Glyph::Refresh;
+    }
+    check(mirrored, "button rects, priority and enabled flags come from host policy");
+    check(glyphs, "icon buttons resolve to vector glyphs, the up button to plain text");
+
+    // 标题栏按钮走的是同一台动画状态机：120ms 进、120ms 出
+    g_app.hoverTitleBtn = 2;
+    syncUiAnimationTargets(1000, true);
+    updateUiAnimations(1120);
+    check(closeEnough(chromeui::motionAmount(chromeui::kTitleMotionBase - 2, false, 1120), 1.0f),
+          "a hovered title button reaches full hover after the 120ms tween");
+    g_app.hoverTitleBtn = -1;
+    syncUiAnimationTargets(1200, true);
+    updateUiAnimations(1320);
+    check(closeEnough(chromeui::motionAmount(chromeui::kTitleMotionBase - 2, false, 1320), 0.0f),
+          "unhovering settles the title button back to zero");
+
+    // 环境变量一票否决系统动画开关
+    _putenv_s("RSHELL_DISABLE_ANIMATIONS", "1");
+    readUiAnimationPreference();
+    check(!chromeui::g_motion.enabled, "the environment override disables animations");
+    _putenv_s("RSHELL_DISABLE_ANIMATIONS", "");
+    readUiAnimationPreference();
+    BOOL system = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &system, 0);
+    check(chromeui::g_motion.enabled == (system != FALSE),
+          "clearing the override hands the decision back to the system setting");
+
+    g_app.hoverTitleBtn = savedTitleHover; g_app.pressTitleBtn = savedPressTitleBtn;
+    g_app.hoverTitleAi = savedAiHover; g_app.pressTitleAi = savedPressAi;
+    finishUiAnimations();
+}
+
 
 void mainPartialPaintRegression() {
     const int oldHover = g_app.hoverButton, oldPress = g_app.pressButton;
@@ -4356,6 +4458,7 @@ int main(int argc, char** argv) {
         mcpApprovalCardRegression();
         mcpServerSettingsRegression();
         buttonAndConnectionAnimationRegression();
+        chromeUiRegression();
         aiOpenAnimationRegression();
         mainPartialPaintRegression();
         if (argc == 5) networkRegression(std::stoi(argv[1]),argv[2],argv[3],argv[4]);

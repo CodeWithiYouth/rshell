@@ -277,6 +277,7 @@ if(WIN32)
         src/ui/ui_secrets.cpp     # 保险库状态与「口令存到哪里」的界面文案
         src/ui/ui_sessions.cpp    # 会话管理窗口（列表 + 表单 + 保存/删除/清除口令）
         src/ui/ui_statusbar.cpp   # 状态栏：连接状态、指标文案、右侧按钮与悬停详情窗
+        src/ui/ui_chrome.cpp      # 标题栏、侧栏按钮与 UI 动画状态机
         src/ui/ui_vault.cpp       # 密码保险库的「新建 / 解锁」对话框与菜单入口
         src/ui/ui_placement.cpp   # 窗口几何：最小 / 默认尺寸、上次位置的保存与还原
         src/ui/ui_update.cpp      # 检查更新的界面：版本胶囊、下载与更新助手交接
@@ -365,7 +366,7 @@ if(RSHELL_BUILD_TESTS)
             src/core/terminal.cpp src/core/ssh_shell.cpp src/core/session_store.cpp src/core/remote_fs.cpp
             src/ui/ui_gdi.cpp src/ui/ui_fonts.cpp src/ui/ui_dialog.cpp src/ui/ui_menu.cpp src/ui/ui_fileicons.cpp
             src/ui/ui_filelist.cpp src/ui/ui_message.cpp src/ui/ui_prompt.cpp src/ui/ui_secrets.cpp
-            src/ui/ui_sessions.cpp src/ui/ui_statusbar.cpp src/ui/ui_vault.cpp src/ui/ui_placement.cpp
+            src/ui/ui_sessions.cpp src/ui/ui_statusbar.cpp src/ui/ui_chrome.cpp src/ui/ui_vault.cpp src/ui/ui_placement.cpp
             src/ui/ui_update.cpp
             src/ui/ui_mcp_approval.cpp src/ui/ui_mcp_settings.cpp src/ui/ui_terminal_paint.cpp
             src/ui/ui_transfers.cpp src/ui/ui_log.cpp

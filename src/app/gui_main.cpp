@@ -75,6 +75,7 @@
 #include "ui_prompt.h"
 #include "ui_secrets.h"
 #include "ui_sessions.h"
+#include "ui_statusbar.h"   // 状态栏：文案、几何、绘制与悬停详情窗
 #include "ui_vault.h"
 #include "ui_theme.h"
 #include "ui_animation.h"
@@ -337,8 +338,6 @@ struct App : SessionState {
 
     std::wstring windowTitle = L"rshell";
 
-    HWND statusHint = nullptr;
-    std::wstring statusHintText;
     int hoverStatusAction = 0;
 
     HFONT font = nullptr;
@@ -813,7 +812,6 @@ using rshell::ui::fillRoundRect;
 using rshell::ui::postPayload;
 using rshell::ui::takePayload;
 using rshell::ui::textWidth;
-using rshell::ui::wrappedHeight;
 
 // GDI+ 的开关仍由主窗口掌握（退出前必须 shutdown），实现搬到 ui_gdi.cpp。
 void startGdiplus() { rshell::ui::initGdiplus(); }
@@ -4917,246 +4915,59 @@ void paintButtons(HDC dc) {
     }
 }
 
-// 状态栏：左侧状态 + 中间远端指标 + 右侧终端尺寸
-std::wstring formatLoad(double value) {
-    wchar_t buf[32];
-    swprintf_s(buf, L"%.2f", value);
-    return buf;
-}
+// ---------------------------------------------------------------- 状态栏
+//
+// 文案、几何、绘制和详情弹窗都在 src/ui/ui_statusbar.cpp；这里只做两件事：
+// 把 g_app 抄成模块要的 State，以及给原调用点留一行入口 —— mainProc 的鼠标
+// 处理和探针还按这几个老名字调用。
 
-std::wstring formatGigabytes(std::uint64_t kb) {
-    wchar_t buf[32];
-    swprintf_s(buf, L"%.1fG", kb / 1048576.0);
-    return buf;
-}
-
-// 远端机器指标：负载 / CPU / 内存 / 磁盘 / 采样延迟
-std::wstring statsLine() {
-    const RemoteStats& s = g_app.stats;
-    if (!s.valid) return std::wstring();
-    std::wstring out = L"负载 " + formatLoad(s.load1) + L"  " + formatLoad(s.load5) + L"  " +
-                       formatLoad(s.load15);
-    if (s.cpuPercent >= 0) out += L"   ·   CPU " + formatPercent(s.cpuPercent);
-    if (s.memTotalKb > 0) {
-        const std::uint64_t used = s.memTotalKb > s.memAvailKb ? s.memTotalKb - s.memAvailKb : 0;
-        out += L"   ·   内存 " + formatGigabytes(used) + L"/" + formatGigabytes(s.memTotalKb);
-    }
-    if (s.diskTotalKb > 0) {
-        out += L"   ·   磁盘 " +
-               formatPercent(static_cast<double>(s.diskUsedKb) * 100.0 /
-                             static_cast<double>(s.diskTotalKb));
-    }
-    if (s.latencyMs >= 0) out += L"   ·   " + std::to_wstring(s.latencyMs) + L" ms";
-    return out;
-}
-
-// 终端参数只用于悬停说明和调整后的短暂提示。
-std::wstring terminalInfoText() {
-    return std::to_wstring(g_app.termData.cols()) + L" × " +
-           std::to_wstring(g_app.termData.rows()) + L"   ·   回滚 " +
-           std::to_wstring(g_app.termData.scrollbackCount()) + L"   ·   字号 " +
-           std::to_wstring(g_app.fontSize);
-}
-
-struct StatusLayout {
-    RECT connection{}, content{}, transfer{}, vault{}, reconnect{}, dismiss{};
-};
-
-StatusLayout statusGeometry(const RECT& client) {
-    StatusLayout layout;
-    const int y = client.bottom - g_app.statusH;
-    const int top = y + dp(4), bottom = client.bottom - dp(4);
-    layout.connection = RECT{dp(24), y, std::clamp<int>(client.right / 4, dp(160), dp(240)), client.bottom};
-    layout.transfer = RECT{client.right - dp(182), top, client.right - dp(14), bottom};
-    int right = layout.transfer.left - dp(12);
-    if (g_app.vault.unlocked()) {
-        layout.vault = RECT{right - dp(108), top, right, bottom};
-        right = layout.vault.left - dp(12);
-    }
-    if ((!g_app.connecting && !g_app.shell->running() && selectedSession()) ||
-        (g_app.shell->running() && g_app.fsFailed && !g_app.fsRecoveryPending)) {
-        layout.reconnect = RECT{right - dp(76), top, right, bottom};
-        right = layout.reconnect.left - dp(12);
-    }
-    const int left = layout.connection.right + dp(16);
-    if (g_app.statusError && !g_app.statusText.empty() && right - left >= dp(56)) {
-        layout.dismiss = RECT{right - dp(22), top, right, bottom};
-        right = layout.dismiss.left - dp(4);
-    }
-    layout.content = RECT{left, y, std::max(left, right), client.bottom};
-    return layout;
-}
-
-std::wstring compactStatsText(HDC dc, int width) {
-    const RemoteStats& stats = g_app.stats;
-    if (!stats.valid || width <= 0) return L"";
-    std::vector<std::wstring> parts;
-    if (stats.cpuPercent >= 0) parts.push_back(L"CPU " + formatPercent(stats.cpuPercent));
-    if (stats.memTotalKb > 0) {
-        const auto used = stats.memTotalKb - std::min(stats.memTotalKb, stats.memAvailKb);
-        parts.push_back(L"内存 " + formatPercent(100.0 * used / stats.memTotalKb));
-    }
-    const std::wstring disk = stats.diskTotalKb > 0 ?
-        L"磁盘 " + formatPercent(100.0 * stats.diskUsedKb / stats.diskTotalKb) : L"";
-    if (!disk.empty()) parts.push_back(disk);
-    if (stats.latencyMs >= 0) parts.push_back(L"采样 " + std::to_wstring(stats.latencyMs) + L"ms");
-    for (;;) {
-        std::wstring text;
-        for (const auto& part : parts) { if (!text.empty()) text += L"   "; text += part; }
-        if (textWidth(dc, text, g_app.uiFont) <= width || parts.empty()) return text;
-        const auto diskPart = std::find(parts.begin(), parts.end(), disk);
-        if (!disk.empty() && diskPart != parts.end()) parts.erase(diskPart);
-        else parts.pop_back();
-    }
-}
-
-// 状态栏右侧那颗传输入口胶囊和保险库、重连按钮挤在一行，位置由 statusGeometry 一起算，
-// 所以它的命中也留在这儿判；面板里的按钮（✕ / 清除已结束 / 取消 / 详情）交给传输层。
-transfersui::Hit hitTransfers(HWND hwnd, const POINT& pt) {
-    transfersui::Hit hit;
-    if (!hwnd) return hit;
-    if (g_app.statusH > 0) {
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        const RECT chip = statusGeometry(client).transfer;
-        if (chip.right > chip.left && PtInRect(&chip, pt)) {
-            hit.chip = true;
-            return hit;
-        }
-    }
-    return transfersui::hit(g_app.transfers, hwnd, pt);
-}
-
-// 列表下标 -> 任务号。越界或任务已经被清掉时返回 0（0 不是合法任务号，发号器从 1 开始）。
-int transferIdAt(int index) {
-    if (index < 0 || index >= static_cast<int>(g_app.transfers.tasks.size())) return 0;
-    return g_app.transfers.tasks[static_cast<std::size_t>(index)].id;
-}
-
-std::wstring statusConnectionText() {
-    const bool connected = g_app.shell->running();
-    std::wstring text = g_app.connecting ? L"终端连接中" : (connected ? L"终端已连" : L"终端已断开");
-    if (connected) {
-        text += g_app.fsReady ? L" · 文件已连" :
-                (g_app.fsRecoveryPending ? L" · 文件重试中" :
-                 (g_app.fsFailed ? L" · 文件失败" : L" · 文件连接中"));
-    }
-    if (!g_app.currentSession.empty()) text += L" · " + toWide(g_app.currentSession);
-    return text;
-}
-
-void paintStatusBar(HDC dc, const RECT& rc) {
-    const int h = g_app.statusH;
-    if (h <= 0) return;
-    const int y = rc.bottom - h;
-    const StatusLayout layout = statusGeometry(rc);
-    fillRect(dc, RECT{0, y, rc.right, rc.bottom}, ui::bgPanel);
-    drawHLine(dc, 0, rc.right, y, ui::border);
-    const auto dot = animatedConnectionColor(GetTickCount64());
-    const float feedback = 1.0f - g_uiMotion.feedback.value(GetTickCount64());
-    if (feedback > 0.0f)
-        fillCircle(dc, dp(14), y + h / 2, dp(7), ui::mix(ui::bgPanel, dot, feedback * 0.35));
-    fillCircle(dc, dp(14), y + h / 2, dp(3), dot);
-    drawText(dc, statusConnectionText(), layout.connection, ui::text, g_app.uiFont,
-             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    fillRect(dc, RECT{layout.content.left - dp(8), y + dp(10), layout.content.left - dp(8) + 1,
-                      rc.bottom - dp(10)}, ui::borderSoft);
-
+statusui::State statusBarState() {
     const ULONGLONG now = GetTickCount64();
-    const bool notice = statusNoticeActive(now);
-    const std::wstring content = notice ? g_app.statusText :
-        (now < g_app.terminalInfoUntil ? terminalInfoText() :
-         compactStatsText(dc, layout.content.right - layout.content.left));
-    drawText(dc, content, layout.content, notice && g_app.statusError ? ui::danger : ui::textDim,
-             g_app.uiFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    if (layout.dismiss.right > layout.dismiss.left)
-        dlg::paintButton(dc, layout.dismiss, L"×", false, g_app.hoverStatusAction == 2, false, false, true);
-    if (layout.reconnect.right > layout.reconnect.left)
-        dlg::paintButton(dc, layout.reconnect, g_app.shell->running() ? L"重试文件" : L"重新连接",
-                         false, g_app.hoverStatusAction == 1, false, false, true);
-    if (layout.vault.right > layout.vault.left) {
-        fillRoundRect(dc, layout.vault, dp(5), ui::mix(ui::accent, ui::bgPanel, 0.85));
-        drawText(dc, L"保险库 已解锁", layout.vault, ui::textDim, g_app.uiFont,
-                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-    transfersui::drawChip(dc, g_app.transfers, layout.transfer, g_app.transfers.hoverChip,
-                          transferFonts());
+    statusui::State state;
+    state.fonts = statusui::Fonts{g_app.uiFont, transferFonts()};
+    state.height = g_app.statusH;
+    state.connecting = g_app.connecting;
+    state.shellRunning = g_app.shell->running();
+    state.fsReady = g_app.fsReady;
+    state.fsFailed = g_app.fsFailed;
+    state.fsRecoveryPending = g_app.fsRecoveryPending;
+    state.sessionSelected = selectedSession() != nullptr;
+    state.session = g_app.currentSession;
+    state.fsError = g_app.fsError;
+    state.stats = &g_app.stats;
+    state.noticeActive = statusNoticeActive(now);
+    state.notice = g_app.statusText;
+    state.noticeError = g_app.statusError;
+    state.showTermInfo = now < g_app.terminalInfoUntil;
+    state.termCols = g_app.termData.cols();
+    state.termRows = g_app.termData.rows();
+    state.termScrollback = g_app.termData.scrollbackCount();
+    state.fontSize = g_app.fontSize;
+    state.hoverAction = g_app.hoverStatusAction;
+    state.vaultUnlocked = g_app.vault.unlocked();
+    state.vaultFile = secrets::filePresent();
+    state.dotColor = animatedConnectionColor(now);
+    state.dotGlow = 1.0f - g_uiMotion.feedback.value(now);
+    state.transfers = &g_app.transfers;
+    return state;
 }
 
-void hideStatusHint() {
-    if (g_app.statusHint) ShowWindow(g_app.statusHint, SW_HIDE);
+statusui::Layout statusGeometry(const RECT& client) {
+    return statusui::statusGeometry(statusBarState(), client);
 }
 
-std::wstring statusDetailsText() {
-    std::wstring text = statusConnectionText();
-    if (g_app.fsFailed && !g_app.fsError.empty())
-        text += L"\n文件通道：" + toWide(g_app.fsError).substr(0, 400) + L"\n可在文件面板重试。";
-    if (statusNoticeActive(GetTickCount64())) text += L"\n" + g_app.statusText.substr(0, 400);
-    const RemoteStats& stats = g_app.stats;
-    if (stats.valid) {
-        text += L"\n" + toWide(stats.host) + L" · " + toWide(stats.os) +
-                L" · " + std::to_wstring(stats.cores) + L" 核\n" + statsLine();
-        text += L"\n采样耗时包含远端命令执行，不等同于纯网络 RTT。";
-    }
-    text += L"\n终端 " + terminalInfoText();
-    text += g_app.vault.unlocked() ? L"\n保险库已解锁：密钥仍在内存中" :
-        (secrets::filePresent() ? L"\n保险库已锁定" : L"\n保险库未创建");
-    if (transfersui::failedCount(g_app.transfers)) text += L"\n存在失败传输，点击右侧传输入口查看。";
-    return text;
+transfersui::Hit hitTransfers(HWND hwnd, const POINT& pt) {
+    return statusui::hitTransfers(g_app.transfers, statusBarState(), hwnd, pt);
 }
 
-LRESULT CALLBACK statusHintProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_NCDESTROY && g_app.statusHint == hwnd) g_app.statusHint = nullptr;
-    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
-    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    if (msg == WM_ERASEBKGND) return 1;
-    if (msg == WM_PAINT) {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(hwnd, &ps);
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-        fillRoundRect(dc, rc, dp(8), ui::bgCard, ui::border);
-        InflateRect(&rc, -dp(12), -dp(10));
-        drawText(dc, g_app.statusHintText, rc, ui::text, g_app.uiFont,
-                 DT_LEFT | DT_TOP | DT_WORDBREAK);
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+int transferIdAt(int index) {
+    return statusui::transferIdAt(g_app.transfers, index);
 }
+
+void hideStatusHint() { statusui::hideStatusHint(); }
 
 void showStatusHint(HWND owner, POINT point) {
-    RECT client;
-    GetClientRect(owner, &client);
-    if (point.y < client.bottom - g_app.statusH) return;
-    static bool registered = false;
-    constexpr wchar_t name[] = L"RshellStatusHint";
-    if (!registered) {
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = statusHintProc;
-        wc.hInstance = g_app.inst;
-        wc.lpszClassName = name;
-        registered = RegisterClassW(&wc) != 0;
-        if (!registered) return;
-    }
-    if (!g_app.statusHint)
-        g_app.statusHint = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            name, L"", WS_POPUP, 0, 0, 0, 0, owner, nullptr, g_app.inst, nullptr);
-    if (!g_app.statusHint) return;
-    g_app.statusHintText = statusDetailsText();
-    POINT anchor{point.x, client.bottom - g_app.statusH - dp(6)};
-    ClientToScreen(owner, &anchor);
-    MONITORINFO monitor{sizeof(MONITORINFO)};
-    if (!GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &monitor)) return;
-    const int width = std::min<int>(dp(400), monitor.rcWork.right - monitor.rcWork.left - dp(20));
-    HDC dc = GetDC(owner);
-    const int textHeight = wrappedHeight(dc, g_app.statusHintText, g_app.uiFont, width - dp(24));
-    ReleaseDC(owner, dc);
-    const int height = std::min<int>(textHeight + dp(20), monitor.rcWork.bottom - monitor.rcWork.top - dp(20));
-    const int x = std::clamp<int>(anchor.x, monitor.rcWork.left + dp(10), monitor.rcWork.right - width - dp(10));
-    const int y = std::max<int>(monitor.rcWork.top + dp(10), anchor.y - height);
-    SetWindowPos(g_app.statusHint, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(g_app.statusHint, nullptr, FALSE);
+    statusui::showStatusHint(g_app.inst, owner, point, statusBarState());
 }
 
 void drawMain(HDC mem, const RECT& rc) {
@@ -5232,7 +5043,7 @@ void drawMain(HDC mem, const RECT& rc) {
     }
 
     paintButtons(mem);
-    if (RectVisible(mem, &statusRect)) paintStatusBar(mem, rc);
+    if (RectVisible(mem, &statusRect)) statusui::paintStatusBar(mem, rc, statusBarState());
     if (g_app.transfers.open) {
         transfersui::drawPanel(mem, g_app.transfers, g_app.main, transferFonts());
     }
@@ -6028,11 +5839,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // 以前每次 WM_MOUSEMOVE 都收，手一抖就是「弹出 → 收起 → 再弹出」的闪烁。
             const bool overStatus = pt.y >= clientRc.bottom - g_app.statusH;
             if (!overStatus) hideStatusHint();
-            if (msg == WM_LBUTTONDOWN && handleSessionTabClick(pt)) return 0;
             if (msg == WM_MOUSEMOVE && PtInRect(&g_app.tabsRect, pt)) InvalidateRect(hwnd, &g_app.tabsRect, FALSE);
             RECT client;
             GetClientRect(hwnd, &client);
-            const StatusLayout status = statusGeometry(client);
+            const statusui::Layout status = statusGeometry(client);
             const int statusAction = PtInRect(&status.reconnect, pt) ? 1 :
                                     (PtInRect(&status.dismiss, pt) ? 2 : 0);
             const int button = hitButton(pt);
@@ -6116,10 +5926,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (msg == WM_LBUTTONDOWN && handleSessionTabClick(pt)) return 0;
-            if (msg == WM_MOUSEMOVE && PtInRect(&g_app.tabsRect, pt)) InvalidateRect(hwnd, &g_app.tabsRect, FALSE);
             RECT client;
             GetClientRect(hwnd, &client);
-            const StatusLayout status = statusGeometry(client);
+            const statusui::Layout status = statusGeometry(client);
             if (PtInRect(&status.dismiss, pt)) { setStatus(L""); return 0; }
             if (PtInRect(&status.reconnect, pt)) {
                 if (g_app.shell->running() && g_app.fsFailed) retryFileChannel();
@@ -6242,7 +6051,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const transfersui::Hit downloadHit = hitTransfers(hwnd, pt);
                 RECT client;
                 GetClientRect(hwnd, &client);
-                const StatusLayout status = statusGeometry(client);
+                const statusui::Layout status = statusGeometry(client);
                 if (updateui::chipHit(g_app.update, pt)) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;

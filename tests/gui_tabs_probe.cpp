@@ -1056,11 +1056,11 @@ void networkRegression(int port, const std::string& upload, const std::string& d
         dispatchFs(g_app.connectionId, sftpFailure);
         check(g_app.fsFailed && !g_app.fsReady && g_app.shell->running(),
               "SFTP subsystem failure is separate from the running terminal");
-        check(statusConnectionText().find(L"终端已连 · 文件失败") != std::wstring::npos &&
-              statusDetailsText().find(L"SFTP subsystem unavailable") != std::wstring::npos,
+        check(statusui::connectionText(statusBarState()).find(L"终端已连 · 文件失败") != std::wstring::npos &&
+              statusui::detailsText(statusBarState()).find(L"SFTP subsystem unavailable") != std::wstring::npos,
               "connection status and details expose the file-channel failure");
         RECT mainClient{}; GetClientRect(g_app.main, &mainClient);
-        const StatusLayout failedStatus = statusGeometry(mainClient);
+        const statusui::Layout failedStatus = statusGeometry(mainClient);
         check(!IsRectEmpty(&failedStatus.reconnect), "file-channel retry is available on the status bar");
         const RECT retry = filelistui::retryButton(fileListUiState(), g_app.list);
         check(!IsRectEmpty(&retry), "file-channel failure offers a retry button");
@@ -1071,7 +1071,7 @@ void networkRegression(int port, const std::string& upload, const std::string& d
                   "manual retry restores the file channel");
         check(g_app.shell == shellBeforeRetry && g_app.connectionId == shellConnection && g_app.shell->running(),
               "retrying the file channel preserves the terminal connection");
-        check(statusConnectionText().find(L"终端已连 · 文件已连") != std::wstring::npos,
+        check(statusui::connectionText(statusBarState()).find(L"终端已连 · 文件已连") != std::wstring::npos,
               "connection status shows both channels restored");
         const bool aiWasOpen = g_app.aiOpen;
         if (!aiWasOpen) toggleAiPanel();
@@ -1855,11 +1855,11 @@ void statusHintRegression() {
         SendMessageW(g_app.main, WM_MOUSEHOVER, 0, MAKELPARAM(x, y));
     };
     const auto hintShown = []() {
-        return g_app.statusHint != nullptr && IsWindowVisible(g_app.statusHint) != FALSE;
+        return statusui::hint() != nullptr && IsWindowVisible(statusui::hint()) != FALSE;
     };
 
     hover(client.right / 2, statusY);
-    check(g_app.statusHint != nullptr, "hovering the status bar creates the details popup");
+    check(statusui::hint() != nullptr, "hovering the status bar creates the details popup");
     check(hintShown(), "the details popup is visible after the hover delay");
 
     // 手指轻微移动（还在状态栏里）不能让它一闪而过
@@ -1869,6 +1869,183 @@ void statusHintRegression() {
     // 移出状态栏才收起
     SendMessageW(g_app.main, WM_MOUSEMOVE, 0, MAKELPARAM(client.right / 2, bodyY));
     check(!hintShown(), "leaving the status bar hides the popup");
+}
+
+// 状态栏模块：文案、几何和详情窗都吃 State，跟真实连接无关 —— 构造状态逐块验证
+void statusBarRegression() {
+    statusui::State state;
+    state.height = dp(30);
+    state.fonts.ui = g_app.uiFont;
+    state.termCols = 120;
+    state.termRows = 30;
+    state.termScrollback = 7;
+    state.fontSize = 14;
+
+    // 左侧连接文案：每种连接状态各说各的
+    check(statusui::connectionText(state) == L"终端已断开", "disconnected status reads plainly");
+    state.connecting = true;
+    check(statusui::connectionText(state) == L"终端连接中", "connecting status reads plainly");
+    state.connecting = false;
+    state.shellRunning = true;
+    check(statusui::connectionText(state) == L"终端已连 · 文件连接中",
+          "connected terminal without a file channel says so");
+    state.fsReady = true;
+    check(statusui::connectionText(state).find(L"终端已连 · 文件已连") != std::wstring::npos,
+          "both channels up reads as connected");
+    state.session = "work-host";
+    check(statusui::connectionText(state).find(L" · work-host") != std::wstring::npos,
+          "session name trails the connection text");
+    state.fsReady = false;
+    state.fsRecoveryPending = true;
+    check(statusui::connectionText(state).find(L"文件重试中") != std::wstring::npos,
+          "file retry is called out separately");
+    state.fsRecoveryPending = false;
+    state.fsFailed = true;
+    state.fsError = "subsystem unavailable";
+    check(statusui::connectionText(state).find(L"文件失败") != std::wstring::npos,
+          "file failure is called out");
+
+    // 指标文案：负载 / CPU / 内存 / 磁盘 / 延迟各就各位；无效指标不出文字
+    RemoteStats stats;
+    stats.valid = true;
+    stats.host = "10.0.0.1";
+    stats.os = "Linux";
+    stats.cores = 4;
+    stats.load1 = 0.5;
+    stats.load5 = 1.5;
+    stats.load15 = 2.5;
+    stats.cpuPercent = 12.5;
+    stats.memTotalKb = 2 * 1048576;
+    stats.memAvailKb = 1048576;
+    stats.diskTotalKb = 4194304;
+    stats.diskUsedKb = 1048576;
+    stats.latencyMs = 7;
+    state.stats = &stats;
+    const std::wstring line = statusui::statsLine(stats);
+    check(line.find(L"负载 0.50") != std::wstring::npos && line.find(L"CPU 13%") != std::wstring::npos &&
+              line.find(L"内存 1.0G/2.0G") != std::wstring::npos &&
+              line.find(L"磁盘 25%") != std::wstring::npos && line.find(L"7 ms") != std::wstring::npos,
+          "stats line carries every sampled part");
+    stats.valid = false;
+    check(statusui::statsLine(stats).empty(), "invalid stats produce no text");
+    stats.valid = true;
+
+    // 紧凑指标：宽度不够时先丢磁盘、再从尾部丢
+    RECT client{};
+    GetClientRect(g_app.main, &client);
+    HDC dc = GetDC(g_app.main);
+    const std::wstring wide = statusui::compactStatsText(dc, state, client.right);
+    const std::wstring narrow = statusui::compactStatsText(dc, state, dp(24));
+    ReleaseDC(g_app.main, dc);
+    check(wide.find(L"磁盘 25%") != std::wstring::npos && wide.find(L"采样 7ms") != std::wstring::npos,
+          "wide status bar keeps every compact part");
+    check(narrow.size() < wide.size() && narrow.find(L"磁盘") == std::wstring::npos,
+          "narrow status bar drops the least useful parts first");
+
+    // 详情全文：文件通道错误、提示、采样说明与保险库三档
+    state.noticeActive = true;
+    state.notice = L"已保存口令";
+    const std::wstring details = statusui::detailsText(state);
+    check(details.find(L"文件通道：subsystem unavailable") != std::wstring::npos &&
+              details.find(L"已保存口令") != std::wstring::npos &&
+              details.find(L"10.0.0.1 · Linux · 4 核") != std::wstring::npos &&
+              details.find(L"不等同于纯网络 RTT") != std::wstring::npos,
+          "details carry the file-channel error, notice and sampling note");
+    state.vaultFile = true;
+    check(statusui::detailsText(state).find(L"保险库已锁定") != std::wstring::npos,
+          "locked vault is reported as locked");
+    state.vaultFile = false;
+    check(statusui::detailsText(state).find(L"保险库未创建") != std::wstring::npos,
+          "missing vault file is reported as absent");
+    state.vaultUnlocked = true;
+    check(statusui::detailsText(state).find(L"保险库已解锁：密钥仍在内存中") != std::wstring::npos,
+          "unlocked vault says the key stays in memory");
+    state.vaultUnlocked = false;
+    transfersui::Panel panel;
+    transfersui::Task failedTask;
+    failedTask.id = 7;
+    failedTask.state = transfersui::State::Failed;
+    panel.tasks.push_back(failedTask);
+    state.transfers = &panel;
+    check(statusui::detailsText(state).find(L"存在失败传输") != std::wstring::npos,
+          "failed transfers are mentioned in the details");
+
+    // 几何：块从左到右排好、互不重叠；重连按钮按状态出现消失
+    state.transfers = nullptr;
+    state.sessionSelected = true;
+    state.shellRunning = false;
+    state.fsFailed = false;
+    const RECT roomy{0, 0, dp(900), dp(500)};
+    const statusui::Layout plain = statusui::statusGeometry(state, roomy);
+    check(!IsRectEmpty(&plain.reconnect) && IsRectEmpty(&plain.vault),
+          "disconnected with a session selected offers reconnect and no vault block");
+    state.vaultUnlocked = true;
+    const statusui::Layout unlocked = statusui::statusGeometry(state, roomy);
+    check(!IsRectEmpty(&unlocked.vault) && unlocked.vault.right <= unlocked.transfer.left &&
+              unlocked.reconnect.right <= unlocked.vault.left,
+          "vault block sits between the transfer chip and the reconnect button");
+    state.vaultUnlocked = false;
+    state.connecting = true;
+    const statusui::Layout connectingLayout = statusui::statusGeometry(state, roomy);
+    check(IsRectEmpty(&connectingLayout.reconnect),
+          "connecting suppresses the reconnect button");
+    state.connecting = false;
+    state.shellRunning = true;
+    state.fsFailed = true;
+    const statusui::Layout fileFailedLayout = statusui::statusGeometry(state, roomy);
+    check(!IsRectEmpty(&fileFailedLayout.reconnect),
+          "failed file channel offers retry on the status bar");
+    state.fsRecoveryPending = true;
+    const statusui::Layout retryingLayout = statusui::statusGeometry(state, roomy);
+    check(IsRectEmpty(&retryingLayout.reconnect),
+          "automatic retry in flight suppresses the retry button");
+    state.fsRecoveryPending = false;
+
+    // 错误提示才有收起按钮；中间内容列永远不越过传输胶囊
+    state.shellRunning = false;
+    state.fsFailed = false;
+    state.sessionSelected = false;
+    state.noticeError = true;
+    state.notice = L"保存失败";
+    const RECT narrowRoom{0, 0, dp(760), dp(460)};
+    const statusui::Layout squeezed = statusui::statusGeometry(state, narrowRoom);
+    check(!IsRectEmpty(&squeezed.dismiss) && squeezed.content.right <= squeezed.transfer.left &&
+              squeezed.connection.right <= squeezed.content.left,
+          "error notice gets a dismiss button and columns never cross");
+    state.noticeError = false;
+    const statusui::Layout quietLayout = statusui::statusGeometry(state, narrowRoom);
+    check(IsRectEmpty(&quietLayout.dismiss),
+          "non-error notice gets no dismiss button");
+
+    // 列表下标 -> 任务号：越界一律返回 0
+    transfersui::Panel tasks;
+    transfersui::Task numbered;
+    numbered.id = 42;
+    tasks.tasks.push_back(numbered);
+    check(statusui::transferIdAt(tasks, 0) == 42 && statusui::transferIdAt(tasks, -1) == 0 &&
+              statusui::transferIdAt(tasks, 5) == 0 &&
+              statusui::transferIdAt(transfersui::Panel{}, 0) == 0,
+          "transfer ids resolve in range and nowhere out of it");
+
+    // 胶囊命中区跟着几何走；详情窗只在点位于状态栏里时出现
+    RECT real{};
+    GetClientRect(g_app.main, &real);
+    const statusui::Layout live = statusui::statusGeometry(state, real);
+    const POINT chipCenter{(live.transfer.left + live.transfer.right) / 2,
+                           (live.transfer.top + live.transfer.bottom) / 2};
+    check(statusui::hitTransfers(tasks, state, g_app.main, chipCenter).chip,
+          "the chip hit area follows the status geometry");
+    check(!statusui::hitTransfers(tasks, state, g_app.main, POINT{dp(4), dp(4)}).chip,
+          "a point far from the chip is not a chip hit");
+    statusui::hideStatusHint();
+    statusui::showStatusHint(g_app.inst, g_app.main,
+                             POINT{real.right / 2, real.bottom - dp(2)}, statusBarState());
+    check(IsWindowVisible(statusui::hint()) != FALSE, "hint above the status bar is shown");
+    statusui::hideStatusHint();
+    check(IsWindowVisible(statusui::hint()) == FALSE, "hideStatusHint collapses it again");
+    statusui::showStatusHint(g_app.inst, g_app.main, POINT{real.right / 2, real.top + dp(2)},
+                             statusBarState());
+    check(IsWindowVisible(statusui::hint()) == FALSE, "a point outside the status bar shows nothing");
 }
 
 // 断线自动重连：排程 / 取消 / 凭据保留
@@ -2855,7 +3032,7 @@ void updateToggleRegression() {
         HDC mem = CreateCompatibleDC(screen);
         HBITMAP bmp = CreateCompatibleBitmap(screen, client.right, h);
         HGDIOBJ old = SelectObject(mem, bmp);
-        paintStatusBar(mem, RECT{0, 0, client.right, h});
+        statusui::paintStatusBar(mem, RECT{0, 0, client.right, h}, statusBarState());
         const RECT content = statusGeometry(RECT{0, 0, client.right, h}).content;
         int bright = 0;
         for (int y = content.top; y < content.bottom; y += 2) {
@@ -4138,6 +4315,7 @@ int main(int argc, char** argv) {
         aiSessionHistoryRegression();
         aiUnlockCancelRegression();
         statusHintRegression();
+        statusBarRegression();
         autoReconnectRegression();
         fsLoadingRegression();
         fileListGeometryRegression();

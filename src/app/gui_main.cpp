@@ -68,6 +68,8 @@
 #include "ui_mcp_approval.h"
 #include "ui_mcp_settings.h"
 #include "ui_terminal_paint.h"
+#include "ui_text.h"        // formatPercent：状态栏和传输面板共用的百分比文案
+#include "ui_transfers.h"   // 传输面板：任务表、几何、命中、绘制
 #include "ui_post.h"
 #include "ui_prompt.h"
 #include "ui_secrets.h"
@@ -185,26 +187,6 @@ ID_BTN_FS_TOGGLE,   // 文件面板：折叠 / 展开
 struct SessionState {
     UINT_PTR tabId = 0;
     bool unread = false;
-    enum class DownloadState { Active, Done, Failed, Cancelled };
-    struct DownloadTask {
-        int id = 0;
-        std::string remote;  // 远端路径：进度事件靠它对应到任务
-        std::wstring name;   // 文件名
-        std::uint64_t done = 0;
-        std::uint64_t total = 0;
-        DownloadState state = DownloadState::Active;
-        bool drag = false;   // 拖到资源管理器：具体落到哪个目录由系统决定
-        bool upload = false;  // true = 上传（本地 -> 远端），false = 下载
-        std::string localPath;
-        std::string sessionKey;
-        bool directory = false;
-        bool waiting = false;
-        std::string currentFile;
-        std::string error;
-        std::uint64_t filesDone = 0;
-        std::uint64_t filesSkipped = 0;
-        std::shared_ptr<std::atomic<bool>> cancel;  // 取消开关，传输线程轮询
-    };
     Terminal termData;
     std::shared_ptr<SshShell> shell = std::make_shared<SshShell>();
     std::shared_ptr<ShellOutputBuffer> shellOutput = std::make_shared<ShellOutputBuffer>();
@@ -258,10 +240,9 @@ struct SessionState {
     int fsHover = -1;
     int fsScroll = 0;
     int fsPendingUploads = 0;    // 排队中的上传数：全部完成时只刷新一次目录
-    std::vector<DownloadTask> downloads;
-    int downloadScroll = 0;
-    int downloadSeq = 0;
-    bool downloadsOpen = false;    // 下载列表是否展开
+    // 传输面板（状态栏胶囊 + 逐项列表）：任务表、展开收起、滚动和悬停都在里面
+    // （ui_transfers.h）。跟着标签页一起切换，所以每个标签有自己的传输列表。
+    transfersui::Panel transfers;
     RemoteStats stats;
     bool hasSelection = false;
     bool selecting = false;
@@ -443,12 +424,6 @@ struct App : SessionState {
     RECT fsPathRect{};
     bool hoverPathRect = false;
 
-    // 传输列表的公共交互状态
-    int hoverDownloadCancel = -1;  // 悬停的「取消」按钮对应的任务下标
-    bool hoverDownloadChip = false;
-    int panelTop = 0;              // 展开时面板顶边（内容区给它让位）
-
-
 };
 
 App g_app;
@@ -625,14 +600,11 @@ void fsEditSelected(bool systemDefault);
 void chooseEditor();
 void pollEditedFiles();
 void dropEditedFiles(UINT_PTR connectionId);
-// 传输任务（状态栏列表）：新增、取消、清理已完成、展开高度
+// 传输任务：任务表、几何、命中和绘制都在 ui_transfers.{h,cpp}，这里只留「登记一个任务」
+// 的入口和高度变化后的重排
 void addDownloadTask(const std::string& remote, const std::wstring& name, std::uint64_t total,
                      bool drag, std::shared_ptr<std::atomic<bool>> cancel,
                      bool upload = false, const std::string& localPath = {}, bool directory = false);
-void cancelDownloadTask(int id);
-bool scrollDownloadPanel(POINT screen, int delta);
-void clearFinishedDownloads();
-int downloadsPanelHeight();
 void syncDownloadLayout();
 
 // ---------------------------------------------------------------- 口令存放位置
@@ -1652,7 +1624,7 @@ LRESULT CALLBACK terminalProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (scrollDownloadPanel(pt, delta)) return 0;
+            if (transfersui::scrollPanel(g_app.transfers, g_app.main, pt, delta)) return 0;
             ScreenToClient(hwnd, &pt);
             if (mouseReportingActive()) {
                 sendMouse(delta > 0 ? 64 : 65, true, pt.x, pt.y);
@@ -3803,57 +3775,21 @@ void retryFileChannel() {
     if (g_app.list) InvalidateRect(g_app.list, nullptr, FALSE);
 }
 
-// ---------------------------------------------------------------- 下载任务
+// ---------------------------------------------------------------- 传输任务
 //
-// 所有下载（右键「下载到本地」和拖到资源管理器）都登记在这里：
-//   状态栏右侧的胶囊显示总进度，点开是逐项列表，每一项都能单独取消。
-// 下载任务只保存「远端路径 -> 进度」，真正的字节搬运在文件线程 / 资源管理器里。
+// 所有上传 / 下载（右键「下载到本地」、拖到资源管理器、上传队列、续传）都登记在
+// g_app.transfers 里：状态栏右侧的胶囊显示总进度，点开是逐项列表，每一项都能单独取消。
+// 任务表本身、胶囊和列表的几何 / 命中 / 绘制都在 ui_transfers.{h,cpp}。
+// 这一节只留下那一层够不到的东西：会话标识、重排窗口、以及「传完之后要做什么」
+//（重传前要再问一次覆盖确认、要回到原来那个会话、要走文件线程）。
 
-constexpr int kMaxVisibleDownloads = 5;  // 列表最多显示几项，其余折成一行说明
-
-bool downloadActive(const App::DownloadTask& task) {
-    return task.state == App::DownloadState::Active;
-}
-
-std::size_t activeDownloadCount() {
-    std::size_t count = 0;
-    for (const auto& task : g_app.downloads) {
-        if (downloadActive(task)) ++count;
-    }
-    return count;
-}
-
-bool hasFinishedDownloads() {
-    return activeDownloadCount() < g_app.downloads.size();
-}
-
-App::DownloadTask* findDownloadTask(const std::string& remote, bool upload, bool activeOnly = true,
-                                    const std::shared_ptr<std::atomic<bool>>& cancel = {}) {
-    // 从后往前找：同名文件重复传输时，进度事件应该落在最新那一项上；
-    // 上传和下载可能同时指向同一个远端路径，方向也必须对得上。
-    for (auto it = g_app.downloads.rbegin(); it != g_app.downloads.rend(); ++it) {
-        if (it->remote != remote || it->upload != upload) continue;
-        if (cancel && it->cancel != cancel) continue;
-        if (activeOnly && !downloadActive(*it)) continue;
-        return &*it;
-    }
-    return nullptr;
-}
-
-int downloadVisibleRows() {
-    return std::min<int>(static_cast<int>(g_app.downloads.size()), kMaxVisibleDownloads);
-}
-
-// 展开状态下状态栏上方的面板高度（0 表示不需要面板）
-int downloadsPanelHeight() {
-    if (!g_app.downloadsOpen) return 0;
-    if (g_app.downloads.empty()) return dp(76);
-    const int headerH = dp(30);
-    const int rowH = dp(34);
-    const int moreH = static_cast<int>(g_app.downloads.size()) > kMaxVisibleDownloads
-                          ? dp(20)
-                          : 0;
-    return headerH + downloadVisibleRows() * rowH + moreH + dp(8);
+// 传输任务用它认「这是哪个会话发起的」：重传前要先回到原来那个会话，
+// 否则会把文件下到另一台机器上。
+std::string currentSessionKey() {
+    const Session* session = g_app.store.find(g_app.currentSession);
+    return session ? session->name + "\n" + session->host + "\n" +
+                        std::to_string(session->port) + "\n" + session->user
+                   : std::string();
 }
 
 // 展开/收起、任务增减之后调用：重排窗口并重画
@@ -3863,61 +3799,47 @@ void syncDownloadLayout() {
     InvalidateRect(g_app.main, nullptr, FALSE);
 }
 
+transfersui::Fonts transferFonts() {
+    return transfersui::Fonts{g_app.uiFont, g_app.uiFontBold, g_app.tinyFont};
+}
+
+transfersui::Host transfersHost() {
+    transfersui::Host host;
+    host.statusHeight = []() { return g_app.statusH; };
+    host.sessionKey = currentSessionKey;
+    host.relayout = []() { syncDownloadLayout(); };
+    host.repaint = []() { if (g_app.main) InvalidateRect(g_app.main, nullptr, FALSE); };
+    host.status = [](const std::wstring& text, bool error) { setStatus(text, error); };
+    return host;
+}
+
 void addDownloadTask(const std::string& remote, const std::wstring& name, std::uint64_t total,
                      bool drag, std::shared_ptr<std::atomic<bool>> cancel, bool upload,
                      const std::string& localPath, bool directory) {
-    App::DownloadTask task;
-    task.id = ++g_app.downloadSeq;
-    task.remote = remote;
-    task.name = name;
-    task.total = total;
-    task.drag = drag;
-    task.upload = upload;
-    task.localPath = localPath;
-    task.directory = directory;
-    task.waiting = !localPath.empty();
-    if (const Session* session = g_app.store.find(g_app.currentSession))
-        task.sessionKey = session->name + "\n" + session->host + "\n" +
-                          std::to_string(session->port) + "\n" + session->user;
-    task.cancel = std::move(cancel);
-    g_app.downloads.push_back(std::move(task));
-    // 有新任务就把列表展开，让用户马上看到进度和取消按钮
-    g_app.downloadsOpen = true;
-    syncDownloadLayout();
-}
-
-void cancelDownloadTask(int id) {
-    for (auto& task : g_app.downloads) {
-        if (task.id != id || !downloadActive(task)) continue;
-        if (task.cancel) task.cancel->store(true);
-        setStatus((task.upload ? L"正在取消上传 " : L"正在取消下载 ") + task.name + L" …");
-        InvalidateRect(g_app.main, nullptr, FALSE);
-        return;
-    }
+    transfersui::add(g_app.transfers, remote, name, total, drag, std::move(cancel), upload,
+                     localPath, directory);
 }
 
 void showTransferDetails(int id) {
-    auto it = std::find_if(g_app.downloads.begin(), g_app.downloads.end(),
-                           [id](const App::DownloadTask& task) { return task.id == id; });
-    if (it == g_app.downloads.end()) return;
-    const App::DownloadTask task = *it;
+    const transfersui::Task* found = transfersui::findById(g_app.transfers, id);
+    if (!found) return;
+    // 拷一份：下面重新登记任务时会让任务表扩容，指针会失效
+    const transfersui::Task task = *found;
     MessageSpec spec;
-    spec.kind = task.state == App::DownloadState::Failed ? 1 : 0;
+    spec.kind = task.state == transfersui::State::Failed ? 1 : 0;
     spec.title = L"传输详情";
     spec.text = (task.upload ? L"上传：" : L"下载：") + task.name + L"\n远端：" + toWide(task.remote);
     if (!task.sessionKey.empty()) spec.text += L"\n会话：" + toWide(task.sessionKey.substr(0, task.sessionKey.find('\n')));
     if (!task.localPath.empty()) spec.text += L"\n本地：" + toWide(task.localPath);
     if (!task.error.empty()) spec.text += L"\n\n" + toWide(task.error);
     const bool retryable = !task.localPath.empty() && !task.sessionKey.empty() && !task.drag &&
-        (task.state == App::DownloadState::Failed || task.state == App::DownloadState::Cancelled);
+        (task.state == transfersui::State::Failed || task.state == transfersui::State::Cancelled);
     if (!retryable) { spec.buttons = {L"关闭"}; showMessage(spec); return; }
     spec.buttons = {L"重新传输", L"续传", L"关闭"};
     spec.defaultIndex = 2;
     const int choice = showMessage(spec);
     if (choice != 0 && choice != 1) return;
-    const Session* session = g_app.store.find(g_app.currentSession);
-    const std::string key = session ? session->name + "\n" + session->host + "\n" +
-        std::to_string(session->port) + "\n" + session->user : std::string();
+    const std::string key = currentSessionKey();
     if (!g_app.fsReady || !g_app.fs->sftpReady() || key != task.sessionKey) {
         messageWarn(L"无法继续传输", L"请先重新连接原来的会话，再重试此任务。");
         return;
@@ -3940,25 +3862,14 @@ void showTransferDetails(int id) {
     setStatus(resume ? L"正在续传…" : L"正在重新传输…");
 }
 
-void clearFinishedDownloads() {
-    g_app.downloads.erase(
-        std::remove_if(g_app.downloads.begin(), g_app.downloads.end(),
-                       [](const App::DownloadTask& task) { return !downloadActive(task); }),
-        g_app.downloads.end());
-    if (g_app.downloads.empty()) g_app.downloadsOpen = false;
-    g_app.downloadScroll = std::clamp(g_app.downloadScroll, 0,
-        std::max(0, static_cast<int>(g_app.downloads.size()) - kMaxVisibleDownloads));
-    syncDownloadLayout();
-}
-
 void stopRemoteFs() {
-    for (auto& task : g_app.downloads)
-        if (downloadActive(task) && task.cancel) task.cancel->store(true);
+    for (auto& task : g_app.transfers.tasks)
+        if (transfersui::active(task) && task.cancel) task.cancel->store(true);
     if (g_app.fsConnectionId) retireRemoteFs(g_app);
-    // 连接没了，还在跑的下载不可能继续：全部标成失败，避免列表里挂着永远不会动的项
-    for (auto& task : g_app.downloads) {
-        if (!downloadActive(task)) continue;
-        task.state = App::DownloadState::Failed;
+    // 连接没了，还在跑的传输不可能继续：全部标成失败，避免列表里挂着永远不会动的项
+    for (auto& task : g_app.transfers.tasks) {
+        if (!transfersui::active(task)) continue;
+        task.state = transfersui::State::Failed;
         task.error = "连接中断，传输未完成";
     }
     g_app.fsReady = false;
@@ -3988,7 +3899,8 @@ void handleFsEvent(const FsEvent& event) {
     if (event.kind == FsEventKind::Started) {
         if (!fsAcceptsOperations() && !event.localPath.empty() && event.queued) return;
         if (event.cancel) {
-            if (App::DownloadTask* existing = findDownloadTask(event.path, event.upload, true, event.cancel)) {
+            if (transfersui::Task* existing =
+                    transfersui::find(g_app.transfers, event.path, event.upload, true, event.cancel)) {
                 existing->waiting = event.queued;
                 if (event.total > 0) existing->total = event.total;
                 if (g_app.main) InvalidateRect(g_app.main, nullptr, FALSE);
@@ -4002,11 +3914,12 @@ void handleFsEvent(const FsEvent& event) {
                         event.cancel, event.upload,
                         findEditedFile(g_app.connectionId, event.path) ? std::string() : event.localPath,
                         event.directory);
-        if (!g_app.downloads.empty()) g_app.downloads.back().waiting = event.queued;
+        if (!g_app.transfers.tasks.empty()) g_app.transfers.tasks.back().waiting = event.queued;
         return;
     }
     if (event.kind == FsEventKind::Progress) {
-        if (App::DownloadTask* task = findDownloadTask(event.path, event.upload, true, event.cancel)) {
+        if (transfersui::Task* task =
+                transfersui::find(g_app.transfers, event.path, event.upload, true, event.cancel)) {
             task->done = event.bytes;
             if (event.total > 0) task->total = event.total;
             if (event.directory) {
@@ -4022,8 +3935,9 @@ void handleFsEvent(const FsEvent& event) {
         if (event.upload && g_app.fsPendingUploads > 0) --g_app.fsPendingUploads;
         if (event.upload) finishEditUpload(event.path, false, event.outcomeUnknown);
         else finishEditDownload(event.path, false);
-        if (App::DownloadTask* task = findDownloadTask(event.path, event.upload, true, event.cancel)) {
-            task->state = App::DownloadState::Cancelled;
+        if (transfersui::Task* task =
+                transfersui::find(g_app.transfers, event.path, event.upload, true, event.cancel)) {
+            task->state = transfersui::State::Cancelled;
             setStatus((task->upload ? L"已取消上传 " : L"已取消下载 ") + task->name);
             syncDownloadLayout();
         }
@@ -4068,10 +3982,10 @@ void handleFsEvent(const FsEvent& event) {
             g_app.fsError = event.message;
             g_app.fsRecoveryPending = false;
             g_app.fsPendingUploads = 0;
-            for (auto& task : g_app.downloads) {
-                if (!downloadActive(task)) continue;
-                task.state = task.cancel && task.cancel->load() ? App::DownloadState::Cancelled
-                                                               : App::DownloadState::Failed;
+            for (auto& task : g_app.transfers.tasks) {
+                if (!transfersui::active(task)) continue;
+                task.state = task.cancel && task.cancel->load() ? transfersui::State::Cancelled
+                                                                : transfersui::State::Failed;
                 task.error = event.message;
                 if (task.upload) finishEditUpload(task.remote, false);
                 else finishEditDownload(task.remote, false);
@@ -4104,9 +4018,10 @@ void handleFsEvent(const FsEvent& event) {
             // 编辑流程先收尾：成功回传要把本地状态记成新基线，下载成功才启动编辑器
             const bool edited = event.upload ? finishEditUpload(event.path, true)
                                              : finishEditDownload(event.path, true);
-            App::DownloadTask* task = findDownloadTask(event.path, event.upload, true, event.cancel);
+            transfersui::Task* task =
+                transfersui::find(g_app.transfers, event.path, event.upload, true, event.cancel);
             if (task) {
-                task->state = App::DownloadState::Done;
+                task->state = transfersui::State::Done;
                 if (task->total > 0) task->done = task->total;
                 // 拖动下载不知道最终落盘路径（由资源管理器决定），文案要区分开
                 if (!edited) {
@@ -4130,8 +4045,9 @@ void handleFsEvent(const FsEvent& event) {
                 editFailed && event.upload ? (event.outcomeUnknown ? L"；本地修改已保留，已停止自动回传"
                                                                   : L"；本地修改已保留，15 秒后自动重试")
                                            : L"";
-            if (App::DownloadTask* task = findDownloadTask(event.path, event.upload, true, event.cancel)) {
-                task->state = App::DownloadState::Failed;
+            if (transfersui::Task* task =
+                    transfersui::find(g_app.transfers, event.path, event.upload, true, event.cancel)) {
+                task->state = transfersui::State::Failed;
                 task->error = event.message;
                 setStatus(toWide(event.message) + retryHint, true);
                 syncDownloadLayout();
@@ -4307,9 +4223,8 @@ void layoutMain(HWND hwnd) {
     g_app.titleH = titleH;
     g_app.statusH = statusH;
 
-    // 展开的下载列表贴在状态栏上方：内容区要给它让位，否则会被终端/文件列表挡住
-    const int panelH = downloadsPanelHeight();
-    g_app.panelTop = rc.bottom - statusH - panelH;
+    // 展开的传输列表贴在状态栏上方：内容区要给它让位，否则会被终端/文件列表挡住
+    const int panelH = transfersui::panelHeight(g_app.transfers);
 
     g_app.tabsRect = RECT{pad, titleH, rc.right - pad, titleH + dp(36)};
     ensureActiveTabVisible(rc.right);
@@ -4563,7 +4478,8 @@ LRESULT CALLBACK fileListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MOUSEWHEEL: {
             POINT screen{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (scrollDownloadPanel(screen, GET_WHEEL_DELTA_WPARAM(wp))) return 0;
+            if (transfersui::scrollPanel(g_app.transfers, g_app.main, screen,
+                                         GET_WHEEL_DELTA_WPARAM(wp))) return 0;
             const int notches = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
             if (notches != 0) {
                 g_app.fsScroll = std::clamp(g_app.fsScroll - notches * (fileItemH() * 2), 0,
@@ -5155,12 +5071,6 @@ std::wstring formatLoad(double value) {
     return buf;
 }
 
-std::wstring formatPercent(double value) {
-    wchar_t buf[32];
-    swprintf_s(buf, L"%d%%", static_cast<int>(value + 0.5));
-    return buf;
-}
-
 std::wstring formatGigabytes(std::uint64_t kb) {
     wchar_t buf[32];
     swprintf_s(buf, L"%.1fG", kb / 1048576.0);
@@ -5185,57 +5095,6 @@ std::wstring statsLine() {
     }
     if (s.latencyMs >= 0) out += L"   ·   " + std::to_wstring(s.latencyMs) + L" ms";
     return out;
-}
-
-std::size_t failedDownloadCount() {
-    return static_cast<std::size_t>(std::count_if(g_app.downloads.begin(), g_app.downloads.end(),
-        [](const App::DownloadTask& task) { return task.state == App::DownloadState::Failed; }));
-}
-
-// 右侧常驻传输入口：空闲、进行中、失败都使用同一位置。
-std::wstring downloadChipText() {
-    std::size_t active = 0;
-    std::uint64_t done = 0;
-    std::uint64_t total = 0;
-    bool anyUp = false;
-    bool anyDown = false;
-    for (const auto& task : g_app.downloads) {
-        if (!downloadActive(task)) continue;
-        ++active;
-        done += task.done;
-        total += task.total;
-        if (task.upload) {
-            anyUp = true;
-        } else {
-            anyDown = true;
-        }
-    }
-    std::wstring text;
-    const std::size_t failed = failedDownloadCount();
-    if (active > 0) {
-        // 方向一眼可见：只有上传/只有下载用单箭头，两者混合用 ⇅
-        text = (anyUp && anyDown) ? L"⇅ " : (anyUp ? L"↑ " : L"↓ ");
-        text += std::to_wstring(active) + L" 项";
-        if (failed > 0) {
-            text += L" · ! " + std::to_wstring(failed);
-        } else if (total > 0) {
-            text += L" · " + formatPercent(static_cast<double>(done) * 100.0 /
-                                           static_cast<double>(total));
-        } else {
-            text += L" · 传输中";
-        }
-    } else if (failed > 0) {
-        text = L"⇅ " + std::to_wstring(failed) + L" 项失败";
-    } else if (g_app.downloads.empty()) {
-        text = L"⇅ 传输 · 空闲";
-    } else if (std::any_of(g_app.downloads.begin(), g_app.downloads.end(),
-                         [](const App::DownloadTask& task) { return task.state == App::DownloadState::Cancelled; })) {
-        text = L"⇅ 无进行中任务";
-    } else {
-        text = L"⇅ 已完成";
-    }
-    text += g_app.downloadsOpen ? L"  ▲" : L"  ▼";
-    return text;
 }
 
 // 终端参数只用于悬停说明和调整后的短暂提示。
@@ -5298,277 +5157,27 @@ std::wstring compactStatsText(HDC dc, int width) {
     }
 }
 
-RECT statusDownloadChip(HWND hwnd) {
-    RECT client{};
-    if (!hwnd || g_app.statusH <= 0) return client;
-    GetClientRect(hwnd, &client);
-    return statusGeometry(client).transfer;
+// 状态栏右侧那颗传输入口胶囊和保险库、重连按钮挤在一行，位置由 statusGeometry 一起算，
+// 所以它的命中也留在这儿判；面板里的按钮（✕ / 清除已结束 / 取消 / 详情）交给传输层。
+transfersui::Hit hitTransfers(HWND hwnd, const POINT& pt) {
+    transfersui::Hit hit;
+    if (!hwnd) return hit;
+    if (g_app.statusH > 0) {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const RECT chip = statusGeometry(client).transfer;
+        if (chip.right > chip.left && PtInRect(&chip, pt)) {
+            hit.chip = true;
+            return hit;
+        }
+    }
+    return transfersui::hit(g_app.transfers, hwnd, pt);
 }
 
-// 展开的下载列表：贴状态栏上沿整宽停靠，几何在绘制和命中测试之间共用
-struct DownloadRowLayout {
-    RECT row{};
-    RECT cancel{};
-    bool cancelEnabled = false;
-    bool detailsEnabled = false;
-    int taskIndex = -1;
-};
-
-struct DownloadsPanelLayout {
-    bool visible = false;
-    RECT band{};
-    RECT clearButton{};
-    RECT closeButton{};
-    std::vector<DownloadRowLayout> rows{};
-};
-
-DownloadsPanelLayout downloadsPanelGeometry(HWND hwnd) {
-    DownloadsPanelLayout layout;
-    if (!hwnd || !g_app.downloadsOpen) return layout;
-    const int panelH = downloadsPanelHeight();
-    if (panelH <= 0) return layout;
-
-    RECT client{};
-    GetClientRect(hwnd, &client);
-    const int bottom = client.bottom - g_app.statusH;
-    layout.visible = true;
-    layout.band = RECT{dp(10), bottom - panelH, client.right - dp(10), bottom};
-
-    const int headerH = dp(30);
-    const int rowH = dp(34);
-    const int btnH = dp(20);
-    const int closeSize = dp(18);
-    layout.closeButton = RECT{layout.band.right - dp(10) - closeSize,
-                              layout.band.top + (headerH - closeSize) / 2,
-                              layout.band.right - dp(10),
-                              layout.band.top + (headerH - closeSize) / 2 + closeSize};
-    if (hasFinishedDownloads()) {
-        const int clearW = dp(78);
-        layout.clearButton = RECT{layout.closeButton.left - dp(8) - clearW,
-                                  layout.band.top + (headerH - btnH) / 2,
-                                  layout.closeButton.left - dp(8),
-                                  layout.band.top + (headerH - btnH) / 2 + btnH};
-    }
-
-    const int rows = downloadVisibleRows();
-    for (int i = 0; i < rows; ++i) {
-        DownloadRowLayout row;
-        const int top = layout.band.top + headerH + i * rowH;
-        row.row = RECT{layout.band.left + dp(6), top, layout.band.right - dp(6), top + rowH};
-        const int index = g_app.downloadScroll + i;
-        row.taskIndex = index;
-        const auto& task = g_app.downloads[static_cast<std::size_t>(index)];
-        if (downloadActive(task) || task.state == App::DownloadState::Failed ||
-            (task.state == App::DownloadState::Cancelled && !task.localPath.empty())) {
-            row.cancelEnabled = true;
-            row.detailsEnabled = !downloadActive(task);
-            row.cancel = RECT{row.row.right - dp(8) - dp(52), top + (rowH - dp(20)) / 2,
-                              row.row.right - dp(8), top + (rowH - dp(20)) / 2 + dp(20)};
-        }
-        layout.rows.push_back(row);
-    }
-    return layout;
-}
-
-// 下载胶囊 / 列表里可点区域（绘制与命中测试共用同一份几何）
-struct DownloadHit {
-    bool chip = false;
-    bool close = false;
-    bool clear = false;
-    bool inPanel = false;
-    int cancelIndex = -1;  // 点在某行的「取消」上
-    int detailsIndex = -1;
-};
-
-DownloadHit hitDownloadUi(HWND hwnd, const POINT& pt) {
-    DownloadHit hit;
-    const RECT chip = statusDownloadChip(hwnd);
-    if (chip.right > chip.left && PtInRect(&chip, pt)) {
-        hit.chip = true;
-        return hit;
-    }
-    const DownloadsPanelLayout layout = downloadsPanelGeometry(hwnd);
-    if (!layout.visible) return hit;
-    if (PtInRect(&layout.band, pt)) hit.inPanel = true;
-    if (PtInRect(&layout.closeButton, pt)) {
-        hit.close = true;
-        return hit;
-    }
-    if (layout.clearButton.right > layout.clearButton.left &&
-        PtInRect(&layout.clearButton, pt)) {
-        hit.clear = true;
-        return hit;
-    }
-    for (std::size_t i = 0; i < layout.rows.size(); ++i) {
-        if (layout.rows[i].cancelEnabled && PtInRect(&layout.rows[i].cancel, pt)) {
-            if (layout.rows[i].detailsEnabled) hit.detailsIndex = layout.rows[i].taskIndex;
-            else hit.cancelIndex = layout.rows[i].taskIndex;
-            break;
-        }
-    }
-    return hit;
-}
-
-bool scrollDownloadPanel(POINT screen, int delta) {
-    if (!g_app.main || !g_app.downloadsOpen) return false;
-    ScreenToClient(g_app.main, &screen);
-    const DownloadsPanelLayout layout = downloadsPanelGeometry(g_app.main);
-    if (!layout.visible || !PtInRect(&layout.band, screen)) return false;
-    const int maxScroll = std::max(0, static_cast<int>(g_app.downloads.size()) - kMaxVisibleDownloads);
-    const int notches = delta / WHEEL_DELTA;
-    if (notches) g_app.downloadScroll = std::clamp(g_app.downloadScroll - notches * 2, 0, maxScroll);
-    InvalidateRect(g_app.main, nullptr, FALSE);
-    return true;
-}
-
-void paintDownloadsPanel(HDC dc, HWND hwnd) {
-    const DownloadsPanelLayout layout = downloadsPanelGeometry(hwnd);
-    if (!layout.visible) return;
-    fillRoundRect(dc, layout.band, dp(8), ui::bgCard, ui::border);
-
-    const int headerH = dp(30);
-    RECT titleRc{layout.band.left + dp(12), layout.band.top, layout.band.left + dp(84),
-                 layout.band.top + headerH};
-    drawText(dc, L"传输", titleRc, ui::text, g_app.uiFontBold,
-             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    const std::size_t active = activeDownloadCount();
-    std::wstring summary = std::to_wstring(g_app.downloads.size()) + L" 项";
-    if (active > 0) summary += L" · " + std::to_wstring(active) + L" 进行中";
-    const int buttonsLeft = layout.clearButton.right > layout.clearButton.left
-                                ? static_cast<int>(layout.clearButton.left)
-                                : static_cast<int>(layout.closeButton.left);
-    RECT summaryRc{titleRc.right, layout.band.top, buttonsLeft - dp(10),
-                   layout.band.top + headerH};
-    if (summaryRc.right > summaryRc.left) {
-        drawText(dc, summary, summaryRc, ui::textFaint, g_app.tinyFont,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-    if (layout.clearButton.right > layout.clearButton.left) {
-        drawText(dc, L"清除已结束", layout.clearButton, ui::textDim, g_app.tinyFont,
-                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-    drawText(dc, L"✕", layout.closeButton, ui::textDim, g_app.uiFont,
-             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-    if (g_app.downloads.empty()) {
-        drawText(dc, L"暂无传输任务", RECT{layout.band.left + dp(12), layout.band.top + headerH,
-                 layout.band.right - dp(12), layout.band.bottom - dp(6)}, ui::textDim, g_app.uiFont,
-                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    for (std::size_t i = 0; i < layout.rows.size(); ++i) {
-        const DownloadRowLayout& row = layout.rows[i];
-        const App::DownloadTask& task = g_app.downloads[static_cast<std::size_t>(row.taskIndex)];
-        const int rowH = row.row.bottom - row.row.top;
-        const bool hover = row.taskIndex == g_app.hoverDownloadCancel;
-        if (row.cancelEnabled && hover) fillRoundRect(dc, row.row, dp(6), ui::bgHover);
-
-        // 类型图标：借用文件列表那套的 16px 版本
-        const int icon = dp(16);
-        RemoteEntry meta;
-        meta.name = toUtf8(task.name);
-        meta.mode = 0100644u;  // 只用来判扩展名，固定按普通文件处理
-        paintFileIcon(dc,
-                      RECT{row.row.left + dp(8), row.row.top + (rowH - icon) / 2,
-                           row.row.left + dp(8) + icon, row.row.top + (rowH - icon) / 2 + icon},
-                      fileKindOf(meta));
-
-        const int right = row.cancelEnabled ? static_cast<int>(row.cancel.left) - dp(10)
-                                            : static_cast<int>(row.row.right) - dp(8);
-        const int statusLeft = right - dp(150);
-        int barRight = statusLeft - dp(12);
-        int barLeft = std::max(static_cast<int>(row.row.left) + dp(160), barRight - dp(220));
-        if (barLeft > barRight) barLeft = barRight;
-        RECT nameRc{row.row.left + dp(30), row.row.top,
-                    std::max(barLeft - dp(10), static_cast<int>(row.row.left) + dp(50)),
-                    row.row.bottom};
-        // 名称前带方向箭头：上传和下载混在一个列表里也能一眼分清
-        std::wstring label = (task.upload ? L"↑ " : L"↓ ") + task.name;
-        if (task.directory && !task.currentFile.empty()) label += L" · " + toWide(task.currentFile);
-        drawText(dc, ellipsize(dc, label, g_app.uiFont, nameRc.right - nameRc.left), nameRc,
-                 ui::text, g_app.uiFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        double ratio = 0.0;
-        if (task.total > 0) {
-            ratio = static_cast<double>(task.done) / static_cast<double>(task.total);
-            ratio = std::clamp(ratio, 0.0, 1.0);
-        }
-        const int barH = dp(6);
-        const int barTop = row.row.top + (rowH - barH) / 2;
-        if (barRight - barLeft > dp(24)) {
-            fillRoundRect(dc, RECT{barLeft, barTop, barRight, barTop + barH}, barH / 2,
-                          ui::bgHover);
-            if (ratio > 0.0) {
-                const int fillRight =
-                    barLeft + std::max(dp(2), static_cast<int>((barRight - barLeft) * ratio));
-                std::uint32_t barColor = ui::accent;
-                if (task.state == App::DownloadState::Done) barColor = ui::success;
-                if (task.state == App::DownloadState::Failed ||
-                    task.state == App::DownloadState::Cancelled) {
-                    barColor = ui::danger;
-                }
-                fillRoundRect(dc, RECT{barLeft, barTop, fillRight, barTop + barH}, barH / 2,
-                              barColor);
-            }
-        }
-
-        // 右侧一行状态：百分比 + 已传/总量，或结束状态
-        std::wstring status;
-        std::uint32_t statusColor = ui::textDim;
-        switch (task.state) {
-            case App::DownloadState::Active:
-                if (task.waiting) {
-                    status = L"排队中…";
-                } else if (task.directory) {
-                    status = L"已完成 " + std::to_wstring(task.filesDone) + L" 项";
-                    if (task.filesSkipped) status += L" · 跳过 " + std::to_wstring(task.filesSkipped);
-                } else if (task.total > 0) {
-                    status = formatPercent(ratio * 100.0) + L" · " +
-                             toWide(formatBytes(task.done)) + L" / " +
-                             toWide(formatBytes(task.total));
-                } else {
-                    status = task.upload ? L"上传中…" : L"下载中…";
-                }
-                break;
-            case App::DownloadState::Done:
-                status = task.directory ? L"完成 " + std::to_wstring(task.filesDone) + L" 项" : L"已完成";
-                if (task.directory && task.filesSkipped) status += L" · 跳过 " + std::to_wstring(task.filesSkipped);
-                statusColor = ui::success;
-                break;
-            case App::DownloadState::Cancelled:
-                status = L"已取消";
-                statusColor = ui::textFaint;
-                break;
-            case App::DownloadState::Failed:
-                status = L"失败";
-                statusColor = ui::danger;
-                break;
-        }
-        drawText(dc, status, RECT{statusLeft, row.row.top, right, row.row.bottom}, statusColor,
-                 g_app.tinyFont, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        if (row.cancelEnabled) {
-            fillRoundRect(dc, row.cancel, dp(5), hover ? ui::bgActive : ui::bgPanel,
-                          hover ? ui::border : ui::borderSoft);
-            drawText(dc, row.detailsEnabled ? L"详情" : L"取消", row.cancel, hover ? ui::text : ui::textDim, g_app.tinyFont,
-                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-    }
-
-    // 项数超过显示上限时说明一句，免得用户以为任务丢了
-    const std::size_t hidden = g_app.downloads.size() - layout.rows.size();
-    if (hidden > 0) {
-        RECT moreRc{layout.band.left + dp(30),
-                    layout.band.top + headerH + downloadVisibleRows() * dp(34),
-                    layout.band.right - dp(12), layout.band.bottom - dp(4)};
-        drawText(dc, L"显示 " + std::to_wstring(g_app.downloadScroll + 1) + L"–" +
-                     std::to_wstring(g_app.downloadScroll + layout.rows.size()) + L" / " +
-                     std::to_wstring(g_app.downloads.size()) + L" 项 · 滚轮查看更多",
-                 moreRc, ui::textFaint, g_app.tinyFont,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-
+// 列表下标 -> 任务号。越界或任务已经被清掉时返回 0（0 不是合法任务号，发号器从 1 开始）。
+int transferIdAt(int index) {
+    if (index < 0 || index >= static_cast<int>(g_app.transfers.tasks.size())) return 0;
+    return g_app.transfers.tasks[static_cast<std::size_t>(index)].id;
 }
 
 std::wstring statusConnectionText() {
@@ -5617,10 +5226,8 @@ void paintStatusBar(HDC dc, const RECT& rc) {
         drawText(dc, L"保险库 已解锁", layout.vault, ui::textDim, g_app.uiFont,
                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
-    fillRoundRect(dc, layout.transfer, dp(5), g_app.hoverDownloadChip ? ui::bgHover : ui::bgCard);
-    drawText(dc, downloadChipText(), layout.transfer,
-             failedDownloadCount() ? ui::danger : (activeDownloadCount() ? ui::accent : ui::textDim),
-             g_app.uiFont, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    transfersui::drawChip(dc, g_app.transfers, layout.transfer, g_app.transfers.hoverChip,
+                          transferFonts());
 }
 
 void hideStatusHint() {
@@ -5641,7 +5248,7 @@ std::wstring statusDetailsText() {
     text += L"\n终端 " + terminalInfoText();
     text += g_app.vault.unlocked() ? L"\n保险库已解锁：密钥仍在内存中" :
         (secrets::filePresent() ? L"\n保险库已锁定" : L"\n保险库未创建");
-    if (failedDownloadCount()) text += L"\n存在失败传输，点击右侧传输入口查看。";
+    if (transfersui::failedCount(g_app.transfers)) text += L"\n存在失败传输，点击右侧传输入口查看。";
     return text;
 }
 
@@ -5773,7 +5380,9 @@ void drawMain(HDC mem, const RECT& rc) {
 
     paintButtons(mem);
     if (RectVisible(mem, &statusRect)) paintStatusBar(mem, rc);
-    if (g_app.downloadsOpen) paintDownloadsPanel(mem, g_app.main);
+    if (g_app.transfers.open) {
+        transfersui::drawPanel(mem, g_app.transfers, g_app.main, transferFonts());
+    }
 }
 
 void paintMain(HWND hwnd) {
@@ -6109,8 +5718,9 @@ void restoreSessionUi() {
     }
     g_app.unread = false;
     g_app.sbHover = g_app.sbDrag = g_app.fsDragArmed = false;
-    g_app.hoverButton = g_app.pressButton = g_app.hoverDownloadCancel = -1;
-    g_app.hoverDownloadChip = g_app.hoverPathRect = false;
+    g_app.hoverButton = g_app.pressButton = g_app.transfers.hoverCancel = -1;
+    g_app.transfers.hoverChip = false;
+    g_app.hoverPathRect = false;
     g_app.hoverStatusAction = 0;
     g_app.cursorOn = true;
     g_app.swallowChar = -1;
@@ -6311,7 +5921,7 @@ void disposeSessionState(SessionState& state) {
     dropEditedFiles(state.connectionId);
     state.connectionId = g_nextConnectionId++;
     state.shellOutput->close();
-    for (auto& task : state.downloads) if (task.cancel) task.cancel->store(true);
+    for (auto& task : state.transfers.tasks) if (task.cancel) task.cancel->store(true);
     retireRemoteFs(state);
     if (!state.connecting) state.shell->close();
     state.currentPassword.clear(); state.currentKeyPassphrase.clear();
@@ -6320,8 +5930,8 @@ void disposeSessionState(SessionState& state) {
 void closeSessionTab(std::size_t index) {
     if (index >= g_tabs.size()) return;
     auto& state = sessionAt(index);
-    const bool transferring = std::any_of(state.downloads.begin(), state.downloads.end(),
-        [](const SessionState::DownloadTask& task) { return task.state == SessionState::DownloadState::Active; });
+    const bool transferring = std::any_of(state.transfers.tasks.begin(), state.transfers.tasks.end(),
+        [](const transfersui::Task& task) { return transfersui::active(task); });
     if (transferring && !messageConfirm(L"关闭标签", L"该标签仍有文件正在传输，关闭会取消这些任务。", L"关闭标签", L"继续传输")) return;
     if (g_tabs.size() == 1) {
         const auto theme = g_app.termData.theme();
@@ -6581,22 +6191,22 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!hint.empty()) setStatus(hint);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            // 下载胶囊 / 列表里的悬停状态
-            const DownloadHit downloadHit = hitDownloadUi(hwnd, pt);
+            // 传输胶囊 / 列表里的悬停状态
+            const transfersui::Hit downloadHit = hitTransfers(hwnd, pt);
             const bool chipHover = downloadHit.chip;
             const int cancelHover = downloadHit.cancelIndex >= 0 ? downloadHit.cancelIndex : downloadHit.detailsIndex;
             const bool pathHover = fsAcceptsOperations() && PtInRect(&g_app.fsPathRect, pt) != FALSE;
             if (button != g_app.hoverButton || titleButton != g_app.hoverTitleBtn ||
                 aiHover != g_app.hoverTitleAi ||
-                chipHover != g_app.hoverDownloadChip ||
-                cancelHover != g_app.hoverDownloadCancel || pathHover != g_app.hoverPathRect ||
+                chipHover != g_app.transfers.hoverChip ||
+                cancelHover != g_app.transfers.hoverCancel || pathHover != g_app.hoverPathRect ||
                 statusAction != g_app.hoverStatusAction) {
                 g_app.hoverStatusAction = statusAction;
                 g_app.hoverButton = button;
                 g_app.hoverTitleBtn = titleButton;
                 g_app.hoverTitleAi = aiHover;
-                g_app.hoverDownloadChip = chipHover;
-                g_app.hoverDownloadCancel = cancelHover;
+                g_app.transfers.hoverChip = chipHover;
+                g_app.transfers.hoverCancel = cancelHover;
                 g_app.hoverPathRect = pathHover;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -6626,13 +6236,13 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             if (g_app.hoverButton != -1 || g_app.hoverTitleBtn != -1 || g_app.hoverTitleAi ||
-                g_app.hoverDownloadChip || g_app.hoverDownloadCancel != -1 ||
+                g_app.transfers.hoverChip || g_app.transfers.hoverCancel != -1 ||
                 g_app.hoverPathRect) {
                 g_app.hoverButton = -1;
                 g_app.hoverTitleBtn = -1;
                 g_app.hoverTitleAi = false;
-                g_app.hoverDownloadChip = false;
-                g_app.hoverDownloadCancel = -1;
+                g_app.transfers.hoverChip = false;
+                g_app.transfers.hoverCancel = -1;
                 g_app.hoverPathRect = false;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -6670,36 +6280,35 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (g_app.fsPathEdit && GetFocus() == g_app.fsPathEdit &&
                 !PtInRect(&g_app.fsPathRect, pt)) SetFocus(hwnd);
-            // 下载胶囊：展开/收起列表；列表里的取消、清除、关闭
-            const DownloadHit downloadHit = hitDownloadUi(hwnd, pt);
+            // 传输胶囊：展开/收起列表；列表里的取消、清除、关闭
+            const transfersui::Hit downloadHit = hitTransfers(hwnd, pt);
             if (downloadHit.chip) {
-                g_app.downloadsOpen = !g_app.downloadsOpen;
+                g_app.transfers.open = !g_app.transfers.open;
                 syncDownloadLayout();
                 return 0;
             }
             if (downloadHit.close) {
-                g_app.downloadsOpen = false;
+                g_app.transfers.open = false;
                 syncDownloadLayout();
                 return 0;
             }
             if (downloadHit.clear) {
-                clearFinishedDownloads();
+                transfersui::clearFinished(g_app.transfers);
                 return 0;
             }
-            if (downloadHit.cancelIndex >= 0 &&
-                downloadHit.cancelIndex < static_cast<int>(g_app.downloads.size())) {
-                cancelDownloadTask(g_app.downloads[static_cast<std::size_t>(
-                    downloadHit.cancelIndex)].id);
+            const int cancelId = transferIdAt(downloadHit.cancelIndex);
+            if (cancelId) {
+                transfersui::cancelTask(g_app.transfers, cancelId);
                 return 0;
             }
-            if (downloadHit.detailsIndex >= 0 &&
-                downloadHit.detailsIndex < static_cast<int>(g_app.downloads.size())) {
-                showTransferDetails(g_app.downloads[static_cast<std::size_t>(downloadHit.detailsIndex)].id);
+            const int detailsId = transferIdAt(downloadHit.detailsIndex);
+            if (detailsId) {
+                showTransferDetails(detailsId);
                 return 0;
             }
             if (downloadHit.inPanel) return 0;  // 面板内的点击不要穿到下面
-            if (g_app.downloadsOpen) {          // 点面板外面就收起
-                g_app.downloadsOpen = false;
+            if (g_app.transfers.open) {         // 点面板外面就收起
+                g_app.transfers.open = false;
                 syncDownloadLayout();
             }
 
@@ -6777,7 +6386,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                     return TRUE;
                 }
-                const DownloadHit downloadHit = hitDownloadUi(hwnd, pt);
+                const transfersui::Hit downloadHit = hitTransfers(hwnd, pt);
                 RECT client;
                 GetClientRect(hwnd, &client);
                 const StatusLayout status = statusGeometry(client);
@@ -6797,7 +6406,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MOUSEWHEEL: {
             POINT screen{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (scrollDownloadPanel(screen, GET_WHEEL_DELTA_WPARAM(wp))) return 0;
+            if (transfersui::scrollPanel(g_app.transfers, g_app.main, screen,
+                                         GET_WHEEL_DELTA_WPARAM(wp))) return 0;
             break;
         }
         case WM_TIMER:
@@ -7436,7 +7046,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (auto& state : g_tabs) if (state) disposeSessionState(*state);
             disposeSessionState(g_app);
             g_tabs.clear();
-            g_app.downloads.clear();
+            g_app.transfers.tasks.clear();
             setCredentialVault(nullptr);  // 进程退出前断开后端，别留悬空指针
             g_app.vault.lock();           // 退出前把 DEK 抹掉，别留在进程内存里
             g_app.termBackBuffer.reset();
@@ -7662,6 +7272,7 @@ int runGui(HINSTANCE inst, int showCommand) {
     updateui::configure(updateHost());  // 状态栏 / 重排 / 是否正在退出，都只读这里的 g_app
     mcpui::configure(mcpApprovalHost());  // 审批卡只要这两样：主窗口句柄、是否正在退出
     mcpui::configureServer(mcpSettingsHost());  // 服务开关：再加状态栏、落盘、会话解析
+    transfersui::configure(transfersHost());  // 传输面板：状态栏高度、会话标识、重排与状态栏文案
 
     // 上次是最大化就还原最大化；启动参数明确要求最小化时仍然尊重启动参数
     if (restored && g_app.windowPlacement.maximized && showCommand != SW_SHOWMINIMIZED &&
@@ -7756,12 +7367,12 @@ int runGui(HINSTANCE inst, int showCommand) {
         addDownloadTask("/home/root/projects/rshell/backup-2024.tar.gz",
                         L"backup-2024.tar.gz", 88604672, true,
                         std::make_shared<std::atomic<bool>>(false));
-        if (g_app.downloads.size() == 2) {
-            g_app.downloads[0].done = 14680064 * 47 / 100;
-            g_app.downloads[1].done = 88604672;
-            g_app.downloads[1].state = App::DownloadState::Done;
+        if (g_app.transfers.tasks.size() == 2) {
+            g_app.transfers.tasks[0].done = 14680064 * 47 / 100;
+            g_app.transfers.tasks[1].done = 88604672;
+            g_app.transfers.tasks[1].state = transfersui::State::Done;
         }
-        g_app.downloadsOpen = true;
+        g_app.transfers.open = true;
         layoutMain(window);
     }
 
@@ -7776,8 +7387,9 @@ int runGui(HINSTANCE inst, int showCommand) {
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_MOUSEWHEEL && (msg.hwnd == g_app.main || IsChild(g_app.main, msg.hwnd)) &&
-            scrollDownloadPanel(POINT{GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam)},
-                                GET_WHEEL_DELTA_WPARAM(msg.wParam))) continue;
+            transfersui::scrollPanel(g_app.transfers, g_app.main,
+                                     POINT{GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam)},
+                                     GET_WHEEL_DELTA_WPARAM(msg.wParam))) continue;
         if (msg.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) &&
             !(GetKeyState(VK_MENU) & 0x8000) &&
             (msg.hwnd == window || IsChild(window, msg.hwnd))) {

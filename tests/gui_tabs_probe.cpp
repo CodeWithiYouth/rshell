@@ -637,7 +637,7 @@ void stateRegression() {
     dispatchFs(firstConnection, started); dispatchFs(secondConnection, started);
     FsEvent progress; progress.kind = FsEventKind::Progress; progress.path = started.path;
     progress.bytes = 37; progress.total = 100; dispatchFs(firstConnection, progress);
-    check(g_app.downloads.front().done == 0 && findSessionState(firstConnection, true)->downloads.front().done == 37,
+    check(g_app.transfers.tasks.front().done == 0 && findSessionState(firstConnection, true)->transfers.tasks.front().done == 37,
           "same-name transfers cannot update another tab");
     RECT after{}; GetWindowRect(g_app.term, &after);
     // 可见标签的新任务会展开面板；背景事件不能再次改变该标签的布局。
@@ -649,8 +649,8 @@ void stateRegression() {
     alpha->cwdHookDeadline = GetTickCount64() + 1000;
     SendMessageW(g_app.main, WM_TIMER, firstTab * 8 + kCwdHookTimer4, 0);
     check(!alpha->holdTermPaint && !g_app.holdTermPaint, "cwd timers are dispatched to their own tab");
-    g_app.downloads.front().state = SessionState::DownloadState::Done;
-    alpha->downloads.front().state = SessionState::DownloadState::Done;
+    g_app.transfers.tasks.front().state = transfersui::State::Done;
+    alpha->transfers.tasks.front().state = transfersui::State::Done;
     switchSessionTab(0);
     check(g_app.shell == firstShell && g_app.fs == firstFs, "switching restores original backend objects");
     check(g_app.fsPath == "/alpha/logs" && g_app.currentPassword.reveal() == L"alpha-test-secret", "directory and credentials survive switching");
@@ -821,9 +821,9 @@ void networkRegression(int port, const std::string& upload, const std::string& d
     state(alphaConnection)->fs->download("/alpha-dir/alpha.txt",download,downloadCancel);
     for (int i=0;i<8;++i) { switchSessionTab(static_cast<std::size_t>(i%2)); Sleep(5); }
     auto completed = [&](UINT_PTR connection,const std::string& path) {
-        const auto& tasks=state(connection)->downloads;
-        return std::any_of(tasks.begin(),tasks.end(),[&](const SessionState::DownloadTask& task) {
-            return task.remote==path && task.state==SessionState::DownloadState::Done;
+        const auto& tasks=state(connection)->transfers.tasks;
+        return std::any_of(tasks.begin(),tasks.end(),[&](const transfersui::Task& task) {
+            return task.remote==path && task.state==transfersui::State::Done;
         });
     };
     waitUntil([&] { return completed(alphaConnection,"/alpha-dir/alpha.txt") && completed(betaConnection,"/beta-dir/upload.bin"); },
@@ -857,10 +857,10 @@ void networkRegression(int port, const std::string& upload, const std::string& d
     addDownloadTask("/folder-copy", L"folder-copy", 0, false, treeDownloadCancel);
     g_app.fs->downloadDirectory("/folder-copy", pathToUtf8(fixture / "folder-download"), treeDownloadCancel, false);
     waitUntil([&] {
-        const auto& tasks = state(transferConnection)->downloads;
-        return std::any_of(tasks.begin(), tasks.end(), [](const SessionState::DownloadTask& task) {
+        const auto& tasks = state(transferConnection)->transfers.tasks;
+        return std::any_of(tasks.begin(), tasks.end(), [](const transfersui::Task& task) {
             return task.remote == "/folder-copy" && !task.upload &&
-                   task.state == SessionState::DownloadState::Done;
+                   task.state == transfersui::State::Done;
         });
     },
               "nested directory download completes");
@@ -873,11 +873,11 @@ void networkRegression(int port, const std::string& upload, const std::string& d
     auto conflictUpload = std::make_shared<std::atomic<bool>>(false);
     g_app.fs->uploadDirectory(pathToUtf8(fixture / "folder-source"), "/folder-copy", conflictUpload, false);
     waitUntil([&] {
-        const auto* task = findDownloadTask("/folder-copy", true, false, conflictUpload);
-        return task && task->state == SessionState::DownloadState::Done;
+        const auto* task = transfersui::find(g_app.transfers, "/folder-copy", true, false, conflictUpload);
+        return task && task->state == transfersui::State::Done;
     }, "folder upload skips a confirmed conflict and continues");
     KillTimer(nullptr, skipTimer);
-    const auto* skipped = findDownloadTask("/folder-copy", true, false, conflictUpload);
+    const auto* skipped = transfersui::find(g_app.transfers, "/folder-copy", true, false, conflictUpload);
     check(conflictDialogs == 1 && skipped && skipped->filesDone == 1 && skipped->filesSkipped == 1,
           "folder progress distinguishes transferred and skipped files");
     conflictChoice = 1; conflictDialogs = 0;
@@ -887,8 +887,8 @@ void networkRegression(int port, const std::string& upload, const std::string& d
                     pathToUtf8(fixture / "folder-download"), true);
     g_app.fs->downloadDirectory("/folder-copy", pathToUtf8(fixture / "folder-download"), conflictDownload, false);
     waitUntil([&] {
-        const auto* task = findDownloadTask("/folder-copy", false, false, conflictDownload);
-        return task && task->state == SessionState::DownloadState::Cancelled;
+        const auto* task = transfersui::find(g_app.transfers, "/folder-copy", false, false, conflictDownload);
+        return task && task->state == transfersui::State::Cancelled;
     }, "folder download cancels at a conflict");
     KillTimer(nullptr, cancelTimer);
     check(conflictDialogs == 1, "folder download asks before touching an existing file");
@@ -899,17 +899,17 @@ void networkRegression(int port, const std::string& upload, const std::string& d
     auto oversizedCancel = std::make_shared<std::atomic<bool>>(false);
     g_app.fs->upload(pathToUtf8(fixture / "resume-upload.bin"), "/oversized-upload.bin", oversizedCancel, true);
     waitUntil([&] {
-        const auto& tasks = state(transferConnection)->downloads;
-        return std::any_of(tasks.begin(), tasks.end(), [](const SessionState::DownloadTask& task) {
-            return task.remote == "/oversized-upload.bin" && task.state == SessionState::DownloadState::Failed;
+        const auto& tasks = state(transferConnection)->transfers.tasks;
+        return std::any_of(tasks.begin(), tasks.end(), [](const transfersui::Task& task) {
+            return task.remote == "/oversized-upload.bin" && task.state == transfersui::State::Failed;
         });
     }, "oversized destination is rejected without truncation");
     auto cancelledFolder = std::make_shared<std::atomic<bool>>(true);
     g_app.fs->uploadDirectory(pathToUtf8(fixture / "folder-source"), "/cancelled-folder", cancelledFolder, false);
     waitUntil([&] {
-        const auto& tasks = state(transferConnection)->downloads;
-        return std::any_of(tasks.begin(), tasks.end(), [](const SessionState::DownloadTask& task) {
-            return task.remote == "/cancelled-folder" && task.state == SessionState::DownloadState::Cancelled;
+        const auto& tasks = state(transferConnection)->transfers.tasks;
+        return std::any_of(tasks.begin(), tasks.end(), [](const transfersui::Task& task) {
+            return task.remote == "/cancelled-folder" && task.state == transfersui::State::Cancelled;
         });
     }, "cancelled folder upload stops");
     auto resumeCancel = std::make_shared<std::atomic<bool>>(false);
@@ -921,10 +921,10 @@ void networkRegression(int port, const std::string& upload, const std::string& d
     const std::string retryLocal = pathToUtf8(fixture / "retry-upload.bin");
     g_app.fs->upload(retryLocal, "/retry-upload.bin", retryCancel, true);
     waitUntil([&] {
-        const auto* task = findDownloadTask("/retry-upload.bin", true, false, retryCancel);
-        return task && task->state == SessionState::DownloadState::Failed;
+        const auto* task = transfersui::find(g_app.transfers, "/retry-upload.bin", true, false, retryCancel);
+        return task && task->state == transfersui::State::Failed;
     }, "oversized destination records a retryable failure");
-    const auto* failedRetry = findDownloadTask("/retry-upload.bin", true, false, retryCancel);
+    const auto* failedRetry = transfersui::find(g_app.transfers, "/retry-upload.bin", true, false, retryCancel);
     check(failedRetry && !failedRetry->error.empty() && failedRetry->localPath == retryLocal,
           "failed task retains its source and diagnostic");
     const int failedId = failedRetry->id;
@@ -938,17 +938,17 @@ void networkRegression(int port, const std::string& upload, const std::string& d
     KillTimer(nullptr, retryTimer);
     check(retryDialogs == 2, "retry requires selecting resume and confirming its assumptions");
     waitUntil([&] {
-        const auto& tasks = state(transferConnection)->downloads;
-        return std::any_of(tasks.begin(), tasks.end(), [failedId](const SessionState::DownloadTask& task) {
+        const auto& tasks = state(transferConnection)->transfers.tasks;
+        return std::any_of(tasks.begin(), tasks.end(), [failedId](const transfersui::Task& task) {
             return task.remote == "/retry-upload.bin" && task.id != failedId &&
-                   task.state == SessionState::DownloadState::Done;
+                   task.state == transfersui::State::Done;
         });
     }, "failed upload resumes through the task details action");
     auto cancelledBeforeStart = std::make_shared<std::atomic<bool>>(true);
     g_app.fs->upload(retryLocal, "/cancel-preserve.bin", cancelledBeforeStart);
     waitUntil([&] {
-        const auto* task = findDownloadTask("/cancel-preserve.bin", true, false, cancelledBeforeStart);
-        return task && task->state == SessionState::DownloadState::Cancelled;
+        const auto* task = transfersui::find(g_app.transfers, "/cancel-preserve.bin", true, false, cancelledBeforeStart);
+        return task && task->state == transfersui::State::Cancelled;
     }, "cancelling a queued upload stops before opening its destination");
     std::vector<std::shared_ptr<std::atomic<bool>>> queuedTokens;
     for (int i = 0; i < 8; ++i) {
@@ -958,15 +958,15 @@ void networkRegression(int port, const std::string& upload, const std::string& d
     }
     waitUntil([&] {
         for (int i = 0; i < 8; ++i)
-            if (!findDownloadTask("/queued-" + std::to_string(i) + ".bin", true, false,
+            if (!transfersui::find(g_app.transfers, "/queued-" + std::to_string(i) + ".bin", true, false,
                                   queuedTokens[static_cast<std::size_t>(i)])) return false;
         return true;
     }, "all queued uploads are visible before they complete");
     waitUntil([&] {
         for (int i = 0; i < 8; ++i) {
-            const auto* task = findDownloadTask("/queued-" + std::to_string(i) + ".bin", true, false,
+            const auto* task = transfersui::find(g_app.transfers, "/queued-" + std::to_string(i) + ".bin", true, false,
                                                 queuedTokens[static_cast<std::size_t>(i)]);
-            if (!task || task->state != SessionState::DownloadState::Done) return false;
+            if (!task || task->state != transfersui::State::Done) return false;
         }
         return true;
     }, "queued uploads finish without losing task identity");
@@ -981,7 +981,7 @@ void networkRegression(int port, const std::string& upload, const std::string& d
         auto downloadToken = std::make_shared<std::atomic<bool>>(false);
         recoveringFs->download(remoteDownload, localDownload, downloadToken);
         waitUntil([&] {
-            const auto* task = findDownloadTask(remoteDownload, false, true, downloadToken);
+            const auto* task = transfersui::find(g_app.transfers, remoteDownload, false, true, downloadToken);
             return task && task->done > 0 && task->done < task->total;
         }, "download starts before the network drops");
 
@@ -1017,7 +1017,7 @@ void networkRegression(int port, const std::string& upload, const std::string& d
         auto uploadToken = std::make_shared<std::atomic<bool>>(false);
         recoveringFs->upload(retryLocal, "/retry-after-reconnect.bin", uploadToken, true);
         waitUntil([&] {
-            const auto* task = findDownloadTask("/retry-after-reconnect.bin", true, true, uploadToken);
+            const auto* task = transfersui::find(g_app.transfers, "/retry-after-reconnect.bin", true, true, uploadToken);
             return task && task->waiting;
         }, "SFTP upload remains queued during outage");
         waitUntil([&] { return g_app.reconnectAttempt >= 2; }, "SSH retries after a refused reconnect");
@@ -1039,10 +1039,10 @@ void networkRegression(int port, const std::string& upload, const std::string& d
         closeSessionTab(1);
         check(output(g_app).find("连接已自动恢复") != std::string::npos, "terminal reports recovery");
         waitUntil([&] {
-            const auto* uploadTask = findDownloadTask("/retry-after-reconnect.bin", true, false, uploadToken);
-            const auto* downloadTask = findDownloadTask(remoteDownload, false, false, downloadToken);
-            return uploadTask && uploadTask->state == SessionState::DownloadState::Done &&
-                   downloadTask && downloadTask->state == SessionState::DownloadState::Done;
+            const auto* uploadTask = transfersui::find(g_app.transfers, "/retry-after-reconnect.bin", true, false, uploadToken);
+            const auto* downloadTask = transfersui::find(g_app.transfers, remoteDownload, false, false, downloadToken);
+            return uploadTask && uploadTask->state == transfersui::State::Done &&
+                   downloadTask && downloadTask->state == transfersui::State::Done;
         }, "queued upload and interrupted download complete after recovery");
         check(queuedRead.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
                   queuedRead.get().output.find("queued-ai") != std::string::npos,
@@ -3530,39 +3530,76 @@ void aiPanelPartialPaintRegression() {
 }
 
 void transferListRegression() {
-    auto saved = std::move(g_app.downloads);
-    const bool wasOpen = g_app.downloadsOpen;
-    const int oldScroll = g_app.downloadScroll;
-    g_app.downloads.clear();
-    g_app.downloadsOpen = true;
-    g_app.downloadScroll = 0;
+    auto saved = std::move(g_app.transfers.tasks);
+    const bool wasOpen = g_app.transfers.open;
+    const int oldScroll = g_app.transfers.scroll;
+    g_app.transfers.tasks.clear();
+    g_app.transfers.open = true;
+    g_app.transfers.scroll = 0;
     for (int i = 0; i < 8; ++i) {
-        SessionState::DownloadTask task;
+        transfersui::Task task;
         task.id = 800 + i; task.remote = "/same"; task.name = L"item";
         task.cancel = std::make_shared<std::atomic<bool>>(false);
-        g_app.downloads.push_back(task);
+        g_app.transfers.tasks.push_back(task);
     }
-    auto layout = downloadsPanelGeometry(g_app.main);
+    auto layout = transfersui::panelLayout(g_app.transfers, g_app.main);
     check(layout.rows.size() == 5 && layout.rows.front().taskIndex == 0,
           "transfer list initially shows five tasks");
+    check(transfersui::panelHeight(g_app.transfers) == layout.band.bottom - layout.band.top,
+          "the panel reserves exactly the height its own rows need");
     POINT screen{(layout.band.left + layout.band.right) / 2, (layout.band.top + layout.band.bottom) / 2};
     ClientToScreen(g_app.main, &screen);
-    check(scrollDownloadPanel(screen, -WHEEL_DELTA), "wheel over the transfer panel is handled");
-    layout = downloadsPanelGeometry(g_app.main);
-    check(g_app.downloadScroll == 2 && layout.rows.front().taskIndex == 2,
+    check(transfersui::scrollPanel(g_app.transfers, g_app.main, screen, -WHEEL_DELTA),
+          "wheel over the transfer panel is handled");
+    layout = transfersui::panelLayout(g_app.transfers, g_app.main);
+    check(g_app.transfers.scroll == 2 && layout.rows.front().taskIndex == 2,
           "wheel reveals later tasks and preserves their actual indices");
     const RECT button = layout.rows.front().cancel;
-    const DownloadHit hit = hitDownloadUi(g_app.main, POINT{(button.left + button.right) / 2,
-                                                            (button.top + button.bottom) / 2});
+    const transfersui::Hit hit = hitTransfers(g_app.main, POINT{(button.left + button.right) / 2,
+                                                               (button.top + button.bottom) / 2});
     check(hit.cancelIndex == 2, "scrolled cancel action targets the right task");
     FsEvent progress; progress.kind = FsEventKind::Progress; progress.path = "/same";
-    progress.cancel = g_app.downloads[0].cancel; progress.bytes = 42; progress.total = 100;
+    progress.cancel = g_app.transfers.tasks[0].cancel; progress.bytes = 42; progress.total = 100;
     handleFsEvent(progress);
-    check(g_app.downloads[0].done == 42 && g_app.downloads[7].done == 0,
+    check(g_app.transfers.tasks[0].done == 42 && g_app.transfers.tasks[7].done == 0,
           "same-path progress is routed by transfer token");
-    g_app.downloads = std::move(saved);
-    g_app.downloadsOpen = wasOpen;
-    g_app.downloadScroll = oldScroll;
+
+    // 胶囊把八项折成一行：方向、项数、总进度；单项的百分比不在胶囊上
+    const std::wstring running = transfersui::chipText(g_app.transfers);
+    check(transfersui::activeCount(g_app.transfers) == 8 && transfersui::failedCount(g_app.transfers) == 0 &&
+          running.find(L"↓ 8 项") != std::wstring::npos && running.find(L"42%") != std::wstring::npos,
+          "chip summarises running transfers as one percentage");
+    g_app.transfers.tasks[3].state = transfersui::State::Failed;
+    g_app.transfers.tasks[3].error = "boom";
+    check(transfersui::failedCount(g_app.transfers) == 1 &&
+          transfersui::chipText(g_app.transfers).find(L"! 1") != std::wstring::npos &&
+          transfersui::hasFinished(g_app.transfers),
+          "chip warns about failed transfers instead of showing progress");
+
+    // 取消只认还在跑的那一项
+    const auto failedFlag = g_app.transfers.tasks[3].cancel;
+    check(!transfersui::cancelTask(g_app.transfers, 800 + 99), "cancelling an unknown task changes nothing");
+    check(!transfersui::cancelTask(g_app.transfers, 803) && !failedFlag->load(),
+          "a failed task cannot be cancelled again");
+    check(transfersui::cancelTask(g_app.transfers, 801) && g_app.transfers.tasks[1].cancel->load(),
+          "cancelling a running task raises its flag");
+
+    // 清除已结束：还有在跑的就把面板留着，全清了连面板一起收起
+    transfersui::clearFinished(g_app.transfers);
+    check(g_app.transfers.tasks.size() == 7 && g_app.transfers.tasks.front().id == 800 &&
+          g_app.transfers.scroll == 2 && g_app.transfers.open,
+          "clear finished keeps the running tasks and their scroll position");
+    for (auto& task : g_app.transfers.tasks) task.state = transfersui::State::Done;
+    transfersui::clearFinished(g_app.transfers);
+    check(g_app.transfers.tasks.empty() && !g_app.transfers.open &&
+          transfersui::panelHeight(g_app.transfers) == 0,
+          "an empty panel closes itself and stops reserving height");
+    check(transfersui::chipText(g_app.transfers).find(L"空闲") != std::wstring::npos,
+          "the chip says idle once every task is gone");
+
+    g_app.transfers.tasks = std::move(saved);
+    g_app.transfers.open = wasOpen;
+    g_app.transfers.scroll = oldScroll;
 }
 
 // 检查更新：发现新版本时，标题栏出现可点击的提示胶囊
@@ -3994,6 +4031,8 @@ int main(int argc, char** argv) {
         // 没交的话 requestApproval() 连该把卡片投给谁都找不到。
         mcpui::configure(mcpApprovalHost());
         mcpui::configureServer(mcpSettingsHost());
+        // 传输面板同理：状态栏高度、会话标识、重排和状态栏文案
+        transfersui::configure(transfersHost());
         tweenRegression();
         stateRegression();
         shellOutputBufferRegression();

@@ -70,6 +70,7 @@
 #include "ui_mcp_approval.h"
 #include "ui_mcp_settings.h"
 #include "ui_terminal_paint.h"
+#include "ui_term_input.h"  // 终端输入编码与命中几何
 #include "ui_text.h"        // formatPercent：状态栏和传输面板共用的百分比文案
 #include "ui_transfers.h"   // 传输面板：任务表、几何、命中、绘制
 #include "ui_post.h"
@@ -1049,34 +1050,28 @@ void writeWideInput(const std::wstring& text) {
 
 bool mouseReportingActive() { return g_app.termData.mouseMode() != MouseMode::None; }
 
+// 编码层要的数字，逐次从 g_app 抄过去
+terminput::Metrics termMetrics() {
+    terminput::Metrics m;
+    m.cellW = g_app.cellW;
+    m.cellH = g_app.cellH;
+    m.cols = g_app.termData.cols();
+    m.rows = g_app.termData.rows();
+    m.padX = g_app.termPadX;
+    m.padY = g_app.termPadY;
+    m.scrollback = g_app.termData.scrollbackCount();
+    m.scrollOffset = g_app.termData.scrollOffset();
+    m.sgr = g_app.termData.mouseSgr();
+    m.urxvt = g_app.termData.mouseUrxvt();
+    return m;
+}
+
 // button: 0 左键、1 中键、2 右键、64/65 滚轮上/下；press=false 表示松开
 void sendMouse(int button, bool press, int x, int y) {
-    const int cw = g_app.cellW > 0 ? g_app.cellW : 8;
-    const int ch = g_app.cellH > 0 ? g_app.cellH : 18;
-    const int cols = std::max(1, g_app.termData.cols());
-    const int rows = std::max(1, g_app.termData.rows());
-    const int col = std::clamp(x / cw, 0, cols - 1) + 1;
-    const int row = std::clamp(y / ch, 0, rows - 1) + 1;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    int cb = button | (shift ? 4 : 0) | (alt ? 8 : 0) | (ctrl ? 16 : 0);
-
-    std::string seq;
-    if (g_app.termData.mouseSgr()) {
-        seq = "\x1b[<" + std::to_string(cb) + ";" + std::to_string(col) + ";" +
-              std::to_string(row) + (press ? "M" : "m");
-    } else if (g_app.termData.mouseUrxvt()) {
-        seq = "\x1b[" + std::to_string(cb + 32) + ";" + std::to_string(col) + ";" +
-              std::to_string(row) + "M";
-    } else {
-        // X10 编码（坐标上限 223）
-        seq = "\x1b[M";
-        seq.push_back(static_cast<char>(32 + (press ? cb : cb + 3)));
-        seq.push_back(static_cast<char>(32 + std::min(col, 223)));
-        seq.push_back(static_cast<char>(32 + std::min(row, 223)));
-    }
-    sendInput(seq);
+    sendInput(terminput::mouseSequence(termMetrics(), button, press, x, y, shift, alt, ctrl));
 }
 
 void layoutTerminal(HWND hwnd) {
@@ -1114,35 +1109,15 @@ void layoutTerminal(HWND hwnd) {
     }
 }
 
-std::size_t lineIndexFromY(int y) {
-    const int ch = g_app.cellH > 0 ? g_app.cellH : 18;
-    const int row = std::max(0, (y - g_app.termPadY) / ch);
-    const std::size_t history = g_app.termData.scrollbackCount();
-    const int offset = std::min<int>(g_app.termData.scrollOffset(), static_cast<int>(history));
-    long long index = static_cast<long long>(history) - offset + row;
-    if (index < 0) index = 0;
-    return static_cast<std::size_t>(index);
-}
+std::size_t lineIndexFromY(int y) { return terminput::lineIndexFromY(termMetrics(), y); }
 
-int colFromX(int x) {
-    const int cw = g_app.cellW > 0 ? g_app.cellW : 8;
-    return std::clamp((x - g_app.termPadX) / cw, 0, g_app.termData.cols() - 1);
-}
+int colFromX(int x) { return terminput::colFromX(termMetrics(), x); }
 
 // 把滚动条的纵向落点换算成回滚行数（0 = 贴底）
 int scrollbarTargetOffset(HWND hwnd, int y) {
-    const int history = static_cast<int>(g_app.termData.scrollbackCount());
-    if (history <= 0) return 0;
     RECT rc;
     GetClientRect(hwnd, &rc);
-    const int trackTop = g_app.termPadY;
-    const int trackH = std::max(dp(20), static_cast<int>(rc.bottom) - g_app.termPadY * 2);
-    const int visible = g_app.termData.rows();
-    const int rawThumb = trackH * visible / (visible + history);
-    const int thumbH = std::min(trackH, std::max(dp(26), rawThumb));
-    const int travel = std::max(1, trackH - thumbH);
-    const int pos = std::clamp(y - trackTop - thumbH / 2, 0, travel);
-    return std::clamp(pos * history / travel, 0, history);
+    return terminput::scrollbarTargetOffset(termMetrics(), rc.bottom, y);
 }
 
 // 剪贴板本身在 ui_gdi.h（占用时的重试也在那边）；这里只固定「以主窗口为 owner」
@@ -1204,65 +1179,14 @@ void doSelectAll() {
     InvalidateRect(g_app.term, nullptr, FALSE);
 }
 
-// 方向键/Home/End：应用光标键模式下用 SS3 序列
-std::string cursorSequence(const char* normal, const char* application) {
-    return g_app.termData.applicationCursorKeys() ? std::string(application)
-                                                  : std::string(normal);
-}
-
-// CSI 1;<mod>X 形式的修饰键编码（xterm 约定）
-std::string modifierSequence(int mod, char finalChar) {
-    return "\x1b[1;" + std::to_string(mod) + finalChar;
-}
-
-std::string modifierSequence(int mod, int code) {
-    return "\x1b[" + std::to_string(code) + ";" + std::to_string(mod) + "~";
-}
-
-// 无修饰时走 ESC[1;mod<字母>（F1-F4 用 P/Q/R/S）；光标键还要区分 normal / SS3 两套
-struct LetterKey {
-    WORD vk;
-    char finalChar;
-    const char* normal;
-    const char* application;
-};
-constexpr LetterKey kLetterKeys[] = {
-    {VK_UP, 'A', "\x1b[A", "\x1bOA"},     {VK_DOWN, 'B', "\x1b[B", "\x1bOB"},
-    {VK_RIGHT, 'C', "\x1b[C", "\x1bOC"},  {VK_LEFT, 'D', "\x1b[D", "\x1bOD"},
-    {VK_HOME, 'H', "\x1b[H", "\x1bOH"},   {VK_END, 'F', "\x1b[F", "\x1bOF"},
-    {VK_F1, 'P', "\x1bOP", "\x1bOP"},     {VK_F2, 'Q', "\x1bOQ", "\x1bOQ"},
-    {VK_F3, 'R', "\x1bOR", "\x1bOR"},     {VK_F4, 'S', "\x1bOS", "\x1bOS"},
-};
-
-// 无修饰时走 ESC[<code>~
-struct TildeKey {
-    WORD vk;
-    int code;
-    const char* plain;
-};
-constexpr TildeKey kTildeKeys[] = {
-    {VK_INSERT, 2, "\x1b[2~"},  {VK_DELETE, 3, "\x1b[3~"},
-    {VK_F5, 15, "\x1b[15~"},   {VK_F6, 17, "\x1b[17~"},
-    {VK_F7, 18, "\x1b[18~"},   {VK_F8, 19, "\x1b[19~"},
-    {VK_F9, 20, "\x1b[20~"},   {VK_F10, 21, "\x1b[21~"},
-    {VK_F11, 23, "\x1b[23~"},  {VK_F12, 24, "\x1b[24~"},
-};
-
-int modifierCode(bool shift, bool alt, bool ctrl) {
-    int mod = 1;
-    if (shift) mod += 1;
-    if (alt) mod += 2;
-    if (ctrl) mod += 4;
-    return mod;
-}
+// 按键编码表与修饰组合（xterm 约定）在 src/ui/ui_term_input.cpp
 
 // 返回 true 表示按键已被处理（不再交给默认窗口过程）
 bool handleKeyDown(HWND hwnd, WPARAM key, bool alt) {
     g_app.lastKeyTick = GetTickCount();  // 用户开始输入后，本次不再自动注入初始化命令。
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    const int mod = modifierCode(shift, alt, ctrl);
-    const bool modified = mod != 1;
+    const int mod = terminput::modifierCode(shift, alt, ctrl);
 
     if (alt && key == VK_F4) return false;  // 保留系统 Alt+F4 关闭窗口
     if (ctrl && shift && !alt && key == 'F') {
@@ -1340,52 +1264,22 @@ bool handleKeyDown(HWND hwnd, WPARAM key, bool alt) {
         return true;
     }
 
-    for (const LetterKey& k : kLetterKeys) {
-        if (k.vk != key) continue;
-        sendInput(modified ? modifierSequence(mod, k.finalChar)
-                           : cursorSequence(k.normal, k.application));
+    const std::string seq = terminput::specialKeySequence(static_cast<unsigned>(key), mod,
+                                                           g_app.termData.applicationCursorKeys());
+    if (!seq.empty()) {
+        sendInput(seq);
         return true;
     }
-    for (const TildeKey& k : kTildeKeys) {
-        if (k.vk != key) continue;
-        sendInput(modified ? modifierSequence(mod, k.code) : std::string(k.plain));
-        return true;
-    }
-
     switch (key) {
         case VK_BACK:
             return false;  // 由 WM_CHAR 处理（区分 Backspace / Ctrl+Backspace）
-        case VK_TAB:
-            // Shift+Tab 是 TUI 常用的反向切换键（如 Cline 的 auto-approve）
-            sendInput(shift ? "\x1b[Z" : "\t");
-            return true;
-        case VK_RETURN:
-            sendInput(alt ? "\x1b\r" : "\r");
-            return true;
-        case VK_ESCAPE:
-            sendInput("\x1b");
-            return true;
-        case VK_SPACE:
-            if (ctrl) {
-                sendInput(std::string(1, '\0'));
-                return true;
-            }
-            return false;
-        case VK_PRIOR:  // PageUp：带修饰键时发给远端，否则翻看历史
-            if (modified) {
-                sendInput(modifierSequence(mod, 5));
-            } else {
-                g_app.termData.scrollView(g_app.termData.rows() - 1);
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
+        case VK_PRIOR:  // 无修饰的 PageUp：翻看历史
+            g_app.termData.scrollView(g_app.termData.rows() - 1);
+            InvalidateRect(hwnd, nullptr, FALSE);
             return true;
         case VK_NEXT:
-            if (modified) {
-                sendInput(modifierSequence(mod, 6));
-            } else {
-                g_app.termData.scrollView(-(g_app.termData.rows() - 1));
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
+            g_app.termData.scrollView(-(g_app.termData.rows() - 1));
+            InvalidateRect(hwnd, nullptr, FALSE);
             return true;
         default:
             return false;
@@ -1394,52 +1288,18 @@ bool handleKeyDown(HWND hwnd, WPARAM key, bool alt) {
 
 // ---------------------------------------------------------------- 输入法
 
-// 自绘终端没有系统光标（没有 CreateCaret），IMM 无从得知组字窗口该摆在哪，
-// 于是组字串和候选框会落到屏幕左上角 (0,0)。这里把终端光标所在的格子告诉
-// 输入法：COMPOSITIONFORM / CANDIDATEFORM 用的都是客户区坐标，与
-// termpaint::drawGrid 里画光标的那套坐标保持一致。
+// IME 组字窗 / 候选列表锚到终端当前格（为什么需要锚定见 ui_term_input.cpp）
 void updateImeWindow(HWND hwnd) {
-    HIMC imc = ImmGetContext(hwnd);
-    if (!imc) return;
-
-    const int cw = g_app.cellW > 0 ? g_app.cellW : 8;
-    const int ch = g_app.cellH > 0 ? g_app.cellH : 18;
-    RECT rc{};
-    GetClientRect(hwnd, &rc);
-    // 回滚看历史时光标已被推出屏幕：至少把位置夹在客户区内，别让候选框飞出窗口
-    const int maxX = std::max(g_app.termPadX, static_cast<int>(rc.right) - cw * 2);
-    const int maxY = std::max(g_app.termPadY, static_cast<int>(rc.bottom) - ch);
-    const int cx = std::clamp(g_app.termPadX + g_app.termData.cursorCol() * cw,
-                              std::min(g_app.termPadX, maxX), maxX);
-    const int cy = std::clamp(g_app.termPadY + g_app.termData.cursorRow() * ch,
-                              std::min(g_app.termPadY, maxY), maxY);
-
-    // 组字串由终端自绘，这里给输入法留个锚点：部分 IME 仍用它定位自家的辅助窗口
-    COMPOSITIONFORM comp{};
-    comp.dwStyle = CFS_POINT;
-    comp.ptCurrentPos = POINT{cx, cy};
-    ImmSetCompositionWindow(imc, &comp);
-
-    // 候选列表：把整段组字串标成「别遮住」，输入法会贴着这块摆，
-    // 而不是像 CFS_CANDIDATEPOS 那样直接压在拼音上。
-    const int compCells = termpaint::compositionCells(g_app.imeComposition);
-    const int areaLimit = std::max(cw, static_cast<int>(rc.right) - cx);
-    const int areaW = std::min(std::max(cw * 2, compCells * cw), areaLimit);
-    CANDIDATEFORM cand{};
-    cand.dwIndex = 0;
-    cand.dwStyle = CFS_EXCLUDE;
-    cand.ptCurrentPos = comp.ptCurrentPos;
-    cand.rcArea = RECT{cx, cy, cx + areaW, cy + ch};
-    ImmSetCandidateWindow(imc, &cand);
-
-    // 组字串字体跟随终端字体：默认是 9pt 宋体，字高和行高都对不齐
-    LOGFONTW lf{};
-    if (g_app.font && GetObjectW(g_app.font, sizeof(lf), &lf) == static_cast<int>(sizeof(lf))) {
-        lf.lfWeight = FW_NORMAL;
-        ImmSetCompositionFontW(imc, &lf);
-    }
-
-    ImmReleaseContext(hwnd, imc);
+    terminput::ImeAnchor anchor;
+    anchor.cellW = g_app.cellW;
+    anchor.cellH = g_app.cellH;
+    anchor.padX = g_app.termPadX;
+    anchor.padY = g_app.termPadY;
+    anchor.cursorCol = g_app.termData.cursorCol();
+    anchor.cursorRow = g_app.termData.cursorRow();
+    anchor.composition = g_app.imeComposition;
+    anchor.font = g_app.font;
+    terminput::updateImePosition(hwnd, anchor);
 }
 
 // ---------------------------------------------------------------- 终端窗口

@@ -2408,6 +2408,88 @@ void pasteFocusRegression() {
 }
 
 // ☰ 主菜单改成二级菜单后：顶层只有分组，命令一个都不能丢
+// 终端输入编码与命中几何：鼠标三种编码、特殊键表、滚动条落点
+void termInputRegression() {
+    // 鼠标上报：SGR / URXVT / X10 三种编码
+    terminput::Metrics m{};
+    m.cellW = 10; m.cellH = 20; m.cols = 80; m.rows = 24;
+    m.sgr = true;
+    check(terminput::mouseSequence(m, 0, true, 25, 45, true, false, false) == "\x1b[<4;3;3M",
+          "SGR mouse reports cb 4 (left+shift) at cell 3,3");
+    check(terminput::mouseSequence(m, 0, false, 25, 45, false, false, false) == "\x1b[<0;3;3m",
+          "SGR release uses the lowercase form");
+    m.sgr = false; m.urxvt = true;
+    check(terminput::mouseSequence(m, 3, true, 0, 0, false, false, true) == "\x1b[51;1;1M",
+          "URXVT offsets the button code by 32");
+    m.urxvt = false;
+    std::string expect = "\x1b[M";
+    expect.push_back(char(32 + 9));   // 中键 + alt
+    expect.push_back(char(32 + 2));
+    expect.push_back(char(32 + 2));
+    check(terminput::mouseSequence(m, 1, true, 15, 25, false, true, false) == expect,
+          "X10 packs press, column and row as 32+ bytes");
+    m.cols = 300; m.rows = 300;
+    const std::string saturated = terminput::mouseSequence(m, 0, true, 100000, 100000, false, false, false);
+    check(saturated.size() == 6 && static_cast<unsigned char>(saturated[4]) == 255 &&
+              static_cast<unsigned char>(saturated[5]) == 255,
+          "X10 coordinates saturate at the 223 limit");
+
+    // 特殊键：方向键双模式、功能键、编辑键与修饰组合
+    check(terminput::specialKeySequence(VK_UP, 1, false) == "\x1b[A" &&
+              terminput::specialKeySequence(VK_UP, 1, true) == "\x1bOA",
+          "arrows switch between CSI and SS3 with the application cursor mode");
+    check(terminput::specialKeySequence(VK_UP, 5, true) == "\x1b[1;5A",
+          "modified arrows use the CSI 1;mod form even in application mode");
+    check(terminput::specialKeySequence(VK_F5, 1, false) == "\x1b[15~" &&
+              terminput::specialKeySequence(VK_F5, 2, false) == "\x1b[15;2~",
+          "F5+ use tilde sequences and the modifier form");
+    check(terminput::specialKeySequence(VK_TAB, 2, false) == "\x1b[Z" &&
+              terminput::specialKeySequence(VK_TAB, 1, false) == "\t",
+          "Shift+Tab is the TUI reverse-switch, plain Tab a literal tab");
+    check(terminput::specialKeySequence(VK_RETURN, 3, false) == "\x1b\r" &&
+              terminput::specialKeySequence(VK_RETURN, 1, false) == "\r",
+          "Alt+Return prefixes ESC so the shell sees alt-enter");
+    check(terminput::specialKeySequence(VK_ESCAPE, 1, false) == "\x1b",
+          "plain Escape always goes to the remote");
+    const std::string nul = terminput::specialKeySequence(VK_SPACE, 5, false);
+    check(nul.size() == 1 && nul[0] == '\0', "Ctrl+Space sends NUL, the control-char form");
+    check(terminput::specialKeySequence(VK_SPACE, 1, false).empty() &&
+              terminput::specialKeySequence(VK_BACK, 1, false).empty(),
+          "plain Space and Backspace are left to WM_CHAR");
+    check(terminput::specialKeySequence(VK_PRIOR, 3, false) == "\x1b[5;3~" &&
+              terminput::specialKeySequence(VK_PRIOR, 1, false).empty(),
+          "modified PageUp goes to the remote, plain PageUp scrolls history");
+    check(terminput::modifierCode(false, false, false) == 1 &&
+              terminput::modifierCode(true, true, true) == 8,
+          "modifier codes follow the xterm bit layout");
+
+    // 命中几何：行号从回滚顶端数，列号夹在网格里，滚动条落点线性映射
+    terminput::Metrics v{};
+    v.cellW = 10; v.cellH = 20; v.cols = 80; v.rows = 24;
+    v.padX = 5; v.padY = 10; v.scrollback = 100; v.scrollOffset = 50;
+    check(terminput::lineIndexFromY(v, 10) == 50 && terminput::lineIndexFromY(v, 30) == 51 &&
+              terminput::lineIndexFromY(v, 0) == 50,
+          "line index counts from the top of the scrollback, not the viewport");
+    check(terminput::colFromX(v, 25) == 2 && terminput::colFromX(v, 100000) == 79 &&
+              terminput::colFromX(v, 0) == 0,
+          "column hits divide by cell width and clamp into the grid");
+    v.scrollback = 0;
+    check(terminput::scrollbarTargetOffset(v, 600, 300) == 0,
+          "with no scrollback the thumb target is the bottom");
+    v.scrollback = 100;
+    const int trackTop = dp(10);
+    const int trackH = std::max(dp(20), 600 - trackTop * 2);
+    const int rawThumb = trackH * 24 / (24 + 100);
+    const int thumbH = std::min(trackH, std::max(dp(26), rawThumb));
+    const int travel = std::max(1, trackH - thumbH);
+    check(terminput::scrollbarTargetOffset(v, 600, trackTop + thumbH / 2) == 0 &&
+              terminput::scrollbarTargetOffset(v, 600, trackTop + thumbH / 2 + travel) == 100 &&
+              terminput::scrollbarTargetOffset(v, 600, 0) == 0,
+          "the two ends of the thumb travel map to the scrollback bounds");
+    const int mid = terminput::scrollbarTargetOffset(v, 600, trackTop + thumbH / 2 + travel / 2);
+    check(mid >= 0 && mid <= 100, "the middle of the track stays inside the scrollback range");
+}
+
 void mainMenuRegression() {
     const auto items = buildMainMenu();
     check(items.size() == 8, "main menu keeps six groups, one separator and exit");
@@ -4424,6 +4506,7 @@ int main(int argc, char** argv) {
         splitterRegression();
         fsCollapseRegression();
         pasteFocusRegression();
+        termInputRegression();
         aiPanelPaintBench();
         {
             struct RestoreAiConfig {

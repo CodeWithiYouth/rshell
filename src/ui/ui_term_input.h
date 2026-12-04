@@ -1,0 +1,59 @@
+// ui_term_input.h - 终端输入编码与视图命中几何
+//
+// 鼠标上报序列（SGR / URXVT / X10 三种编码）、特殊键序列（方向 / 功能 / 编辑键
+// 及其修饰组合，xterm 约定）、输入法组字窗锚定、以及「鼠标落在哪」到
+// 「哪一格 / 回滚第几行 / 滚动条落点」的换算都归这里。
+//
+// 这一层不认 App：只收宿主抄好的视图度量（格宽格高、边距、回滚与鼠标模式）。
+// GetKeyState 轮询、sendInput、选区与剪贴板、搜索 / AI / 字体路由仍是策略，
+// 留在 gui_main.cpp。
+#pragma once
+
+#ifdef _WIN32
+
+#include <windows.h>
+
+#include <cstddef>
+#include <string>
+
+namespace rshell::terminput {
+
+// 编码与命中要的视图度量。格宽 / 格高的兜底值（8×18）在用到它的函数里统一生效。
+struct Metrics {
+    int cellW = 8, cellH = 18;
+    int cols = 0, rows = 0;        // 可见网格
+    int padX = 0, padY = 0;        // 终端内容边距
+    std::size_t scrollback = 0;    // 回滚行数
+    int scrollOffset = 0;          // 已往上翻的行数（0 = 贴底）
+    bool sgr = false;              // 鼠标 SGR 模式
+    bool urxvt = false;            // 鼠标 URXVT 模式
+};
+
+// 鼠标上报序列。button: 0 左、1 中、2 右、64/65 滚轮；x/y 是终端客户区像素坐标。
+std::string mouseSequence(const Metrics& m, int button, bool press, int x, int y,
+                          bool shift, bool alt, bool ctrl);
+
+// xterm 修饰键编码：1 + shift + 2*alt + 4*ctrl
+int modifierCode(bool shift, bool alt, bool ctrl);
+
+// 特殊键被本层消费时发给远端的序列；返回空串 = 不归这里管
+// （留给宿主处理或 WM_CHAR）。mod 是 modifierCode 的结果。
+std::string specialKeySequence(unsigned vk, int mod, bool applicationCursor);
+
+// 命中几何
+std::size_t lineIndexFromY(const Metrics& m, int y);  // y -> 回滚行号（0 = 最老一行）
+int colFromX(const Metrics& m, int x);                // x -> 格列（夹在 0..cols-1）
+int scrollbarTargetOffset(const Metrics& m, int clientBottom, int y);  // 滚动条落点 -> 回滚行数
+
+// IME 锚点：把组字窗和候选列表摆到终端当前光标格上
+struct ImeAnchor {
+    int cellW = 8, cellH = 18, padX = 0, padY = 0;
+    int cursorCol = 0, cursorRow = 0;
+    std::wstring composition;  // 当前组字串（候选区宽度按它算）
+    HFONT font = nullptr;      // 终端字体：组字串字体跟随它
+};
+void updateImePosition(HWND hwnd, const ImeAnchor& anchor);
+
+}  // namespace rshell::terminput
+
+#endif  // _WIN32

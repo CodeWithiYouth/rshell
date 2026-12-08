@@ -6,6 +6,7 @@
 
 #include "ui_metrics.h"          // dp()：滚动条滑块的最小 / 常规尺寸
 #include "ui_terminal_paint.h"   // compositionCells：组字串占几格
+#include "util.h"            // toUtf8：Alt+字符要转成 UTF-8
 
 namespace rshell::terminput {
 namespace {
@@ -112,6 +113,42 @@ std::string specialKeySequence(unsigned vk, int mod, bool applicationCursor) {
         default:
             return std::string();
     }
+}
+
+std::string altCharSequence(wchar_t wc) {
+    if (wc == 0x08) return "\x1b\x7f";  // Alt+Backspace
+    if (wc >= 0x20 && wc != 0x7F) return "\x1b" + toUtf8(std::wstring(1, wc));
+    return std::string();
+}
+
+bool charGate(wchar_t wc, bool ctrl, bool alt) {
+    if (ctrl && !alt && wc >= 0x20 && wc != 0x7F) return true;
+    if (wc == 0x09 || wc == 0x0D || wc == 0x1B) return true;
+    return wc == 0x20 && ctrl;
+}
+
+int motionButtonCode(bool buttonMode, bool anyMode, WPARAM wp) {
+    if (!buttonMode && !anyMode) return -1;
+    if ((wp & MK_LBUTTON) != 0) return 32 + 0;
+    if ((wp & MK_MBUTTON) != 0) return 32 + 1;
+    if ((wp & MK_RBUTTON) != 0) return 32 + 2;
+    if (anyMode) return 35;
+    return -1;
+}
+
+std::wstring SurrogatePair::feed(wchar_t wc) {
+    if (wc >= 0xD800 && wc <= 0xDBFF) {
+        pending = wc;
+        return std::wstring();
+    }
+    if (pending != 0) {
+        std::wstring pair;
+        pair.push_back(pending);
+        pair.push_back(wc);
+        pending = 0;
+        return pair;
+    }
+    return std::wstring(1, wc);
 }
 
 std::size_t lineIndexFromY(const Metrics& m, int y) {

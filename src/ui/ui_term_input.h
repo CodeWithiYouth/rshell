@@ -40,6 +40,25 @@ int modifierCode(bool shift, bool alt, bool ctrl);
 // （留给宿主处理或 WM_CHAR）。mod 是 modifierCode 的结果。
 std::string specialKeySequence(unsigned vk, int mod, bool applicationCursor);
 
+// Alt+字符：发 ESC 前缀（readline / TUI 常用）。空串 = 不归这里管。
+std::string altCharSequence(wchar_t wc);
+
+// WM_CHAR 该不该吞掉：Ctrl 仍按住且字符可见（Ctrl+数字/符号派生出来的，
+// 不该当普通输入；带 Alt 的是 AltGr，必须放行；0x7F 是 Ctrl+Backspace，
+// 留给宿主发 ^H）、Tab/回车/ESC 已在 WM_KEYDOWN 处理过、Ctrl+空格。
+bool charGate(wchar_t wc, bool ctrl, bool alt);
+
+// 鼠标上报模式下的拖动移动：发哪颗按钮码（32+0/32+1/32+2 拖动、35 无键移动）；
+// -1 = 不发。buttonMode = Button/Any 模式，anyMode = Any 模式（连无键移动也报）。
+int motionButtonCode(bool buttonMode, bool anyMode, WPARAM wp);
+
+// WM_CHAR 代理对累加器：高位代理先到、低位代理凑成整对。
+struct SurrogatePair {
+    wchar_t pending = 0;
+    // 喂一个 wchar_t：返回完整字符（或单字符）；空 = 还在等低位代理。
+    std::wstring feed(wchar_t wc);
+};
+
 // 命中几何
 std::size_t lineIndexFromY(const Metrics& m, int y);  // y -> 回滚行号（0 = 最老一行）
 int colFromX(const Metrics& m, int x);                // x -> 格列（夹在 0..cols-1）

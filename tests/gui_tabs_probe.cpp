@@ -2504,6 +2504,49 @@ void termInputRegression() {
           "double-click selects the whole line");
 }
 
+// 终端字符输入编码：Alt+字符、WM_CHAR 门控、代理对累加、拖动移动按钮码
+void termCharRegression() {
+    check(terminput::altCharSequence(0x08) == "\x1b\x7f",
+          "Alt+Backspace sends ESC followed by DEL");
+    check(terminput::altCharSequence(L'a') == "\x1b" "a",
+          "Alt+printable sends the ESC prefix plus the UTF-8 character");
+    check(terminput::altCharSequence(0x7F).empty() && terminput::altCharSequence(0x09).empty(),
+          "Ctrl+Backspace and Tab are not Alt characters");
+
+    check(terminput::charGate(L'0', true, false),
+          "Ctrl plus a visible character is swallowed");
+    check(!terminput::charGate(L'@', true, true),
+          "AltGr (Ctrl+Alt) passes through");
+    check(!terminput::charGate(0x7F, true, false),
+          "Ctrl+Backspace is left for the host to send ^H");
+    check(terminput::charGate(0x09, false, false) && terminput::charGate(0x0D, false, false) &&
+              terminput::charGate(0x1B, false, false),
+          "Tab, Enter and ESC are already handled in WM_KEYDOWN");
+    check(terminput::charGate(0x20, true, false) && !terminput::charGate(0x20, false, false),
+          "Ctrl+Space is swallowed, plain space is not");
+    check(!terminput::charGate(L'a', false, false), "plain characters pass through");
+
+    terminput::SurrogatePair pair;
+    check(pair.feed(0xD83C).empty(), "a lone high surrogate waits for its low half");
+    const std::wstring emoji = pair.feed(0xDF00);
+    check(emoji.size() == 2 && emoji[0] == 0xD83C && emoji[1] == 0xDF00,
+          "the low surrogate completes the pair");
+    check(pair.feed(L'x') == std::wstring(L"x"),
+          "after the pair, single characters pass through");
+
+    check(terminput::motionButtonCode(true, true, MK_LBUTTON) == 32,
+          "dragging the left button reports 32");
+    check(terminput::motionButtonCode(true, true, MK_MBUTTON) == 33 &&
+              terminput::motionButtonCode(true, true, MK_RBUTTON) == 34,
+          "middle and right drags report 33 and 34");
+    check(terminput::motionButtonCode(true, true, 0) == 35,
+          "Any mode reports bare motion as 35");
+    check(terminput::motionButtonCode(true, false, 0) == -1,
+          "Button mode without a button held sends nothing");
+    check(terminput::motionButtonCode(false, false, MK_LBUTTON) == -1,
+          "no reporting mode sends nothing");
+}
+
 // 标签条导航与命中映射：循环回绕、加号/前后箭头命中与滚动夹取、活动任务计数、窗口标题文案
 void tabNavRegression() {
     check(tabsui::cycleIndex(0, 1, 3) == 1 && tabsui::cycleIndex(2, 1, 3) == 0,
@@ -4898,6 +4941,7 @@ int main(int argc, char** argv) {
         fsCollapseRegression();
         pasteFocusRegression();
         termInputRegression();
+        termCharRegression();
         connectionPlanRegression();
         hostKeyRegression();
         layoutRegression();

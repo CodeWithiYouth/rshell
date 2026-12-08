@@ -381,6 +381,8 @@ struct App : SessionState {
     // 不拦的话 Ctrl+V 会粘两次、有选区时 Ctrl+C 会"复制 + 发 ^C"。
     // 存的是要吞掉的字符码，只有真正匹配才吞，避免误伤下一次正常输入。
     int swallowChar = -1;
+    // WM_CHAR 代理对累加器：高位代理先到、低位代理凑成整对
+    terminput::SurrogatePair surrogate;
 
     // ---- 输入法组字串 ----
     // 组字串由终端自己画（见 ui_terminal_paint.cpp）：输入法自带的组字窗口正好
@@ -1189,14 +1191,9 @@ LRESULT CALLBACK terminalProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_SYSCHAR: {
             // Alt+字符：发 ESC 前缀（readline / TUI 常用）
-            wchar_t wc = static_cast<wchar_t>(wp);
-            if (wc == 0x08) {  // Alt+Backspace
-                sendInput("\x1b\x7f");
-                return 0;
-            }
-            if (wc >= 0x20 && wc != 0x7F) {
-                std::wstring one(1, wc);
-                sendInput(std::string("\x1b") + toUtf8(one));
+            const std::string seq = terminput::altCharSequence(static_cast<wchar_t>(wp));
+            if (!seq.empty()) {
+                sendInput(seq);
                 return 0;
             }
             break;
@@ -1212,13 +1209,8 @@ LRESULT CALLBACK terminalProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app.swallowChar = -1;
                 if (static_cast<int>(wc) == swallow) return 0;
             }
-            // Ctrl 仍按住且字符是可见字符：这是 Ctrl+数字/符号（缩放用的 Ctrl+0 / Ctrl+=）
-            // 派生出来的，不该当普通输入发给远端。带 Alt 的是 AltGr（如德语键盘的 @），
-            // 必须放行；0x7F 是 Ctrl+Backspace，要留给下面的分支发 ^H。
-            if (ctrl && !alt && wc >= 0x20 && wc != 0x7F) return 0;
-            // 这些键已在 WM_KEYDOWN 中处理，避免重复发送
-            if (wc == 0x09 || wc == 0x0D || wc == 0x1B) return 0;
-            if (wc == 0x20 && ctrl) return 0;
+            // Ctrl 派生字符与已在 WM_KEYDOWN 处理过的键：吞掉（AltGr 放行，见 charGate）
+            if (terminput::charGate(wc, ctrl, alt)) return 0;
             if (wc == 0x08) {  // Backspace → DEL（终端约定）
                 sendInput("\x7f");
                 return 0;
@@ -1243,21 +1235,8 @@ LRESULT CALLBACK terminalProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 doSelectAll();
                 return 0;
             }
-            static wchar_t pendingHigh = 0;
-            if (wc >= 0xD800 && wc <= 0xDBFF) {
-                pendingHigh = wc;
-                return 0;
-            }
-            if (pendingHigh != 0) {
-                std::wstring pair;
-                pair.push_back(pendingHigh);
-                pair.push_back(wc);
-                pendingHigh = 0;
-                writeWideInput(pair);
-                return 0;
-            }
-            std::wstring one(1, wc);
-            writeWideInput(one);
+            const std::wstring ch = g_app.surrogate.feed(wc);
+            if (!ch.empty()) writeWideInput(ch);
             return 0;
         }
         case WM_IME_STARTCOMPOSITION:
@@ -1394,22 +1373,9 @@ LRESULT CALLBACK terminalProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (mouseReportingActive() && !g_app.selecting) {
                 const MouseMode mode = g_app.termData.mouseMode();
-                if (mode == MouseMode::Button || mode == MouseMode::Any) {
-                    const int x = GET_X_LPARAM(lp);
-                    const int y = GET_Y_LPARAM(lp);
-                    const bool left = (wp & MK_LBUTTON) != 0;
-                    const bool middle = (wp & MK_MBUTTON) != 0;
-                    const bool right = (wp & MK_RBUTTON) != 0;
-                    if (left) {
-                        sendMouse(32 + 0, true, x, y);  // 拖动
-                    } else if (middle) {
-                        sendMouse(32 + 1, true, x, y);
-                    } else if (right) {
-                        sendMouse(32 + 2, true, x, y);
-                    } else if (mode == MouseMode::Any) {
-                        sendMouse(35, true, x, y);  // 无按键移动
-                    }
-                }
+                const int code = terminput::motionButtonCode(
+                    mode == MouseMode::Button || mode == MouseMode::Any, mode == MouseMode::Any, wp);
+                if (code >= 0) sendMouse(code, true, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
                 return 0;
             }
             if (!g_app.selecting) return 0;

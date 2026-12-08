@@ -102,6 +102,11 @@ std::size_t failedCount(const Panel& panel) {
 
 bool hasFinished(const Panel& panel) { return activeCount(panel) < panel.tasks.size(); }
 
+bool retryable(const Task& task) {
+    return !task.localPath.empty() && !task.sessionKey.empty() && !task.drag &&
+           (task.state == State::Failed || task.state == State::Cancelled);
+}
+
 Task* find(Panel& panel, const std::string& remote, bool upload, bool activeOnly,
            const std::shared_ptr<std::atomic<bool>>& cancel) {
     for (auto it = panel.tasks.rbegin(); it != panel.tasks.rend(); ++it) {
@@ -176,6 +181,18 @@ void clearFinished(Panel& panel) {
     relayout();
 }
 
+std::vector<Task*> markActive(Panel& panel, State failed, const std::string& error,
+                              bool respectCancel) {
+    std::vector<Task*> touched;
+    for (auto& task : panel.tasks) {
+        if (!active(task)) continue;
+        task.state = respectCancel && task.cancel && task.cancel->load() ? State::Cancelled : failed;
+        task.error = error;
+        touched.push_back(&task);
+    }
+    return touched;
+}
+
 // ---------------------------------------------------------------- 几何 / 命中
 
 Layout panelLayout(const Panel& panel, HWND hwnd) {
@@ -222,6 +239,16 @@ bool scrollPanel(Panel& panel, HWND hwnd, const POINT& screen, int delta) {
 }
 
 // ---------------------------------------------------------------- 文案 / 绘制
+
+std::wstring detailText(const Task& task) {
+    std::wstring text = (task.upload ? L"上传：" : L"下载：") + task.name +
+                        L"\n远端：" + toWide(task.remote);
+    if (!task.sessionKey.empty())
+        text += L"\n会话：" + toWide(task.sessionKey.substr(0, task.sessionKey.find('\n')));
+    if (!task.localPath.empty()) text += L"\n本地：" + toWide(task.localPath);
+    if (!task.error.empty()) text += L"\n\n" + toWide(task.error);
+    return text;
+}
 
 std::wstring chipText(const Panel& panel) {
     std::size_t activeTasks = 0;

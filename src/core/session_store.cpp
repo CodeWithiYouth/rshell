@@ -13,6 +13,11 @@ std::string defaultPath() { return settingsPath("RSHELL_SESSIONS", ".rshell/sess
 
 }  // namespace
 
+std::string sessionKey(const Session& session) {
+    return session.name + "\n" + session.host + "\n" + std::to_string(session.port) +
+           "\n" + session.user;
+}
+
 SessionStore SessionStore::load(const std::string& path) {
     SessionStore store;
     store.path_ = path.empty() ? defaultPath() : path;

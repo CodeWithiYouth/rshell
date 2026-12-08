@@ -54,6 +54,10 @@ int maxScroll(const View& view, HWND hwnd);
 int indexAt(const View& view, HWND hwnd, int x, int y);
 int ensureVisible(const View& view, int index, HWND hwnd);  // 返回滚过去之后的位置
 
+// 目录刷新后按名字把选中找回来（同名的条目还在就接着选它）；名字为空或已经
+// 不在了返回 -1。
+int findByName(const std::vector<RemoteEntry>& entries, const std::string& name);
+
 // 连接失败时面板底部那颗「重试文件连接」；右不比左大 = 不该画。
 // 纯几何版本从客户区矩形算；带 hwnd 的版本只是替你先量好尺寸。
 RECT retryButton(const State& state, const RECT& rc);

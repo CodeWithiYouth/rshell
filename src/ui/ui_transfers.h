@@ -81,6 +81,10 @@ std::size_t activeCount(const Panel& panel);
 std::size_t failedCount(const Panel& panel);
 bool hasFinished(const Panel& panel);
 
+// 这一项还能不能重传 / 续传：要有本地路径、记得是哪个会话发起的、不是拖放
+// 来的（拖放落点由资源管理器决定），并且已经停在失败或已取消上。
+bool retryable(const Task& task);
+
 // 从后往前找：同名文件重复传输时，进度事件应该落在最新那一项上；上传和下载可能同时指向
 // 同一个远端路径，方向也必须对得上。activeOnly=false 时已结束的任务也算。
 Task* find(Panel& panel, const std::string& remote, bool upload, bool activeOnly = true,
@@ -96,6 +100,12 @@ int add(Panel& panel, const std::string& remote, const std::wstring& name, std::
 bool cancelTask(Panel& panel, int id);
 // 「清除已结束」：把非进行中的任务全删掉，删空了就收起面板
 void clearFinished(Panel& panel);
+
+// 连接断了：还在跑的传输不可能再动，全部收成终态，免得列表里挂着永远不会动的项。
+// respectCancel = 取消开关已经扳过的记成 Cancelled，其余记成 failed。
+// 返回被收掉的项（指针在 tasks 里稳定），宿主按 upload 决定要不要收尾本地编辑。
+std::vector<Task*> markActive(Panel& panel, State failed, const std::string& error,
+                              bool respectCancel);
 int maxScroll(const Panel& panel);  // 列表最多能滚到第几项
 
 // ---------------------------------------------------------------- 几何 / 命中
@@ -137,6 +147,10 @@ bool scrollPanel(Panel& panel, HWND hwnd, const POINT& screen, int delta);
 // ---------------------------------------------------------------- 文案 / 绘制
 
 std::wstring chipText(const Panel& panel);
+
+// 「传输详情」卡片的正文：方向 + 文件名 + 远端路径，再按手头有的信息追加
+// 会话（只取标识里的会话名）、本地路径和错误。
+std::wstring detailText(const Task& task);
 void drawChip(HDC dc, const Panel& panel, const RECT& rc, bool hover, const Fonts& fonts);
 void drawPanel(HDC dc, const Panel& panel, HWND hwnd, const Fonts& fonts);
 

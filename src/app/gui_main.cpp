@@ -2772,9 +2772,7 @@ void retryFileChannel() {
 // 否则会把文件下到另一台机器上。
 std::string currentSessionKey() {
     const Session* session = g_app.store.find(g_app.currentSession);
-    return session ? session->name + "\n" + session->host + "\n" +
-                        std::to_string(session->port) + "\n" + session->user
-                   : std::string();
+    return session ? sessionKey(*session) : std::string();
 }
 
 // 展开/收起、任务增减之后调用：重排窗口并重画
@@ -2813,12 +2811,8 @@ void showTransferDetails(int id) {
     MessageSpec spec;
     spec.kind = task.state == transfersui::State::Failed ? 1 : 0;
     spec.title = L"传输详情";
-    spec.text = (task.upload ? L"上传：" : L"下载：") + task.name + L"\n远端：" + toWide(task.remote);
-    if (!task.sessionKey.empty()) spec.text += L"\n会话：" + toWide(task.sessionKey.substr(0, task.sessionKey.find('\n')));
-    if (!task.localPath.empty()) spec.text += L"\n本地：" + toWide(task.localPath);
-    if (!task.error.empty()) spec.text += L"\n\n" + toWide(task.error);
-    const bool retryable = !task.localPath.empty() && !task.sessionKey.empty() && !task.drag &&
-        (task.state == transfersui::State::Failed || task.state == transfersui::State::Cancelled);
+    spec.text = transfersui::detailText(task);
+    const bool retryable = transfersui::retryable(task);
     if (!retryable) { spec.buttons = {L"关闭"}; showMessage(spec); return; }
     spec.buttons = {L"重新传输", L"续传", L"关闭"};
     spec.defaultIndex = 2;
@@ -2852,11 +2846,8 @@ void stopRemoteFs() {
         if (transfersui::active(task) && task.cancel) task.cancel->store(true);
     if (g_app.fsConnectionId) retireRemoteFs(g_app);
     // 连接没了，还在跑的传输不可能继续：全部标成失败，避免列表里挂着永远不会动的项
-    for (auto& task : g_app.transfers.tasks) {
-        if (!transfersui::active(task)) continue;
-        task.state = transfersui::State::Failed;
-        task.error = "连接中断，传输未完成";
-    }
+    transfersui::markActive(g_app.transfers, transfersui::State::Failed, "连接中断，传输未完成",
+                            /*respectCancel=*/false);
     g_app.fsReady = false;
     g_app.fsFailed = false;
     g_app.fsRecoveryPending = false;
@@ -2967,14 +2958,10 @@ void handleFsEvent(const FsEvent& event) {
             g_app.fsError = event.message;
             g_app.fsRecoveryPending = false;
             g_app.fsPendingUploads = 0;
-            for (auto& task : g_app.transfers.tasks) {
-                if (!transfersui::active(task)) continue;
-                task.state = task.cancel && task.cancel->load() ? transfersui::State::Cancelled
-                                                                : transfersui::State::Failed;
-                task.error = event.message;
-                if (task.upload) edit::finishUpload(task.remote, false);
-                else edit::finishDownload(task.remote, false);
-            }
+            for (transfersui::Task* task : transfersui::markActive(
+                     g_app.transfers, transfersui::State::Failed, event.message, /*respectCancel=*/true))
+                if (task->upload) edit::finishUpload(task->remote, false);
+                else edit::finishDownload(task->remote, false);
             if (g_app.aiTab && foregroundSession()) g_app.aiTab->refreshHost();
             setStatus(L"文件通道连接失败，可在文件面板重试", true);
             break;
@@ -2988,13 +2975,7 @@ void handleFsEvent(const FsEvent& event) {
             g_app.fsEntries = event.entries;
             g_app.fsError.clear();
             g_app.fsQuietPath.clear();
-            g_app.fsSel = -1;
-            for (std::size_t i = 0; i < g_app.fsEntries.size(); ++i) {
-                if (!previous.empty() && g_app.fsEntries[i].name == previous) {
-                    g_app.fsSel = static_cast<int>(i);
-                    break;
-                }
-            }
+            g_app.fsSel = filelistui::findByName(g_app.fsEntries, previous);
             g_app.fsScroll = std::clamp(g_app.fsScroll, 0, fileListMaxScroll());
             break;
         }

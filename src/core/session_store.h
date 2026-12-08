@@ -27,6 +27,10 @@ struct Session {
     int keepAliveSec = 30;
 };
 
+// 这条会话的标识：名\n主机\n端口\n用户。传输任务拿它认「是谁发起的」，
+// 重传前要对一遍，免得把文件下到另一台机器上。
+std::string sessionKey(const Session& session);
+
 class SessionStore {
 public:
     // path 为空时使用 ~/.rshell/sessions.ini（可用 RSHELL_SESSIONS 覆盖）

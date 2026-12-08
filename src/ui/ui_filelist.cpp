@@ -161,6 +161,13 @@ int indexAt(const View& view, HWND hwnd, int x, int y) {
     return index;
 }
 
+int findByName(const std::vector<RemoteEntry>& entries, const std::string& name) {
+    if (name.empty()) return -1;
+    for (std::size_t i = 0; i < entries.size(); ++i)
+        if (entries[i].name == name) return static_cast<int>(i);
+    return -1;
+}
+
 int ensureVisible(const View& view, int index, HWND hwnd) {
     if (!hwnd || index < 0 || !view.entries ||
         index >= static_cast<int>(view.entries->size())) return view.scroll;

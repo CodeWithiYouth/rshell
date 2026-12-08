@@ -2592,6 +2592,82 @@ void tabNavRegression() {
           "a terminal title appends after the session name");
 }
 
+// 文件通道收尾与选中找回：可重传判定、详情文案、断线收尾、按名找回选中、会话标识
+void fileChannelRegression() {
+    transfersui::Task task;
+    task.localPath = "/home/me/notes.txt";
+    task.sessionKey = "work\n10.0.0.1\n22\nme";
+    task.state = transfersui::State::Failed;
+    check(transfersui::retryable(task), "a failed transfer with a local path can be retried");
+    task.state = transfersui::State::Cancelled;
+    check(transfersui::retryable(task), "a cancelled transfer can be resumed");
+    task.state = transfersui::State::Active;
+    check(!transfersui::retryable(task), "a running transfer is not retryable");
+    task.state = transfersui::State::Failed;
+    task.drag = true;
+    check(!transfersui::retryable(task), "a drag-out copy has no local path to retry from");
+    task.drag = false;
+    task.sessionKey.clear();
+    check(!transfersui::retryable(task), "without the originating session it cannot be retried");
+
+    transfersui::Task detail;
+    detail.upload = true;
+    detail.name = L"notes.txt";
+    detail.remote = "/home/me/notes.txt";
+    detail.sessionKey = "work\n10.0.0.1\n22\nme";
+    detail.localPath = "C:/Users/me/notes.txt";
+    detail.error = "磁盘满";
+    const std::wstring text = transfersui::detailText(detail);
+    check(text.find(L"上传：notes.txt") == 0 &&
+              text.find(L"\n远端：/home/me/notes.txt") != std::wstring::npos,
+          "the detail card leads with the direction, the file and the remote path");
+    check(text.find(L"\n会话：work") != std::wstring::npos &&
+              text.find(L"\n本地：C:/Users/me/notes.txt") != std::wstring::npos &&
+              text.find(L"\n\n磁盘满") != std::wstring::npos,
+          "the session line keeps only the session name and the error closes the card");
+    check(transfersui::detailText(transfersui::Task{}) == L"下载：\n远端：",
+          "an empty task still gets the download header");
+
+    transfersui::Panel panel;
+    check(transfersui::markActive(panel, transfersui::State::Failed, "断了", false).empty(),
+          "an empty panel has nothing to close out");
+    transfersui::Task running;
+    running.state = transfersui::State::Active;
+    panel.tasks.push_back(running);
+    transfersui::Task finished;
+    finished.state = transfersui::State::Done;
+    panel.tasks.push_back(finished);
+    const auto closed = transfersui::markActive(panel, transfersui::State::Failed, "断了", false);
+    check(closed.size() == 1 && closed[0] == &panel.tasks[0] &&
+              panel.tasks[0].state == transfersui::State::Failed &&
+              panel.tasks[0].error == "断了" && panel.tasks[1].state == transfersui::State::Done,
+          "closing out only touches the tasks that are still running");
+    transfersui::Task cancelled;
+    cancelled.state = transfersui::State::Active;
+    cancelled.cancel = std::make_shared<std::atomic<bool>>(true);
+    panel.tasks.push_back(cancelled);
+    const auto closedAgain =
+        transfersui::markActive(panel, transfersui::State::Failed, "断了", true);
+    check(closedAgain.size() == 1 && closedAgain[0] == &panel.tasks[2] &&
+              panel.tasks[2].state == transfersui::State::Cancelled,
+          "a task whose cancel flag is already set closes as cancelled");
+
+    std::vector<RemoteEntry> entries(2);
+    entries[0].name = "a.txt";
+    entries[1].name = "b.txt";
+    check(filelistui::findByName(entries, "b.txt") == 1, "the selection follows the same name");
+    check(filelistui::findByName(entries, "c.txt") == -1 && filelistui::findByName(entries, "") == -1,
+          "a name that is gone, or an empty one, selects nothing");
+
+    Session session;
+    session.name = "work";
+    session.host = "10.0.0.1";
+    session.port = 2222;
+    session.user = "me";
+    check(sessionKey(session) == "work\n10.0.0.1\n2222\nme",
+          "the session key is name, host, port and user on separate lines");
+}
+
 // 顶部会话标签条：容量与溢出导航的几何、命中下标、滚动夹紧
 void sessionTabsRegression() {
     tabsui::State state;
@@ -4947,6 +5023,7 @@ int main(int argc, char** argv) {
         layoutRegression();
         sessionTabsRegression();
         tabNavRegression();
+        fileChannelRegression();
         fontSetRegression();
         proxyApplyRegression();
         dndRegression();

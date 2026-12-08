@@ -360,14 +360,6 @@ struct App : SessionState {
     // 终端双缓冲（ui_gdi.h）：尺寸不变时复用同一块位图
     ui::BackBuffer termBackBuffer;
 
-    // 字形回退：主字体缺字时按 Unicode 码点挑选回退字体（避免 TUI 边框/CJK 错位）
-    std::vector<HFONT> fallbackFonts;
-    std::vector<HFONT> fallbackFontsBold;
-    std::vector<std::wstring> fallbackNames;  // 与上面两条链一一对应（用于 emoji 特判）
-    std::unordered_map<std::uint32_t, HFONT> glyphFontCache;
-    // 各字体的 cmap 覆盖区间（含端点），用于判定“这个字体有没有该字的字形”
-    std::unordered_map<HFONT, std::vector<std::pair<char32_t, char32_t>>> glyphRanges;
-
     // ---- 自绘布局状态 ----
     int titleH = 0;
     int statusH = 0;
@@ -644,69 +636,22 @@ BinaryFile* terminalDump() {
 
 // ---------------------------------------------------------------- 字体与绘制
 
-// 创建回退字体：字体没装就返回 nullptr（CreateFontIndirect 会静默换成别的字体）。
-// 「字体到底装没装」的探测在 ui_fonts.cpp（中文系统的本地化名靠 EnumFontFamiliesEx 吃别名）。
-HFONT createFontChecked(int pixelSize, int weight, const wchar_t* face) {
-    HWND probe = g_app.term ? g_app.term : g_app.main;
-    HDC dc = GetDC(probe);
-    const bool available = ui::faceAvailable(dc, face);
-    ReleaseDC(probe, dc);
-    return available ? ui::makeFont(pixelSize, weight, face) : nullptr;
-}
-
-HFONT fontForChar(HDC dc, char32_t ch, bool bold);  // 定义在下面；交出去给 ui_terminal_paint
-
+// 整套字体的创建、回退链与挑字缓存在 ui_fonts.cpp；这里只把句柄和度量抄进 App，
+// 再把字体重建后的结果交给对话框层和终端绘制层。
 void createFonts() {
-    if (g_app.font) DeleteObject(g_app.font);
-    if (g_app.fontBold) DeleteObject(g_app.fontBold);
-    if (g_app.uiFont) DeleteObject(g_app.uiFont);
-    if (g_app.uiFontBold) DeleteObject(g_app.uiFontBold);
-    if (g_app.titleFont) DeleteObject(g_app.titleFont);
-    if (g_app.tinyFont) DeleteObject(g_app.tinyFont);
-    for (HFONT f : g_app.fallbackFonts) DeleteObject(f);
-    for (HFONT f : g_app.fallbackFontsBold) DeleteObject(f);
-    g_app.fallbackFonts.clear();
-    g_app.fallbackFontsBold.clear();
-    g_app.fallbackNames.clear();
-    g_app.glyphFontCache.clear();
-    g_app.glyphRanges.clear();
-
-    // 终端主字体：Consolas，固定字宽（列对齐靠它）
-    g_app.font = ui::makeFont(dp(g_app.fontSize), FW_NORMAL, L"Consolas", true);
-    g_app.fontBold = ui::makeFont(dp(g_app.fontSize), FW_BOLD, L"Consolas", true);
-
-    // 回退字体链：符号 → emoji → 中日韩。Consolas 缺 ❯▶⏵ 之类的 dingbat，
-    // 缺字形时若仍用主字体绘制，GDI 只会画 .notdef 方框（看起来像“？”）。
-    static const wchar_t* kFallbacks[] = {
-        L"Segoe UI Symbol", L"Segoe UI Emoji", L"Microsoft YaHei", L"MS Gothic", L"SimSun"};
-    for (const wchar_t* face : kFallbacks) {
-        g_app.fallbackFonts.push_back(createFontChecked(dp(g_app.fontSize), FW_NORMAL, face));
-        g_app.fallbackFontsBold.push_back(createFontChecked(dp(g_app.fontSize), FW_BOLD, face));
-        g_app.fallbackNames.emplace_back(face);
-    }
-
-    // 界面字体：Segoe UI（中文自动落到系统字体链接的雅黑），
-    // 另外两份用于标题与次级说明，避免所有文字一个粗细没有层次。
-    g_app.uiFont = ui::makeFont(dp(13), FW_NORMAL, L"Segoe UI");
-    g_app.uiFontBold = ui::makeFont(dp(13), FW_SEMIBOLD, L"Segoe UI");
-    g_app.titleFont = ui::makeFont(dp(14), FW_SEMIBOLD, L"Segoe UI");
-    g_app.tinyFont = ui::makeFont(dp(11), FW_NORMAL, L"Segoe UI");
-
-    HDC dc = GetDC(g_app.term ? g_app.term : g_app.main);
-    HGDIOBJ old = SelectObject(dc, g_app.font);
-    TEXTMETRICW tm{};
-    GetTextMetricsW(dc, &tm);
-    g_app.cellH = tm.tmHeight > 0 ? tm.tmHeight : g_app.fontSize + 4;
-    g_app.ascent = tm.tmAscent;
-    SIZE sz{};
-    GetTextExtentPoint32W(dc, L"M", 1, &sz);
-    g_app.cellW = sz.cx > 0 ? sz.cx : g_app.fontSize / 2;
-
-    // 界面字体的行高：对话框里的单行输入框用它算垂直居中位置
-    g_app.uiTextH = ui::textHeight(dc, g_app.uiFont, dp(16));
-
-    SelectObject(dc, old);
-    ReleaseDC(g_app.term ? g_app.term : g_app.main, dc);
+    ui::FontMetrics metrics;
+    const ui::FontSet set =
+        ui::createFontSet(g_app.term ? g_app.term : g_app.main, g_app.fontSize, metrics);
+    g_app.font = set.mono;
+    g_app.fontBold = set.monoBold;
+    g_app.uiFont = set.ui;
+    g_app.uiFontBold = set.uiBold;
+    g_app.titleFont = set.title;
+    g_app.tinyFont = set.tiny;
+    g_app.cellW = metrics.cellW;
+    g_app.cellH = metrics.cellH;
+    g_app.ascent = metrics.ascent;
+    g_app.uiTextH = metrics.uiTextH;
 
     // 对话框层与菜单层（ui_dialog.h / ui_menu.h）不认 App：字体与行高在字体重建时交给它们。
     // 尺寸缩放它们自己走 ui_metrics.h 的 dp()，这里不必再传一份 DPI（字号本来就跟着 DPI 重建）。
@@ -717,72 +662,12 @@ void createFonts() {
                         g_app.uiTextH);
 
     // 终端网格的绘制层（ui_terminal_paint.h）同理：字体重建后把字体挑选和兜底字体交过去。
-    // 字形缓存仍归这里（fontForChar 在绘制热路径上，别让它跨编译单元）。
+    // 挑字与字形缓存都在 ui_fonts.cpp；这里只交函数指针和两份主字体。
     termpaint::Host paintHost;
-    paintHost.fontFor = fontForChar;
+    paintHost.fontFor = ui::fontForChar;
     paintHost.mono = g_app.font;
     paintHost.monoBold = g_app.fontBold;
     termpaint::configure(paintHost);
-}
-
-// 字体是否包含该码点的字形。
-// 注意：不能用 GetGlyphIndicesW —— 它会按 DC 当前的代码页做字符集转换，
-// 在内存 DC 上会把中文之类的字符误判成“缺字形”（例如 YaHei 被判成没有“中”）。
-// 这里直接读字体的 cmap（GetFontUnicodeRanges），与代码页无关。
-bool fontHasGlyph(HDC dc, HFONT font, char32_t ch) {
-    if (!font || ch > 0xFFFF) return false;  // 补充平面字符走 emoji 特判
-    auto cached = g_app.glyphRanges.find(font);
-    if (cached == g_app.glyphRanges.end()) {
-        std::vector<std::pair<char32_t, char32_t>> ranges;
-        HGDIOBJ old = SelectObject(dc, font);
-        const UINT size = GetFontUnicodeRanges(dc, nullptr);
-        if (size > 0) {
-            std::vector<std::uint8_t> buf(size);
-            auto* set = reinterpret_cast<GLYPHSET*>(buf.data());
-            if (GetFontUnicodeRanges(dc, set) > 0) {
-                for (DWORD i = 0; i < set->cRanges; ++i) {
-                    const char32_t lo = set->ranges[i].wcLow;
-                    ranges.emplace_back(lo, lo + set->ranges[i].cGlyphs - 1);
-                }
-            }
-        }
-        SelectObject(dc, old);
-        cached = g_app.glyphRanges.emplace(font, std::move(ranges)).first;
-    }
-    for (const auto& range : cached->second) {
-        if (ch >= range.first && ch <= range.second) return true;
-    }
-    return false;
-}
-
-// 为某个码点选择字体（结果缓存），保证 TUI 边框/符号/中文都能正确显示
-HFONT fontForChar(HDC dc, char32_t ch, bool bold) {
-    if (ch < 0x80) return bold ? g_app.fontBold : g_app.font;
-    const std::uint32_t key = static_cast<std::uint32_t>(ch) | (bold ? 0x80000000u : 0u);
-    auto it = g_app.glyphFontCache.find(key);
-    if (it != g_app.glyphFontCache.end()) return it->second;
-
-    HFONT primary = bold ? g_app.fontBold : g_app.font;
-    const std::vector<HFONT>& chain = bold ? g_app.fallbackFontsBold : g_app.fallbackFonts;
-    HFONT chosen = nullptr;
-
-    if (ch <= 0xFFFF) {
-        if (fontHasGlyph(dc, primary, ch)) chosen = primary;
-        for (std::size_t i = 0; !chosen && i < chain.size(); ++i) {
-            if (chain[i] && fontHasGlyph(dc, chain[i], ch)) chosen = chain[i];
-        }
-    } else {
-        // 补充平面（emoji）：GetGlyphIndicesW 测不到，按字体职责挑选
-        for (std::size_t i = 0; i < chain.size() && i < g_app.fallbackNames.size() && !chosen; ++i) {
-            if (chain[i] && g_app.fallbackNames[i].find(L"Emoji") != std::wstring::npos) {
-                chosen = chain[i];
-            }
-        }
-    }
-    if (!chosen) chosen = primary;  // 都没字形时保留主字体（画出 .notdef，便于暴露缺字）
-
-    g_app.glyphFontCache[key] = chosen;
-    return chosen;
 }
 
 // ---------------------------------------------------------------- 主题与绘制原语
@@ -909,16 +794,6 @@ void paintTerminal(HWND hwnd) {
 }
 
 #ifdef RSHELL_ENABLE_DIAGNOSTICS
-// 取某个字体实际生效的字面名（用于诊断）
-std::wstring faceOfFont(HDC dc, HFONT font) {
-    if (!font) return L"<null>";
-    HGDIOBJ old = SelectObject(dc, font);
-    wchar_t name[LF_FACESIZE] = {0};
-    GetTextFaceW(dc, LF_FACESIZE, name);
-    SelectObject(dc, old);
-    return name;
-}
-
 // 离屏渲染：把抓到的原始输出画成 BMP，用于核对渲染结果（含下划线等属性）
 bool renderDumpToBmp(const std::wstring& dumpPath, const std::wstring& outPath, int cols,
                      int rows) {
@@ -967,7 +842,7 @@ bool renderDumpToBmp(const std::wstring& dumpPath, const std::wstring& outPath, 
             for (const Cell& cell : cells) {
                 if ((cell.flags & kFlagWideTail) || cell.ch < 0x80) continue;
                 if (!used.count(cell.ch)) {
-                    used[cell.ch] = faceOfFont(mem, fontForChar(mem, cell.ch, false));
+                    used[cell.ch] = ui::faceOfFont(mem, ui::fontForChar(mem, cell.ch, false));
                 }
             }
         }
@@ -6200,18 +6075,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             setCredentialVault(nullptr);  // 进程退出前断开后端，别留悬空指针
             g_app.vault.lock();           // 退出前把 DEK 抹掉，别留在进程内存里
             g_app.termBackBuffer.reset();
-            if (g_app.font) DeleteObject(g_app.font);
-            if (g_app.fontBold) DeleteObject(g_app.fontBold);
-            if (g_app.uiFont) DeleteObject(g_app.uiFont);
-            if (g_app.uiFontBold) DeleteObject(g_app.uiFontBold);
-            if (g_app.titleFont) DeleteObject(g_app.titleFont);
-            if (g_app.tinyFont) DeleteObject(g_app.tinyFont);
-            g_app.font = nullptr;
-            g_app.fontBold = nullptr;
-            g_app.uiFont = nullptr;
-            g_app.uiFontBold = nullptr;
-            g_app.titleFont = nullptr;
-            g_app.tinyFont = nullptr;
+            ui::releaseFonts();  // 整套字体与字形缓存都归 ui_fonts
+            g_app.font = g_app.fontBold = g_app.uiFont = g_app.uiFontBold =
+                g_app.titleFont = g_app.tinyFont = nullptr;
             PostQuitMessage(0);
             return 0;
         default:

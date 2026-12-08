@@ -3,6 +3,7 @@
 #include "../src/ai/md_render.h"
 #include "../src/ai/ai_settings.h"
 #include "../src/ui/ui_animation.h"
+#include "../src/ui/ui_fonts.h"
 #include "../src/ui/ui_session_tabs.h"
 #include <cmath>
 #include <fstream>
@@ -2542,6 +2543,27 @@ void sessionTabsRegression() {
           "the host hit gate covers the full tab row");
 }
 
+// 字体层：整套字体创建、字形挑字与缓存、诊断字面名
+void fontSetRegression() {
+    ui::FontMetrics metrics;
+    const ui::FontSet set = ui::createFontSet(g_app.main, 16, metrics);
+    check(set.mono && set.monoBold && set.ui && set.uiBold && set.title && set.tiny,
+          "creating a font set returns every terminal and UI face");
+    check(metrics.cellW > 0 && metrics.cellH > 0 && metrics.ascent > 0 && metrics.uiTextH > 0,
+          "font metrics are measured from the terminal font");
+    HDC dc = GetDC(g_app.main);
+    check(ui::fontForChar(dc, L'A', false) == set.mono &&
+              ui::fontForChar(dc, L'A', true) == set.monoBold,
+          "ASCII uses the primary terminal font in both weights");
+    const HFONT cjk = ui::fontForChar(dc, 0x4E2D, false);
+    check(cjk != nullptr && ui::fontForChar(dc, 0x4E2D, false) == cjk,
+          "a non-ASCII code point resolves once and stays cached");
+    check(!ui::faceOfFont(dc, set.mono).empty(), "the effective face name is queryable");
+    ReleaseDC(g_app.main, dc);
+    createFonts();  // 恢复 App 用的那一套，后面的绘制测试继续用
+    check(g_app.font != nullptr && g_app.uiFont != nullptr, "the app font set is rebuilt");
+}
+
 void mainMenuRegression() {
     const auto items = buildMainMenu();
     check(items.size() == 8, "main menu keeps six groups, one separator and exit");
@@ -4560,6 +4582,7 @@ int main(int argc, char** argv) {
         pasteFocusRegression();
         termInputRegression();
         sessionTabsRegression();
+        fontSetRegression();
         aiPanelPaintBench();
         {
             struct RestoreAiConfig {

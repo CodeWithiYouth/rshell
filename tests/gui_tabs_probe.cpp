@@ -4,6 +4,7 @@
 #include "../src/ai/ai_settings.h"
 #include "../src/ui/ui_animation.h"
 #include "../src/ui/ui_fonts.h"
+#include "../src/ui/ui_remote_edit.h"
 #include "../src/ui/ui_session_tabs.h"
 #include <cmath>
 #include <fstream>
@@ -2623,7 +2624,7 @@ void mainMenuRegression() {
                                                      : L"启动时检查更新 · 已关闭"),
           "the startup check toggle shows its state");
     check(tools[2].id == IDM_FS_EDITOR &&
-              tools[2].text == (g_app.editorPath.empty() ? L"选择文本编辑器…"
+              tools[2].text == (edit::state().editorPath.empty() ? L"选择文本编辑器…"
                                                          : L"更换文本编辑器…"),
           "the editor setting follows whether an editor was chosen");
     check(tools[3].separator, "MCP commands are separated from the update commands");
@@ -2673,8 +2674,8 @@ void fileEditRegression() {
     const bool savedReady = g_app.fsReady;
     const std::vector<RemoteEntry> savedEntries = g_app.fsEntries;
     const int savedSel = g_app.fsSel;
-    const std::wstring savedEditor = g_app.editorPath;
-    const std::vector<App::EditedFile> savedEdits = g_app.editedFiles;
+    const std::wstring savedEditor = edit::state().editorPath;
+    const std::vector<edit::File> savedEdits = edit::state().files;
     const std::wstring savedStatus = g_app.statusText;
     const bool savedStatusError = g_app.statusError;
     const ULONGLONG savedStatusUntil = g_app.statusUntil;
@@ -2691,7 +2692,7 @@ void fileEditRegression() {
     folder.mode = LIBSSH2_SFTP_S_IFDIR;
     g_app.fsEntries = {file, folder};
     g_app.fsSel = 0;
-    g_app.editorPath.clear();
+    edit::state().editorPath.clear();
 
     auto findItem = [](const std::vector<popup::Item>& items, int id) -> const popup::Item* {
         for (const auto& item : items) {
@@ -2771,7 +2772,7 @@ void fileEditRegression() {
     g_app.fsReady = true;
     items = buildFileContextMenu();
 
-    g_app.editorPath = L"C:\\Tools\\Notepad++.exe";
+    edit::state().editorPath = L"C:\\Tools\\Notepad++.exe";
     items = buildFileContextMenu();
     check(findItem(items, IDM_FS_EDIT_SYSTEM) != nullptr,
           "a configured editor still leaves a system-default escape hatch");
@@ -2783,12 +2784,12 @@ void fileEditRegression() {
     check(!findItem(items, IDM_FS_EDIT)->enabled, "directories cannot be edited as text");
 
     // 本地副本：不同目录的同名文件分开放，Windows 非法字符会被替换
-    check(editLocalName("/srv/a/con.txt") == L"_con.txt", "reserved device names are escaped");
-    check(editLocalName("/srv/a/we:ird?.txt") == L"we_ird_.txt",
+    check(edit::localName("/srv/a/con.txt") == L"_con.txt", "reserved device names are escaped");
+    check(edit::localName("/srv/a/we:ird?.txt") == L"we_ird_.txt",
           "Windows-illegal characters are replaced");
-    check(editLocalPathFor("/srv/a/notes.txt") != editLocalPathFor("/srv/b/notes.txt"),
+    check(edit::localPathFor("/srv/a/notes.txt") != edit::localPathFor("/srv/b/notes.txt"),
           "same-named files from different directories do not overwrite each other");
-    check(editLocalPathFor("/srv/a/notes.txt") == editLocalPathFor("/srv/a/notes.txt"),
+    check(edit::localPathFor("/srv/a/notes.txt") == edit::localPathFor("/srv/a/notes.txt"),
           "the local copy path is stable for the same remote file");
 
     // 文本判定：NUL 字节当二进制；普通文本可编辑
@@ -2808,15 +2809,15 @@ void fileEditRegression() {
         const char data[] = {'a', 'b', '\0', 'c', 'd'};
         out.write(data, sizeof(data));
     }
-    check(looksLikeTextFile(textFile), "plain text is accepted for editing");
-    check(!looksLikeTextFile(binaryFile), "binary content is rejected before opening an editor");
+    check(edit::looksLikeTextFile(textFile), "plain text is accepted for editing");
+    check(!edit::looksLikeTextFile(binaryFile), "binary content is rejected before opening an editor");
 
     // 回传状态机：成功更新基线；失败保留 dirty 并安排重试
     std::uint64_t size = 0;
     FILETIME write{};
-    check(readLocalFileState(textFile.wstring(), size, write), "read the local edit copy state");
-    g_app.editedFiles.clear();
-    App::EditedFile entry;
+    check(edit::readLocalFileState(textFile.wstring(), size, write), "read the local edit copy state");
+    edit::state().files.clear();
+    edit::File entry;
     entry.connectionId = g_app.connectionId;
     entry.remote = "/srv/app/main.c";
     entry.local = textFile.wstring();
@@ -2826,20 +2827,20 @@ void fileEditRegression() {
     entry.uploadWrite = write;
     entry.syncedSize = size;
     entry.syncedWrite = write;
-    g_app.editedFiles.push_back(entry);
-    check(finishEditUpload(entry.remote, true), "an active edit upload is completed");
-    check(!g_app.editedFiles.back().uploading && !g_app.editedFiles.back().dirty,
+    edit::state().files.push_back(entry);
+    check(edit::finishUpload(entry.remote, true), "an active edit upload is completed");
+    check(!edit::state().files.back().uploading && !edit::state().files.back().dirty,
           "a successful upload becomes the new baseline");
-    g_app.editedFiles.back().uploading = true;
-    check(finishEditUpload(entry.remote, false), "a failed upload is still owned by the edit session");
-    check(g_app.editedFiles.back().dirty &&
-              g_app.editedFiles.back().retryAt > GetTickCount64(),
+    edit::state().files.back().uploading = true;
+    check(edit::finishUpload(entry.remote, false), "a failed upload is still owned by the edit session");
+    check(edit::state().files.back().dirty &&
+              edit::state().files.back().retryAt > GetTickCount64(),
           "a failed upload keeps the local change and schedules a retry");
 
-    g_app.editedFiles.clear();
+    edit::state().files.clear();
     fs::remove_all(root, ec);
-    g_app.editedFiles = savedEdits;
-    g_app.editorPath = savedEditor;
+    edit::state().files = savedEdits;
+    edit::state().editorPath = savedEditor;
     g_app.fsEntries = savedEntries;
     g_app.fsSel = savedSel;
     g_app.fsReady = savedReady;
@@ -4557,6 +4558,7 @@ int main(int argc, char** argv) {
         mcpui::configureServer(mcpSettingsHost());
         // 传输面板同理：状态栏高度、会话标识、重排和状态栏文案
         transfersui::configure(transfersHost());
+        edit::configure(editHost());
         tweenRegression();
         stateRegression();
         shellOutputBufferRegression();

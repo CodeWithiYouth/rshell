@@ -75,6 +75,7 @@
 #include "ui_transfers.h"   // 传输面板：任务表、几何、命中、绘制
 #include "ui_post.h"
 #include "ui_prompt.h"
+#include "ui_remote_edit.h"   // 远端文件的本地编辑副本与自动回传状态机
 #include "ui_secrets.h"
 #include "ui_session_tabs.h"  // 顶部会话标签条：布局、命中与绘制
 #include "ui_sessions.h"
@@ -286,35 +287,8 @@ struct App : SessionState {
     updateui::State update;
     bool updateCheckOnStart = true;
 
-    // 远端文件的本地编辑副本：下载到 ~/.rshell/edit，编辑器保存后自动回传。
-    // editorPath 为空表示用系统默认程序打开。
-    std::wstring editorPath;
-    struct EditedFile {
-        UINT_PTR connectionId = 0;
-        std::string remote;
-        std::wstring local;
-        std::wstring name;
-        std::weak_ptr<RemoteFs> fs;  // 标签关闭后自动失效，别把连接吊在后台
-        bool downloading = false;
-        bool uploading = false;
-        bool dirty = false;  // 本地副本与上次同步的内容不一致
-        bool failed = false;
-        bool observed = false;
-        // 基线：最近一次与远端一致时本地文件的大小/时间
-        std::uint64_t syncedSize = 0;
-        FILETIME syncedWrite{};
-        // 最近观察到的本地状态：用来判断编辑器是否已经停止写入
-        std::uint64_t seenSize = 0;
-        FILETIME seenWrite{};
-        // 本次上传开始时的快照：传完发现文件又变了就再排一次
-        std::uint64_t uploadSize = 0;
-        FILETIME uploadWrite{};
-        ULONGLONG changedAt = 0;
-        ULONGLONG lastScan = 0;
-        ULONGLONG retryAt = 0;
-        std::shared_ptr<std::atomic<bool>> cancel;
-    };
-    std::vector<EditedFile> editedFiles;
+    // 远端文件的本地编辑副本（编辑器路径与在编辑的文件表）在 ui_remote_edit.h 的
+    // edit::State 里；App 不再保存一份。
     int splitDrag = 0;     // 0=没在拖 1=文件面板 2=AI 面板
     int splitStartX = 0;
     int splitStartW = 0;
@@ -575,11 +549,8 @@ bool askHostKey(const std::string& host, const std::string& keyType,
 void openSessionManager(bool startBlank = false);
 void saveUiLayout();
 void openFileContextMenu(HWND hwnd, POINT screenPt);
-// 远端文件编辑：下载本地副本、启动编辑器、监视保存并自动回传
+// 远端文件编辑：状态机在 ui_remote_edit.{h,cpp}，这里只留「编辑当前选中文件」的入口
 void fsEditSelected(bool systemDefault);
-void chooseEditor();
-void pollEditedFiles();
-void dropEditedFiles(UINT_PTR connectionId);
 // 传输任务：任务表、几何、命中和绘制都在 ui_transfers.{h,cpp}，这里只留「登记一个任务」
 // 的入口和高度变化后的重排
 void addDownloadTask(const std::string& remote, const std::wstring& name, std::uint64_t total,
@@ -1676,7 +1647,7 @@ void disconnectSession() {
     stopCwdHook();
     cancelAutoReconnect(true);
     // 连接没了，本地编辑副本无法回传；停止跟踪（文件仍留在 ~/.rshell/edit）
-    dropEditedFiles(g_app.connectionId);
+    edit::drop(g_app.connectionId);
     g_app.shellOutput->close();
     g_app.pendingShellClose.reset();
     g_app.connectionId = g_nextConnectionId++;
@@ -1731,13 +1702,13 @@ void connectToSession(const Session& session, const std::wstring& password,
     g_app.lastShellOutputTick = g_app.lastKeyTick = 0;
     const UINT_PTR previousConnection = g_app.connectionId;
     if (!autoRetry) {
-        dropEditedFiles(previousConnection);
+        edit::drop(previousConnection);
         if (g_app.fsConnectionId) stopRemoteFs();
     }
     g_app.connectionId = g_nextConnectionId++;
     const UINT_PTR connectionId = g_app.connectionId;
     if (autoRetry) {
-        for (auto& edit : g_app.editedFiles)
+        for (auto& edit : edit::state().files)
             if (edit.connectionId == previousConnection) edit.connectionId = connectionId;
     }
     g_app.shellOutput->close();
@@ -2530,349 +2501,41 @@ void fsDeleteSelected() {
 
 // ---------------------------------------------------------------- 远端文件编辑
 //
-// 流程：右键「编辑」→ 下载到 ~/.rshell/edit/<路径哈希>/<文件名> → 用编辑器打开 →
-// 定时比较本地大小/时间，编辑器停手约 1 秒后自动传回远端。
-// 本地目录按远端完整路径哈希分桶，不同目录下的同名文件不会互相覆盖。
+// 流程、本地副本命名、文本判定和回传状态机都在 ui_remote_edit.{h,cpp}；这里只交
+// 它够不到的宿主能力：当前连接、状态栏、消息框、传输任务表和编辑器选择窗口。
 
-constexpr std::uint64_t kMaxEditableBytes = 8ull * 1024 * 1024;
-constexpr ULONGLONG kEditScanMs = 900;    // 多久看一次本地副本
-constexpr ULONGLONG kEditQuietMs = 900;   // 编辑器停手多久才回传，避免写一半就上传
-constexpr ULONGLONG kEditRetryMs = 15000; // 回传失败后的自动重试间隔
-
-std::string editPathHash(const std::string& path) {
-    // FNV-1a：只用来给本地目录分桶，不涉及安全
-    std::uint64_t hash = 1469598103934665603ull;
-    for (unsigned char byte : path) {
-        hash ^= byte;
-        hash *= 1099511628211ull;
-    }
-    char text[17];
-    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
-    return text;
-}
-
-// 远端文件名不能直接当 Windows 文件名：斜杠、冒号、保留名都要换掉
-std::wstring editLocalName(const std::string& remotePath) {
-    std::wstring name = toWide(remoteBaseName(remotePath));
-    if (name.empty() || name == L"." || name == L"..") name = L"remote-file";
-    for (wchar_t& ch : name) {
-        if (ch < 32 || wcschr(L"<>:\\\"/|?*", ch) != nullptr) ch = L'_';
-    }
-    const std::string stem = toLower(toUtf8(name.substr(0, name.find(L'.'))));
-    static const char* const reserved[] = {"con",  "prn",  "aux",  "nul",  "com1", "com2",
-                                          "com3", "com4", "com5", "com6", "com7", "com8",
-                                          "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
-                                          "lpt6", "lpt7", "lpt8", "lpt9"};
-    for (const char* item : reserved) {
-        if (stem == item) {
-            name = L"_" + name;
-            break;
-        }
-    }
-    if (name.size() > 96) {
-        const std::size_t dot = findLastOfW(name, L".");
-        const std::wstring ext =
-            (dot != std::wstring::npos && name.size() - dot <= 12) ? name.substr(dot) : L"";
-        name = name.substr(0, 96 - ext.size()) + ext;
-    }
-    return name;
-}
-
-std::wstring editLocalPathFor(const std::string& remotePath) {
-    const fs::path dir = utf8ToPath(homeDirectory()) / L".rshell" / L"edit" /
-                         toWide(editPathHash(remotePath));
-    return (dir / editLocalName(remotePath)).wstring();
-}
-
-bool sameFileTime(const FILETIME& a, const FILETIME& b) {
-    return a.dwLowDateTime == b.dwLowDateTime && a.dwHighDateTime == b.dwHighDateTime;
-}
-
-bool readLocalFileState(const std::wstring& path, std::uint64_t& size, FILETIME& write) {
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return false;
-    size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-    write = data.ftLastWriteTime;
-    return true;
-}
-
-// 下载完成后的粗判：开头一小段有 NUL 就当二进制，别把它塞进文本编辑器
-bool looksLikeTextFile(const fs::path& path) {
-    BinaryFile in;
-    if (!in.openRead(pathToUtf8(path))) return false;
-    char buffer[8192];
-    const std::size_t count = in.read(buffer, sizeof(buffer));  // 只看开头 8 KB
-    if (count == 0) return true;
-    const auto* bytes = reinterpret_cast<const unsigned char*>(buffer);
-    if (count >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) ||
-                       (bytes[0] == 0xFE && bytes[1] == 0xFF))) {
-        return true;  // UTF-16 BOM：NUL 是正常的
-    }
-    if (count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
-        return std::memchr(buffer + 3, '\0', count - 3) == nullptr;
-    }
-    return std::memchr(buffer, '\0', count) == nullptr;
-}
-
-std::wstring editorDisplayName() {
-    if (g_app.editorPath.empty()) return L"系统默认程序";
-    const std::wstring name = fs::path(g_app.editorPath).filename().wstring();
-    return name.empty() ? g_app.editorPath : name;
-}
-
-App::EditedFile* findEditedFile(UINT_PTR connectionId, const std::string& remote) {
-    for (auto& edit : g_app.editedFiles) {
-        if (edit.connectionId == connectionId && edit.remote == remote) return &edit;
-    }
-    return nullptr;
-}
-
-void dropEditedFiles(UINT_PTR connectionId) {
-    for (auto& edit : g_app.editedFiles) {
-        if (edit.connectionId == connectionId && edit.cancel) edit.cancel->store(true);
-    }
-    g_app.editedFiles.erase(
-        std::remove_if(g_app.editedFiles.begin(), g_app.editedFiles.end(),
-                       [connectionId](const App::EditedFile& edit) {
-                           return edit.connectionId == connectionId;
-                       }),
-        g_app.editedFiles.end());
-}
-
-bool launchEditorFor(const std::wstring& local, bool systemDefault) {
-    INT_PTR result = 0;
-    if (!systemDefault && !g_app.editorPath.empty()) {
-        const std::wstring arguments = L"\"" + local + L"\"";
-        result = reinterpret_cast<INT_PTR>(ShellExecuteW(g_app.main, L"open",
-                                                         g_app.editorPath.c_str(),
-                                                         arguments.c_str(), nullptr,
-                                                         SW_SHOWNORMAL));
-    } else {
-        result = reinterpret_cast<INT_PTR>(
-            ShellExecuteW(g_app.main, L"open", local.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
-    }
-    return result > 32;
-}
-
-// 下载结束（成功 / 失败 / 取消）后统一收尾；返回 true 表示这次事件属于编辑流程
-bool finishEditDownload(const std::string& remote, bool ok) {
-    App::EditedFile* edit = findEditedFile(g_app.connectionId, remote);
-    if (!edit || !edit->downloading) return false;
-    edit->downloading = false;
-    if (!ok) {
-        const std::wstring name = edit->name;
-        g_app.editedFiles.erase(g_app.editedFiles.begin() +
-                                (edit - g_app.editedFiles.data()));
-        setStatus(L"无法下载 " + name + L" 用于编辑", true);
-        return true;
-    }
-
-    const std::wstring name = edit->name;
-    const std::wstring local = edit->local;
-    if (!looksLikeTextFile(utf8ToPath(toUtf8(local)))) {
-        std::error_code ec;
-        fs::remove(utf8ToPath(toUtf8(local)), ec);
-        g_app.editedFiles.erase(g_app.editedFiles.begin() +
-                                (edit - g_app.editedFiles.data()));
-        setStatus(name + L" 看起来是二进制文件，未打开编辑器", true);
-        if (foregroundSession()) {
-            messageWarn(L"无法编辑此文件",
-                        L"「" + name +
-                            L"」看起来不是文本文件。\n可以先用右键菜单里的「下载到本地…」保存，再用其它程序打开。");
-        }
-        return true;
-    }
-
-    std::uint64_t size = 0;
-    FILETIME write{};
-    if (readLocalFileState(local, size, write)) {
-        edit->syncedSize = edit->seenSize = size;
-        edit->syncedWrite = edit->seenWrite = write;
-        edit->observed = true;
-    }
-    edit->dirty = false;
-    edit->failed = false;
-    edit->retryAt = 0;
-
-    if (launchEditorFor(local, false)) {
-        setStatus(L"已打开 " + name + L"，保存后会自动上传到远端", false, 8000);
-    } else {
-        setStatus(L"无法启动编辑器：" + editorDisplayName(), true);
-        if (foregroundSession()) {
-            messageError(L"无法启动编辑器",
-                         L"请确认编辑器还在原来的位置，或在文件面板右键「选择文本编辑器…」重新指定。",
-                         g_app.editorPath.empty() ? L"系统默认程序没有打开这个文件。"
-                                                  : g_app.editorPath);
-        }
-    }
-    return true;
-}
-
-// 回传结束：成功就把当前状态记成新基线；失败保留本地修改并延后重试
-bool finishEditUpload(const std::string& remote, bool ok, bool outcomeUnknown = false) {
-    App::EditedFile* edit = findEditedFile(g_app.connectionId, remote);
-    if (!edit || !edit->uploading) return false;
-    if (outcomeUnknown) {
-        // 远端可能已改动；保留本地副本，停止这个编辑任务的自动回传。
-        g_app.editedFiles.erase(g_app.editedFiles.begin() + (edit - g_app.editedFiles.data()));
-        return true;
-    }
-    edit->uploading = false;
-    edit->cancel.reset();
-    if (!ok) {
-        edit->failed = true;
-        edit->dirty = true;
-        edit->retryAt = GetTickCount64() + kEditRetryMs;
-        return true;
-    }
-
-    edit->syncedSize = edit->uploadSize;
-    edit->syncedWrite = edit->uploadWrite;
-    edit->failed = false;
-    edit->retryAt = 0;
-    // 上传期间编辑器可能又写了一次：保持 dirty，等下一轮再传
-    std::uint64_t size = 0;
-    FILETIME write{};
-    if (readLocalFileState(edit->local, size, write) &&
-        (size != edit->syncedSize || !sameFileTime(write, edit->syncedWrite))) {
-        edit->seenSize = size;
-        edit->seenWrite = write;
-        edit->observed = true;
-        edit->dirty = true;
-        edit->changedAt = GetTickCount64();
-    } else {
-        edit->dirty = false;
-    }
-    setStatus(L"已把 " + edit->name + L" 的修改保存到远端", false, 6000);
-    return true;
-}
-
-void pollEditedFiles() {
-    if (g_app.editedFiles.empty()) return;
-    const ULONGLONG now = GetTickCount64();
-    for (auto it = g_app.editedFiles.begin(); it != g_app.editedFiles.end();) {
-        if (it->downloading || it->uploading) {
-            ++it;
-            continue;
-        }
-        if (now - it->lastScan < kEditScanMs) {
-            ++it;
-            continue;
-        }
-        it->lastScan = now;
-        std::shared_ptr<RemoteFs> remote = it->fs.lock();
-        if (!remote) {
-            it = g_app.editedFiles.erase(it);
-            continue;
-        }
-        std::uint64_t size = 0;
-        FILETIME write{};
-        if (!readLocalFileState(it->local, size, write)) {
-            // 本地副本被删掉了（用户手动清理或编辑器改名），停止跟踪
-            it = g_app.editedFiles.erase(it);
-            continue;
-        }
-        if (!it->observed || size != it->seenSize || !sameFileTime(write, it->seenWrite)) {
-            it->seenSize = size;
-            it->seenWrite = write;
-            it->observed = true;
-            if (size != it->syncedSize || !sameFileTime(write, it->syncedWrite)) {
-                it->dirty = true;
-                it->changedAt = now;
-            } else {
-                it->dirty = false;
-            }
-        }
-        if (!remote->running() || !it->dirty || now - it->changedAt < kEditQuietMs || now < it->retryAt) {
-            ++it;
-            continue;
-        }
-
-        it->uploading = true;
-        it->uploadSize = it->seenSize;
-        it->uploadWrite = it->seenWrite;
-        it->cancel = std::make_shared<std::atomic<bool>>(false);
-        if (foregroundSession() && it->connectionId == g_app.connectionId) {
-            setStatus(L"正在把 " + it->name + L" 的修改保存到远端…");
-        }
-        remote->upload(toUtf8(it->local), it->remote, it->cancel);
-        ++it;
-    }
+edit::Host editHost() {
+    edit::Host host;
+    host.mainWindow = []() { return g_app.main; };
+    host.connectionId = []() { return g_app.connectionId; };
+    host.foreground = []() { return foregroundSession(); };
+    host.status = [](const std::wstring& text, bool error, ULONGLONG durationMs) {
+        setStatus(text, error, durationMs);
+    };
+    host.warn = [](const std::wstring& title, const std::wstring& text) {
+        messageWarn(title, text);
+    };
+    host.error = [](const std::wstring& title, const std::wstring& text,
+                    const std::wstring& detail) {
+        messageError(title, text, detail);
+    };
+    host.saveLayout = []() { saveUiLayout(); };
+    host.addDownloadTask = [](const std::string& remote, const std::wstring& name,
+                              std::uint64_t total,
+                              const std::shared_ptr<std::atomic<bool>>& cancel) {
+        addDownloadTask(remote, name, total, false, cancel);
+    };
+    return host;
 }
 
 void fsEditSelected(bool systemDefault) {
     const RemoteEntry* entry = selectedFileEntry();
-    if (!entry || !entry->isFile()) {
+    if (!entry) {
         setStatus(L"请先选择一个文件再编辑", true);
         return;
     }
-    if (!g_app.fsReady) {
-        messageWarn(L"SFTP 未就绪", L"文件通道还没连上，请稍后再试。");
-        return;
-    }
-
-    // 已经在编辑同一个文件：直接重新打开本地副本，别再下载一次覆盖未保存的修改
-    if (App::EditedFile* open = findEditedFile(g_app.connectionId, entry->path)) {
-        if (open->downloading) {
-            setStatus(L"文件还在下载，完成后会自动打开编辑器…", false, 6000);
-            return;
-        }
-        if (launchEditorFor(open->local, systemDefault)) {
-            setStatus(L"已打开 " + open->name + L"，保存后会自动上传到远端", false, 8000);
-        } else {
-            setStatus(L"无法启动编辑器：" + editorDisplayName(), true);
-        }
-        return;
-    }
-
-    if (entry->size > kMaxEditableBytes) {
-        messageWarn(L"文件太大",
-                    L"「" + toWide(entry->name) + L"」有 " + toWide(formatBytes(entry->size)) +
-                        L"，超过在线编辑上限 8 MB。\n请先用右键菜单里的「下载到本地…」保存。");
-        return;
-    }
-
-    const std::wstring local = editLocalPathFor(entry->path);
-    std::error_code ec;
-    fs::create_directories(utf8ToPath(toUtf8(local)).parent_path(), ec);
-    fs::remove(utf8ToPath(toUtf8(local)), ec);  // 清掉上次遗留的副本，免得和这次下载混在一起
-
-    auto cancel = std::make_shared<std::atomic<bool>>(false);
-    App::EditedFile edit;
-    edit.connectionId = g_app.connectionId;
-    edit.remote = entry->path;
-    edit.local = local;
-    edit.name = toWide(entry->name);
-    edit.fs = g_app.fs;
-    edit.downloading = true;
-    edit.cancel = cancel;
-    g_app.editedFiles.push_back(std::move(edit));
-
-    addDownloadTask(entry->path, toWide(entry->name), entry->size, false, cancel);
-    g_app.fs->download(entry->path, toUtf8(local), cancel);
-    setStatus(L"正在下载 " + toWide(entry->name) + L" 以便编辑…");
+    edit::editSelected(*entry, g_app.fsReady, g_app.connectionId, g_app.fs, systemDefault);
 }
-
-void chooseEditor() {
-    std::vector<wchar_t> path(4096, L'\0');
-    if (!g_app.editorPath.empty()) {
-        wcsncpy_s(path.data(), path.size(), g_app.editorPath.c_str(), _TRUNCATE);
-    }
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = g_app.main;
-    ofn.lpstrFile = path.data();
-    ofn.nMaxFile = static_cast<DWORD>(path.size());
-    ofn.lpstrFilter = L"程序 (*.exe)\0*.exe\0所有文件\0*.*\0\0";
-    ofn.lpstrTitle = L"选择文本编辑器";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (!GetOpenFileNameW(&ofn)) return;
-
-    g_app.editorPath = path.data();
-    saveUiLayout();
-    setStatus(L"文本编辑器已设置为 " + editorDisplayName(), false, 8000);
-}
-
 // ---------------------------------------------------------------- 单行输入对话框
 
 // 实现在 ui_prompt.{h,cpp}：promptTextDialog()。新建文件/目录用的 readNewEntryName() 留在下面，
@@ -3219,7 +2882,8 @@ std::vector<popup::Item> buildFileContextMenu() {
     add(IDM_FS_DOWNLOAD, L"下载到本地…", L"", ready && entry != nullptr);
     add(IDM_FS_EDIT, L"编辑", L"", editable);
     // 已经设置过编辑器时，额外给一个不走自定义编辑器的入口
-    if (!g_app.editorPath.empty()) add(IDM_FS_EDIT_SYSTEM, L"用系统默认程序编辑", L"", editable);
+    if (!edit::state().editorPath.empty())
+        add(IDM_FS_EDIT_SYSTEM, L"用系统默认程序编辑", L"", editable);
     add(IDM_FS_DELETE, L"删除", L"Delete", ready && entry != nullptr, true);
     add(IDM_FS_COPY_PATH, L"复制路径", L"", entry != nullptr);
     sep();
@@ -3227,7 +2891,7 @@ std::vector<popup::Item> buildFileContextMenu() {
     add(IDM_FS_REFRESH, L"刷新", L"F5", ready);
     sep();
     add(IDM_FS_EDITOR,
-        g_app.editorPath.empty() ? L"选择文本编辑器…" : L"更换文本编辑器…");
+        edit::state().editorPath.empty() ? L"选择文本编辑器…" : L"更换文本编辑器…");
     add(IDM_DISCONNECT, L"断开连接", L"", connected, true);
     return items;
 }
@@ -3484,7 +3148,7 @@ void handleFsEvent(const FsEvent& event) {
         // 上传没有「拖放落点」的概念，drag 一律为 false。
         addDownloadTask(event.path, toWide(event.message), event.total, !event.upload && event.localPath.empty(),
                         event.cancel, event.upload,
-                        findEditedFile(g_app.connectionId, event.path) ? std::string() : event.localPath,
+                        edit::find(g_app.connectionId, event.path) ? std::string() : event.localPath,
                         event.directory);
         if (!g_app.transfers.tasks.empty()) g_app.transfers.tasks.back().waiting = event.queued;
         return;
@@ -3505,8 +3169,8 @@ void handleFsEvent(const FsEvent& event) {
     }
     if (event.kind == FsEventKind::Cancelled) {
         if (event.upload && g_app.fsPendingUploads > 0) --g_app.fsPendingUploads;
-        if (event.upload) finishEditUpload(event.path, false, event.outcomeUnknown);
-        else finishEditDownload(event.path, false);
+        if (event.upload) edit::finishUpload(event.path, false, event.outcomeUnknown);
+        else edit::finishDownload(event.path, false);
         if (transfersui::Task* task =
                 transfersui::find(g_app.transfers, event.path, event.upload, true, event.cancel)) {
             task->state = transfersui::State::Cancelled;
@@ -3559,8 +3223,8 @@ void handleFsEvent(const FsEvent& event) {
                 task.state = task.cancel && task.cancel->load() ? transfersui::State::Cancelled
                                                                 : transfersui::State::Failed;
                 task.error = event.message;
-                if (task.upload) finishEditUpload(task.remote, false);
-                else finishEditDownload(task.remote, false);
+                if (task.upload) edit::finishUpload(task.remote, false);
+                else edit::finishDownload(task.remote, false);
             }
             if (g_app.aiTab && foregroundSession()) g_app.aiTab->refreshHost();
             setStatus(L"文件通道连接失败，可在文件面板重试", true);
@@ -3588,8 +3252,8 @@ void handleFsEvent(const FsEvent& event) {
         case FsEventKind::Done: {
             if (event.upload && g_app.fsPendingUploads > 0) --g_app.fsPendingUploads;
             // 编辑流程先收尾：成功回传要把本地状态记成新基线，下载成功才启动编辑器
-            const bool edited = event.upload ? finishEditUpload(event.path, true)
-                                             : finishEditDownload(event.path, true);
+            const bool edited = event.upload ? edit::finishUpload(event.path, true)
+                                             : edit::finishDownload(event.path, true);
             transfersui::Task* task =
                 transfersui::find(g_app.transfers, event.path, event.upload, true, event.cancel);
             if (task) {
@@ -3611,8 +3275,8 @@ void handleFsEvent(const FsEvent& event) {
         case FsEventKind::Error: {
             if (event.requestId) g_app.fsLoading = false;
             if (event.upload && g_app.fsPendingUploads > 0) --g_app.fsPendingUploads;
-            const bool editFailed = event.upload ? finishEditUpload(event.path, false, event.outcomeUnknown)
-                                                  : finishEditDownload(event.path, false);
+            const bool editFailed = event.upload ? edit::finishUpload(event.path, false, event.outcomeUnknown)
+                                                  : edit::finishDownload(event.path, false);
             const std::wstring retryHint =
                 editFailed && event.upload ? (event.outcomeUnknown ? L"；本地修改已保留，已停止自动回传"
                                                                   : L"；本地修改已保留，15 秒后自动重试")
@@ -3665,7 +3329,7 @@ void loadUiLayout() {
             const std::string& value = entry.value;
             // 编辑器/令牌是字符串（可能带中文或十六进制），不能走数字解析
             if (key == "editor") {
-                if (!value.empty()) g_app.editorPath = toWide(value);
+                if (!value.empty()) edit::state().editorPath = toWide(value);
                 continue;
             }
             if (key == "mcptoken") {
@@ -3741,7 +3405,8 @@ void saveUiLayout() {
     out.flag("mcpwrite", g_app.mcp.allowWrite);
     out.flag("mcpcommand", g_app.mcp.allowCommand);
     if (!g_app.mcp.token.empty()) out.entry("mcptoken", g_app.mcp.token);
-    if (!g_app.editorPath.empty()) out.entry("editor", toUtf8(g_app.editorPath));
+    if (!edit::state().editorPath.empty())
+        out.entry("editor", toUtf8(edit::state().editorPath));
     placement::appendIni(g_app.windowPlacement, out);  // window / windowmax 那两行
     out.writeToFile(uiIniPath(), nullptr);
 }
@@ -4581,7 +4246,7 @@ std::vector<popup::Item> buildMainMenu() {
                          g_app.updateCheckOnStart ? L"启动时检查更新 · 已开启"
                                                   : L"启动时检查更新 · 已关闭"));
     tools.push_back(leaf(IDM_FS_EDITOR,
-                         g_app.editorPath.empty() ? L"选择文本编辑器…"
+                         edit::state().editorPath.empty() ? L"选择文本编辑器…"
                                                   : L"更换文本编辑器…"));
     tools.push_back(sep());
     tools.push_back(leaf(IDM_MCP, g_app.mcp.enabled ? L"MCP 服务 · 已开启" : L"MCP 服务 · 已关闭"));
@@ -4945,7 +4610,7 @@ void disposeSessionState(SessionState& state) {
     for (UINT_PTR timer = kCwdHookTimer1; timer <= kCwdHookTimer4; ++timer)
         KillTimer(g_app.main, sessionTimerId(state.tabId, timer));
     KillTimer(g_app.main, reconnectTimerId(state));
-    dropEditedFiles(state.connectionId);
+    edit::drop(state.connectionId);
     state.connectionId = g_nextConnectionId++;
     state.shellOutput->close();
     for (auto& task : state.transfers.tasks) if (task.cancel) task.cancel->store(true);
@@ -5469,7 +5134,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // 列目录还没回来时让「正在加载」的三个点动起来
                 if (g_app.fsLoading && g_app.list) InvalidateRect(g_app.list, nullptr, FALSE);
                 // 编辑器的保存没有通知：靠本地文件大小/时间判断是否该回传
-                pollEditedFiles();
+                edit::poll();
             } else if (wp == kShellFlushTimer) {
                 flushShellOutput();
             } else if (wp == kUpdateCheckTimer) {
@@ -5707,7 +5372,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     fsEditSelected(true);
                     return 0;
                 case IDM_FS_EDITOR:
-                    chooseEditor();
+                    edit::chooseEditor();
                     return 0;
                 case IDM_FS_DELETE:
                     fsDeleteSelected();
@@ -6289,6 +5954,7 @@ int runGui(HINSTANCE inst, int showCommand) {
     mcpui::configure(mcpApprovalHost());  // 审批卡只要这两样：主窗口句柄、是否正在退出
     mcpui::configureServer(mcpSettingsHost());  // 服务开关：再加状态栏、落盘、会话解析
     transfersui::configure(transfersHost());  // 传输面板：状态栏高度、会话标识、重排与状态栏文案
+    edit::configure(editHost());  // 远端编辑：当前连接、状态栏、消息框、传输任务表与编辑器窗口
 
     // 上次是最大化就还原最大化；启动参数明确要求最小化时仍然尊重启动参数
     if (restored && g_app.windowPlacement.maximized && showCommand != SW_SHOWMINIMIZED &&

@@ -42,4 +42,11 @@ bool buildConnectionOptions(const Session& session, const std::wstring& password
     return true;
 }
 
+std::string describeConnection(const ConnectionOptions& options, bool hasKeyPassphrase) {
+    return "开始连接 " + options.user + "@" + options.host + ":" + std::to_string(options.port) +
+           " key=" + options.keyPath +
+           (options.password.empty() ? (hasKeyPassphrase ? " (使用私钥口令)" : " (无密码)")
+                                     : " (使用密码)");
+}
+
 }  // namespace rshell

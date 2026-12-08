@@ -16,4 +16,8 @@ bool buildConnectionOptions(const Session& session, const std::wstring& password
                             const std::wstring& keyPassphrase, ConnectionOptions& options,
                             std::string& error);
 
+// 这次连接是什么：user@host:port、用哪把私钥、凭据走密码还是私钥口令。
+// 日志里「开始连接 …」那一行就是它，排错时照着读。
+std::string describeConnection(const ConnectionOptions& options, bool hasKeyPassphrase);
+
 }  // namespace rshell

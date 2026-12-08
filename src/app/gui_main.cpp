@@ -1685,11 +1685,7 @@ void connectToSession(const Session& session, const std::wstring& password,
     g_app.searchMatches.clear();
     g_app.searchIndex = -1;
     g_app.searchDirty = g_app.searchOpen;
-    guiLog("开始连接 " + options.user + "@" + options.host + ":" +
-           std::to_string(options.port) + " key=" + options.keyPath +
-           (options.password.empty()
-                ? (keyPassphrase.empty() ? " (无密码)" : " (使用私钥口令)")
-                : " (使用密码)"));
+    guiLog(describeConnection(options, !keyPassphrase.empty()));
     setStatus(L"正在连接 " + toWide(session.host) + L" …");
     layoutMain(g_app.main);
     updateButtons();
@@ -2695,6 +2691,19 @@ void presentTransferConflict(const std::shared_ptr<TransferConflictRequest>& req
     request->decision.compare_exchange_strong(pending, skip ? 1 : 0);
 }
 
+// 文件通道的视图状态清零：目录、选中、悬停、滚动、待回传计数和远端指标。
+// 起一条新连接和收掉一条旧连接都要走这一遍。
+void resetFileChannelView() {
+    g_app.fsEntries.clear();
+    g_app.fsError.clear();
+    g_app.fsPath.clear();
+    g_app.fsSel = -1;
+    g_app.fsHover = -1;
+    g_app.fsScroll = 0;
+    g_app.fsPendingUploads = 0;
+    g_app.stats = RemoteStats();
+}
+
 void retireRemoteFs(SessionState& state) {
     state.fsConnectionId = 0;
     auto fs = std::exchange(state.fs, std::make_shared<RemoteFs>());
@@ -2708,14 +2717,7 @@ void startRemoteFs(const Session& session, const std::wstring& password,
     g_app.fsConnectionId = g_nextConnectionId++;
     g_app.fsReady = false;
     g_app.fsFailed = false;
-    g_app.fsError.clear();
-    g_app.fsEntries.clear();
-    g_app.fsSel = -1;
-    g_app.fsHover = -1;
-    g_app.fsScroll = 0;
-    g_app.fsPath.clear();
-    g_app.fsPendingUploads = 0;
-    g_app.stats = RemoteStats();
+    resetFileChannelView();
 
     const UINT_PTR connectionId = g_app.fsConnectionId;
     g_app.fs->setCallbacks(RemoteFsCallbacks{
@@ -2852,14 +2854,7 @@ void stopRemoteFs() {
     g_app.fsFailed = false;
     g_app.fsRecoveryPending = false;
     g_app.fsLoading = false;
-    g_app.fsEntries.clear();
-    g_app.fsError.clear();
-    g_app.fsPath.clear();
-    g_app.fsSel = -1;
-    g_app.fsHover = -1;
-    g_app.fsScroll = 0;
-    g_app.fsPendingUploads = 0;
-    g_app.stats = RemoteStats();
+    resetFileChannelView();
     if (g_app.list) InvalidateRect(g_app.list, nullptr, FALSE);
     if (g_app.main) {
         layoutMain(g_app.main);

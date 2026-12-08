@@ -2668,6 +2668,37 @@ void fileChannelRegression() {
           "the session key is name, host, port and user on separate lines");
 }
 
+// 连接日志文案与文件通道视图清零
+void connectionLogRegression() {
+    ConnectionOptions options;
+    options.user = "me";
+    options.host = "10.0.0.1";
+    options.port = 2222;
+    options.keyPath = "/home/me/.ssh/id_ed25519";
+    options.password = "secret";
+    check(describeConnection(options, false) ==
+              "开始连接 me@10.0.0.1:2222 key=/home/me/.ssh/id_ed25519 (使用密码)",
+          "a password connection says which credential it uses");
+    options.password.clear();
+    check(describeConnection(options, true) ==
+              "开始连接 me@10.0.0.1:2222 key=/home/me/.ssh/id_ed25519 (使用私钥口令)",
+          "with no password but a key passphrase the log names that one");
+    check(describeConnection(options, false) ==
+              "开始连接 me@10.0.0.1:2222 key=/home/me/.ssh/id_ed25519 (无密码)",
+          "no credentials at all is reported as such");
+
+    g_app.fsEntries.push_back(RemoteEntry{});
+    g_app.fsSel = 0;
+    g_app.fsHover = 0;
+    g_app.fsScroll = 3;
+    g_app.fsPendingUploads = 2;
+    g_app.stats.valid = true;
+    resetFileChannelView();
+    check(g_app.fsEntries.empty() && g_app.fsSel == -1 && g_app.fsHover == -1 &&
+              g_app.fsScroll == 0 && g_app.fsPendingUploads == 0 && !g_app.stats.valid,
+          "resetting the file channel clears the listing, selection, scroll and counters");
+}
+
 // 顶部会话标签条：容量与溢出导航的几何、命中下标、滚动夹紧
 void sessionTabsRegression() {
     tabsui::State state;
@@ -5021,6 +5052,7 @@ int main(int argc, char** argv) {
         connectionPlanRegression();
         hostKeyRegression();
         layoutRegression();
+        connectionLogRegression();
         sessionTabsRegression();
         tabNavRegression();
         fileChannelRegression();

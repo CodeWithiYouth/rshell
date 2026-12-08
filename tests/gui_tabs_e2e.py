@@ -4,13 +4,17 @@ import argparse
 import os
 import re
 import subprocess
+import sys
 import tempfile
 
 import paramiko
 from sftp_test_server import start_server
+from sse_fake_server import full_text, reasoning_text, start_server as start_ai_server
 
 
 def main():
+    # 探针的 AI 调试行带中文，控制台是 GBK 时 print 会炸；一律按 UTF-8 出。
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True)
     parser.add_argument("--cwd-hooks", action="store_true")
@@ -49,6 +53,8 @@ def main():
         paramiko.RSAKey.generate(2048).write_private_key_file(str(client_key_path))
         outage = directory / "disconnect-network"
         host, port, stop, thread = start_server(str(remote), host_key_path=str(key_path), outage_file=outage)
+        # AI 的四档场景搭这趟车：同一个进程里连着跑完，省掉四趟各弹一遍窗口。
+        aiPort, aiStop = start_ai_server()
         (profile / ".ssh" / "known_hosts").write_text(
             f"[{host}]:{port} {key.get_name()} {key.get_base64()}\n", encoding="ascii"
         )
@@ -69,6 +75,9 @@ def main():
         environment["RSHELL_TABS_PREVIEW"] = str(temporary_parent / "session-tabs-preview.bmp")
         environment["TEMP"] = str(directory)
         environment["TMP"] = str(directory)
+        environment["RSHELL_AI_TEST_PORT"] = str(aiPort)
+        environment["RSHELL_AI_EXPECT"] = str(len(full_text()))
+        environment["RSHELL_AI_EXPECT_REASONING"] = str(len(reasoning_text()))
         try:
             result = subprocess.run([str(executable), str(port), str(upload), str(download), str(client_key_path)],
                                     env=environment, cwd=workspace, capture_output=True,
@@ -97,10 +106,15 @@ def main():
                 times = re.findall(r"目录跟随初始化完成（(\d+) ms）", log)
                 assert len(times) >= 2
                 print("PASS: acknowledged OSC7 initialization latency (ms): " + ", ".join(times[:2]))
+            for marker in ("STREAM steps=", "REASON steps=", "STATE limit passed",
+                           "STATE approval passed"):
+                assert marker in result.stdout, f"no {marker.strip()} result in output"
+            print("PASS: AI streaming, reasoning, step limit and approval in one process")
             print("PASS: real concurrent SSH, Chinese input, independent SFTP, background transfers, reconnect and pending-close")
         finally:
             stop.set()
             thread.join(timeout=3)
+            aiStop()
 
 
 if __name__ == "__main__":

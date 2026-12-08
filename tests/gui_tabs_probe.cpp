@@ -4447,6 +4447,37 @@ void reasoningStreamRegression() {
     ai::AiTab::destroy(tab);
 }
 
+// 四档 AI 场景在同一个进程里连着跑完：每档写一份自己的 ini（model 决定假服务器
+// 推什么），再设上那一档的标记环境变量，交给原来那三个回归。以前是四趟进程各跑
+// 一遍全量套件，窗口跟着弹四回。由 tests/gui_tabs_e2e.py 用 RSHELL_AI_TEST_PORT
+// 触发，平时跳过。
+void aiAllPhases() {
+    const char* port = std::getenv("RSHELL_AI_TEST_PORT");
+    if (!port) return;
+    const std::string base = "http://127.0.0.1:" + std::string(port) + "/v1";
+    const fs::path directory = std::filesystem::temp_directory_path();
+    for (const char* mode : {"text", "reasoning", "limit", "approval"}) {
+        const std::string name(mode);
+        const std::string ini = pathToUtf8(directory / ("rshell-ai-" + name + ".ini"));
+        std::ofstream out(utf8ToPath(ini), std::ios::binary);
+        out << "provider=\nbase_url=" << base << "\nmodel=fake-" << name << "\n"
+            << "redact_secrets=1\nauto_approve=0\nsave_sessions=0\n";
+        if (name == "limit") out << "max_steps=1\nlimit_steps=1\n";
+        out.close();
+        _putenv_s("RSHELL_AI_CONFIG", ini.c_str());
+        if (name == "text") {
+            _putenv_s("RSHELL_AI_STREAM_TEST", "1");
+            aiStreamSmoothingRegression();
+        } else if (name == "reasoning") {
+            _putenv_s("RSHELL_AI_REASON_TEST", "1");
+            reasoningStreamRegression();
+        } else {
+            _putenv_s("RSHELL_AI_STATE_TEST", mode);
+            aiTaskStateRegression();
+        }
+    }
+}
+
 // 头部「全屏 / 暂停」按钮：点一下要切换，面板变宽后按钮跟着走、还能点回来。
 // （用户报过“全屏按钮失效”，实际是长思考时一帧几百毫秒，点击排不上队。）
 void aiPanelFullButtonRegression() {
@@ -5097,6 +5128,7 @@ int main(int argc, char** argv) {
             aiStreamSmoothingRegression();
             reasoningStreamRegression();
         }
+        aiAllPhases();
         aiPanelFullButtonRegression();
         markdownCacheRegression();
         reasoningWrapRegression();

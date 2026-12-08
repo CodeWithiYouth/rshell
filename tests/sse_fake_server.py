@@ -19,6 +19,11 @@ REASONING_SEGMENTS = 40
 REASONING_CHARS_PER_SEGMENT = 500
 REASONING_INTERVAL = 0.05
 
+# 一个进程里连着跑几档场景时，靠请求里的 model 分辨这一档该推什么；
+# 没带 model 的请求退回服务器建起来时那一档。
+MODELS = {"fake-text": "text", "fake-reasoning": "reasoning",
+          "fake-limit": "limit", "fake-approval": "approval"}
+
 
 def full_text() -> str:
     parts = []
@@ -47,10 +52,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n")
         self.wfile.flush()
 
-    def do_POST(self):  # noqa: N802
+    def requestedMode(self) -> str:
         length = int(self.headers.get("Content-Length", "0"))
-        if length:
-            self.rfile.read(length)
+        body = self.rfile.read(length) if length else b""
+        try:
+            model = json.loads(body.decode("utf-8")).get("model", "")
+        except (ValueError, UnicodeDecodeError, AttributeError):
+            return getattr(self.server, "mode", "text")
+        return MODELS.get(model, getattr(self.server, "mode", "text"))
+
+    def do_POST(self):  # noqa: N802
+        mode = self.requestedMode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -58,7 +70,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
 
-        mode = getattr(self.server, "mode", "text")
         if mode in ("limit", "approval"):
             name = "name_session" if mode == "limit" else "run_command"
             arguments = '{"title":"测试"}' if mode == "limit" else '{"command":"echo test"}'

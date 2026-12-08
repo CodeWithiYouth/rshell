@@ -18,6 +18,10 @@
 #include <unistd.h>
 #endif
 
+#include "credential_store.h"  // 代理口令的保险库条目
+#include "secret.h"            // wipeString
+#include "session_store.h"     // Session
+#include "ssh_session.h"       // ConnectionOptions
 #include "util.h"
 
 namespace rshell {
@@ -399,6 +403,22 @@ std::intptr_t connectThroughProxy(const ProxyConfig& proxy, const std::string& h
         return -1;
     }
     return static_cast<std::intptr_t>(sock);
+}
+
+bool applySessionProxy(ConnectionOptions& options, const Session& session, std::string& error) {
+    if (session.proxyUrl.empty()) return true;
+    ProxyConfig proxy;
+    if (!parseProxyUrl(session.proxyUrl, proxy, error)) return false;
+    proxy.user = session.proxyUser;
+    if (session.saveProxyPassword) {
+        std::string stored;
+        if (loadCredential(proxyPasswordTarget(session.name), stored)) {
+            proxy.password = stored;
+            wipeString(stored);
+        }
+    }
+    options.proxy = proxy;
+    return true;
 }
 
 }  // namespace rshell

@@ -2565,6 +2565,36 @@ void fontSetRegression() {
     check(g_app.font != nullptr && g_app.uiFont != nullptr, "the app font set is rebuilt");
 }
 
+// 代理配置套用：解析成功才落到 ConnectionOptions，失败必须中止连接
+void proxyApplyRegression() {
+    Session session;
+    session.proxyUrl = "socks5://127.0.0.1:1080";
+    session.proxyUser = "pu";
+    ConnectionOptions options;
+    std::string error;
+    check(applySessionProxy(options, session, error) && options.proxy.enabled() &&
+              options.proxy.kind == ProxyConfig::Kind::Socks5 &&
+              options.proxy.host == "127.0.0.1" && options.proxy.port == 1080 &&
+              options.proxy.user == "pu" && options.proxy.password.empty(),
+          "a session proxy URL is applied to the connection options");
+
+    session.proxyUrl = "http://user:pass@proxy.local:3128";
+    options = ConnectionOptions();
+    check(applySessionProxy(options, session, error) &&
+              options.proxy.kind == ProxyConfig::Kind::HttpConnect &&
+              options.proxy.host == "proxy.local" && options.proxy.port == 3128,
+          "HTTP CONNECT proxies are distinguished from SOCKS5");
+
+    session.proxyUrl = "not a url";
+    check(!applySessionProxy(options, session, error) && !error.empty(),
+          "an invalid proxy URL aborts instead of falling back to direct");
+
+    const Session direct;
+    options = ConnectionOptions();
+    check(applySessionProxy(options, direct, error) && !options.proxy.enabled(),
+          "a session without a proxy leaves the connection direct");
+}
+
 void mainMenuRegression() {
     const auto items = buildMainMenu();
     check(items.size() == 8, "main menu keeps six groups, one separator and exit");
@@ -4585,6 +4615,7 @@ int main(int argc, char** argv) {
         termInputRegression();
         sessionTabsRegression();
         fontSetRegression();
+        proxyApplyRegression();
         aiPanelPaintBench();
         {
             struct RestoreAiConfig {

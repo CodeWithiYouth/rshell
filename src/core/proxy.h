@@ -9,6 +9,9 @@
 
 namespace rshell {
 
+struct ConnectionOptions;
+struct Session;
+
 struct ProxyConfig {
     enum class Kind { None, Socks5, HttpConnect };
 
@@ -28,6 +31,10 @@ bool parseProxyUrl(const std::string& text, ProxyConfig& out, std::string& error
 
 // 回写成 "socks5://host:port" / "http://host:port"（不含密码）；None 返回空串
 std::string proxyToUrl(const ProxyConfig& proxy);
+
+// 把会话里的代理配置套到连接参数上；返回 false 表示配置无法解析。
+// 代理解析失败时调用方必须中止连接，绝不能悄悄退回直连。
+bool applySessionProxy(ConnectionOptions& options, const Session& session, std::string& error);
 
 // 经代理连接到 host:port（host 交给代理解析，便于远端 DNS）。
 // 成功返回已连接的 socket（阻塞模式、已设超时和 TCP_NODELAY），失败返回 -1。

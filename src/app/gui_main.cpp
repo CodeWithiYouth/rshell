@@ -493,10 +493,6 @@ int hitSessionTab(POINT pt, bool* close = nullptr);
 bool handleSessionTabClick(POINT pt);
 void ensureActiveTabVisible(int width);
 
-// 把会话里的代理配置套到连接参数上；返回 false 表示配置无法解析。
-// 代理解析失败时调用方必须中止连接，绝不能悄悄退回直连。
-bool applySessionProxy(ConnectionOptions& options, const Session& session, std::string& error);
-
 void connectToSession(const Session& session, const std::wstring& password,
                       const std::wstring& keyPassphrase, bool preserveTerminal = false,
                       bool autoRetry = false);
@@ -1670,25 +1666,6 @@ void disconnectSession() {
     g_app.pendingKeyCredentialSession.clear();
     layoutMain(g_app.main);
     updateButtons();
-}
-
-// 把会话里的代理配置套到连接参数上；返回 false 表示配置无法解析。
-// 代理解析失败时调用方必须中止连接，绝不能悄悄退回直连。
-bool applySessionProxy(ConnectionOptions& options, const Session& session, std::string& error) {
-    if (session.proxyUrl.empty()) return true;
-    ProxyConfig proxy;
-    if (!parseProxyUrl(session.proxyUrl, proxy, error)) return false;
-    proxy.user = session.proxyUser;
-    if (session.saveProxyPassword) {
-        std::string stored;
-        if (loadCredential(secrets::entryTarget(session.name, secrets::Kind::ProxyPassword),
-                           stored)) {
-            proxy.password = stored;
-            wipeString(stored);
-        }
-    }
-    options.proxy = proxy;
-    return true;
 }
 
 void connectToSession(const Session& session, const std::wstring& password,

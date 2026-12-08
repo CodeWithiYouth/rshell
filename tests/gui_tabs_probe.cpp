@@ -3,6 +3,7 @@
 #include "../src/ai/md_render.h"
 #include "../src/ai/ai_settings.h"
 #include "../src/ui/ui_animation.h"
+#include "../src/ui/ui_session_tabs.h"
 #include <cmath>
 #include <fstream>
 #include <future>
@@ -2490,6 +2491,57 @@ void termInputRegression() {
     check(mid >= 0 && mid <= 100, "the middle of the track stays inside the scrollback range");
 }
 
+// 顶部会话标签条：容量与溢出导航的几何、命中下标、滚动夹紧
+void sessionTabsRegression() {
+    tabsui::State state;
+    state.width = 1000;
+    state.titleH = 40;
+    state.count = 1;
+    auto layout = tabsui::layout(state);
+    check(layout.items.size() == 1 && layout.capacity >= 1,
+          "a single tab leaves no overflow arrows");
+    check(IsRectEmpty(&layout.previous) && IsRectEmpty(&layout.next),
+          "with one tab there is nothing to scroll");
+    check(!IsRectEmpty(&layout.add) && layout.add.right <= state.width - dp(14),
+          "the add button sits inside the right padding");
+
+    state.count = 12;
+    layout = tabsui::layout(state);
+    check(layout.capacity >= 1 && layout.items.size() == static_cast<std::size_t>(layout.capacity),
+          "only as many tabs as fit are laid out");
+    check(!IsRectEmpty(&layout.previous) && !IsRectEmpty(&layout.next),
+          "overflow adds previous/next navigation");
+    check(layout.previous.right <= layout.next.left && layout.next.right <= layout.add.left,
+          "overflow arrows and add button never overlap");
+    check(!layout.items.empty() && layout.items.back().right < layout.previous.left,
+          "the last visible tab stops before the overflow arrows");
+    for (std::size_t i = 1; i < layout.items.size(); ++i)
+        check(layout.items[i - 1].right <= layout.items[i].left, "tabs do not overlap");
+
+    const RECT& first = layout.items.front();
+    const int midY = (first.top + first.bottom) / 2;
+    bool close = true;
+    check(tabsui::hit(layout, 5, POINT{first.left + dp(2), midY}, &close) == 5 && !close,
+          "the first visible slot maps to firstVisible");
+    check(tabsui::hit(layout, 5, POINT{first.right - dp(2), midY}, &close) == 5 && close,
+          "the right edge of a tab is its close corner");
+    check(tabsui::hit(layout, 5, POINT{0, 0}) == -1, "points outside the strip hit no tab");
+
+    check(tabsui::ensureVisible(0, 0, 12, 4) == 0,
+          "an already visible tab keeps the scroll origin");
+    check(tabsui::ensureVisible(0, 6, 12, 4) == 3,
+          "scrolling down puts the active tab at the right edge");
+    check(tabsui::ensureVisible(8, 2, 12, 4) == 2,
+          "scrolling up puts the active tab at the left edge");
+    check(tabsui::ensureVisible(9, 11, 12, 4) == 8,
+          "the scroll origin stops at the last full page");
+
+    const RECT strip = tabsui::stripRect(1000, 40);
+    check(strip.left == dp(14) && strip.right == 1000 - dp(14) &&
+              strip.top == 40 && strip.bottom == 40 + dp(36),
+          "the host hit gate covers the full tab row");
+}
+
 void mainMenuRegression() {
     const auto items = buildMainMenu();
     check(items.size() == 8, "main menu keeps six groups, one separator and exit");
@@ -4507,6 +4559,7 @@ int main(int argc, char** argv) {
         fsCollapseRegression();
         pasteFocusRegression();
         termInputRegression();
+        sessionTabsRegression();
         aiPanelPaintBench();
         {
             struct RestoreAiConfig {

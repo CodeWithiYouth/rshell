@@ -76,6 +76,7 @@
 #include "ui_post.h"
 #include "ui_prompt.h"
 #include "ui_secrets.h"
+#include "ui_session_tabs.h"  // 顶部会话标签条：布局、命中与绘制
 #include "ui_sessions.h"
 #include "ui_statusbar.h"   // 状态栏：文案、几何、绘制与悬停详情窗
 #include "ui_vault.h"
@@ -3922,7 +3923,7 @@ void layoutMain(HWND hwnd) {
     // 展开的传输列表贴在状态栏上方：内容区要给它让位，否则会被终端/文件列表挡住
     const int panelH = transfersui::panelHeight(g_app.transfers);
 
-    g_app.tabsRect = RECT{pad, titleH, rc.right - pad, titleH + dp(36)};
+    g_app.tabsRect = tabsui::stripRect(rc.right, titleH);
     ensureActiveTabVisible(rc.right);
     const int contentTop = titleH + dp(36) + pad;
     const int contentBottom = rc.bottom - statusH - panelH - pad;
@@ -4798,42 +4799,23 @@ void openTerminalMenu(HWND hwnd, POINT screenPt) {
 
 // ---------------------------------------------------------------- 多标签会话
 
-struct SessionTabsLayout {
-    std::vector<RECT> items;
-    RECT previous{}, next{}, add{};
-    int capacity = 1;
-};
+// 标签条的几何 / 命中 / 绘制在 ui_session_tabs.{h,cpp}；这里只把宿主状态抄成
+// 一次快照。关闭 / 切换 / 新建标签要动 SessionState 和窗口，仍是宿主策略。
+
+using SessionTabsLayout = tabsui::Layout;
 
 SessionTabsLayout sessionTabsLayout(int width) {
-    SessionTabsLayout result;
-    const int pad = dp(14), gap = dp(4), button = dp(28);
-    const int top = g_app.titleH + dp(3), bottom = top + dp(30);
-    const int available = std::max(dp(120), width - pad * 2 - button - gap);
-    result.capacity = std::max(1, available / dp(156));
-    const bool overflow = static_cast<int>(g_tabs.size()) > result.capacity;
-    const int arrows = overflow ? button * 2 + gap * 2 : 0;
-    result.capacity = std::max(1, (available - arrows) / dp(156));
-    const int count = std::min<int>(result.capacity, static_cast<int>(g_tabs.size()));
-    const int tabWidth = std::min(dp(200), (available - arrows) / std::max(1, count));
-    for (int i = 0; i < count; ++i)
-        result.items.push_back(RECT{pad + i * tabWidth, top, pad + (i + 1) * tabWidth - gap, bottom});
-    const int right = width - pad;
-    result.add = RECT{right - button, top, right, bottom};
-    if (overflow) {
-        result.next = RECT{result.add.left - gap - button, top, result.add.left - gap, bottom};
-        result.previous = RECT{result.next.left - gap - button, top, result.next.left - gap, bottom};
-    }
-    return result;
+    tabsui::State state;
+    state.width = width;
+    state.titleH = g_app.titleH;
+    state.count = static_cast<int>(g_tabs.size());
+    return tabsui::layout(state);
 }
 
 void ensureActiveTabVisible(int width) {
-    const int capacity = sessionTabsLayout(width).capacity;
-    if (static_cast<int>(g_activeTab) < g_app.firstVisibleTab)
-        g_app.firstVisibleTab = static_cast<int>(g_activeTab);
-    if (static_cast<int>(g_activeTab) >= g_app.firstVisibleTab + capacity)
-        g_app.firstVisibleTab = static_cast<int>(g_activeTab) - capacity + 1;
-    g_app.firstVisibleTab = std::clamp(g_app.firstVisibleTab, 0,
-        std::max(0, static_cast<int>(g_tabs.size()) - capacity));
+    g_app.firstVisibleTab = tabsui::ensureVisible(
+        g_app.firstVisibleTab, static_cast<int>(g_activeTab), static_cast<int>(g_tabs.size()),
+        sessionTabsLayout(width).capacity);
 }
 
 SessionState& sessionAt(std::size_t index) {
@@ -4845,52 +4827,40 @@ void paintSessionTabs(HDC dc) {
     RECT client{};
     GetClientRect(g_app.main, &client);
     const auto layout = sessionTabsLayout(client.right);
-    POINT mouse{}; GetCursorPos(&mouse); ScreenToClient(g_app.main, &mouse);
+    // 只抄可见的那几颗：整条每帧重画，标签多了也不构造看不到的文案。
+    std::vector<tabsui::Tab> visible;
+    visible.reserve(layout.items.size());
     for (std::size_t i = 0; i < layout.items.size(); ++i) {
         const std::size_t index = static_cast<std::size_t>(g_app.firstVisibleTab) + i;
         if (index >= g_tabs.size()) break;
-        const auto& state = sessionAt(index);
-        const RECT& rect = layout.items[i];
-        const bool active = index == g_activeTab;
-        const bool hover = PtInRect(&rect, mouse) != FALSE;
-        fillRoundRect(dc, rect, dp(6), active ? ui::bgActive : (hover ? ui::bgHover : ui::bgPanel),
-                      active ? ui::accent : ui::borderSoft);
-        const auto color = state.connecting ? ui::warn :
-            (state.shell->running() ? ui::success : (state.statusError ? ui::danger : ui::textFaint));
-        fillCircle(dc, rect.left + dp(11), (rect.top + rect.bottom) / 2, dp(3), color);
-        const std::wstring label = state.currentSession.empty() ? L"新标签" : toWide(state.currentSession);
-        RECT text{rect.left + dp(22), rect.top, rect.right - dp(28), rect.bottom};
-        drawText(dc, label, text, active ? ui::text : ui::textDim,
-                 active ? g_app.uiFontBold : g_app.uiFont,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (state.unread && !active)
-            fillCircle(dc, rect.right - dp(30), rect.top + dp(7), dp(2), ui::accent);
-        RECT close{rect.right - dp(23), rect.top + dp(4), rect.right - dp(3), rect.bottom - dp(4)};
-        if (PtInRect(&close, mouse)) fillRoundRect(dc, close, dp(4), ui::bgHover);
-        drawText(dc, L"×", close, ui::textDim, g_app.uiFont,
-                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        const auto& source = sessionAt(index);
+        tabsui::Tab tab;
+        tab.label = source.currentSession.empty() ? L"新标签" : toWide(source.currentSession);
+        tab.active = index == g_activeTab;
+        tab.connecting = source.connecting;
+        tab.running = source.shell->running();
+        tab.error = source.statusError;
+        tab.unread = source.unread;
+        visible.push_back(std::move(tab));
     }
-    auto button = [&](const RECT& rect, const wchar_t* label, bool enabled) {
-        if (IsRectEmpty(&rect)) return;
-        fillRoundRect(dc, rect, dp(5), enabled && PtInRect(&rect, mouse) ? ui::bgHover : ui::bgPanel);
-        drawText(dc, label, rect, enabled ? ui::text : ui::textFaint, g_app.uiFontBold,
-                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    };
-    button(layout.previous, L"‹", g_app.firstVisibleTab > 0);
-    button(layout.next, L"›", g_app.firstVisibleTab + layout.capacity < static_cast<int>(g_tabs.size()));
-    button(layout.add, L"＋", true);
+    POINT mouse{};
+    GetCursorPos(&mouse);
+    ScreenToClient(g_app.main, &mouse);
+    tabsui::State state;
+    state.width = client.right;
+    state.titleH = g_app.titleH;
+    state.count = static_cast<int>(g_tabs.size());
+    state.firstVisible = g_app.firstVisibleTab;
+    state.visible = &visible;
+    state.font = g_app.uiFont;
+    state.boldFont = g_app.uiFontBold;
+    state.mouse = mouse;
+    tabsui::paint(dc, state);
 }
 
 int hitSessionTab(POINT pt, bool* close) {
     RECT client{}; GetClientRect(g_app.main, &client);
-    const auto layout = sessionTabsLayout(client.right);
-    for (std::size_t i = 0; i < layout.items.size(); ++i) {
-        const auto& rect = layout.items[i];
-        if (!PtInRect(&rect, pt)) continue;
-        if (close) *close = pt.x >= rect.right - dp(26);
-        return g_app.firstVisibleTab + static_cast<int>(i);
-    }
-    return -1;
+    return tabsui::hit(sessionTabsLayout(client.right), g_app.firstVisibleTab, pt, close);
 }
 
 void restoreSessionUi() {

@@ -952,10 +952,6 @@ void layoutTerminal(HWND hwnd) {
     }
 }
 
-std::size_t lineIndexFromY(int y) { return terminput::lineIndexFromY(termMetrics(), y); }
-
-int colFromX(int x) { return terminput::colFromX(termMetrics(), x); }
-
 // 把滚动条的纵向落点换算成回滚行数（0 = 贴底）
 int scrollbarTargetOffset(HWND hwnd, int y) {
     RECT rc;
@@ -1269,36 +1265,13 @@ LRESULT CALLBACK terminalProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             updateImeWindow(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
-        case WM_IME_COMPOSITION: {
-            HIMC imc = ImmGetContext(hwnd);
-            if (imc) {
-                if (lp & GCS_COMPSTR) {
-                    const LONG bytes = ImmGetCompositionStringW(imc, GCS_COMPSTR, nullptr, 0);
-                    if (bytes > 0) {
-                        std::wstring text(static_cast<std::size_t>(bytes) / sizeof(wchar_t), L'\0');
-                        ImmGetCompositionStringW(imc, GCS_COMPSTR, text.data(), bytes);
-                        // IMM 报的字节数可能带上结尾的 '\0'
-                        while (!text.empty() && text.back() == L'\0') text.pop_back();
-                        g_app.imeComposition = std::move(text);
-                    } else {
-                        g_app.imeComposition.clear();
-                    }
-                    // GCS_CURSORPOS：低字是字符下标，高字是字节下标，只取低字
-                    const LONG caret = ImmGetCompositionStringW(imc, GCS_CURSORPOS, nullptr, 0);
-                    g_app.imeCursorPos = static_cast<int>(caret & 0xFFFF);
-                }
-                // 提交后组字串就没了，立刻退回普通光标
-                if (lp & GCS_RESULTSTR) {
-                    g_app.imeComposition.clear();
-                    g_app.imeCursorPos = 0;
-                }
-                ImmReleaseContext(hwnd, imc);
-            }
+        case WM_IME_COMPOSITION:
+            terminput::readComposition(hwnd, static_cast<LPARAM>(lp), g_app.imeComposition,
+                                       g_app.imeCursorPos);
             updateImeWindow(hwnd);  // 组字串变长，候选框要跟着让位
             InvalidateRect(hwnd, nullptr, FALSE);
             // 剩下的交给 DefWindowProc：提交的字符串由 IMM 转成后续的 WM_CHAR
             break;
-        }
         case WM_IME_ENDCOMPOSITION:
             g_app.imeComposition.clear();
             g_app.imeCursorPos = 0;
@@ -1349,10 +1322,11 @@ LRESULT CALLBACK terminalProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetCapture(hwnd);
             g_app.selecting = true;
             g_app.hasSelection = false;
-            g_app.selStartLine = lineIndexFromY(y);
-            g_app.selStartCol = colFromX(x);
-            g_app.selEndLine = g_app.selStartLine;
-            g_app.selEndCol = g_app.selStartCol;
+            const terminput::SelectionRange range = terminput::beginSelection(termMetrics(), x, y);
+            g_app.selStartLine = range.startLine;
+            g_app.selStartCol = range.startCol;
+            g_app.selEndLine = range.endLine;
+            g_app.selEndCol = range.endCol;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -1378,12 +1352,12 @@ LRESULT CALLBACK terminalProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case WM_LBUTTONDBLCLK: {
-            const int y = GET_Y_LPARAM(lp);
-            const std::size_t line = lineIndexFromY(y);
-            g_app.selStartLine = line;
-            g_app.selEndLine = line;
-            g_app.selStartCol = 0;
-            g_app.selEndCol = g_app.termData.cols();
+            const terminput::SelectionRange range =
+                terminput::selectLine(termMetrics(), GET_Y_LPARAM(lp), g_app.termData.cols());
+            g_app.selStartLine = range.startLine;
+            g_app.selEndLine = range.endLine;
+            g_app.selStartCol = range.startCol;
+            g_app.selEndCol = range.endCol;
             g_app.hasSelection = true;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -1435,12 +1409,12 @@ LRESULT CALLBACK terminalProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (!g_app.selecting) return 0;
-            const int x = GET_X_LPARAM(lp);
-            const int y = GET_Y_LPARAM(lp);
-            g_app.selEndLine = lineIndexFromY(y);
-            g_app.selEndCol = colFromX(x);
-            g_app.hasSelection =
-                (g_app.selStartLine != g_app.selEndLine || g_app.selStartCol != g_app.selEndCol);
+            terminput::SelectionRange range{g_app.selStartLine, g_app.selEndLine, g_app.selStartCol,
+                                            g_app.selEndCol, g_app.hasSelection};
+            terminput::extendSelection(range, termMetrics(), GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            g_app.selEndLine = range.endLine;
+            g_app.selEndCol = range.endCol;
+            g_app.hasSelection = range.active;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }

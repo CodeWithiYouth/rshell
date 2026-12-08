@@ -191,4 +191,52 @@ void updateImePosition(HWND hwnd, const ImeAnchor& a) {
     ImmReleaseContext(hwnd, imc);
 }
 
+SelectionRange beginSelection(const Metrics& m, int x, int y) {
+    SelectionRange range;
+    range.startLine = range.endLine = lineIndexFromY(m, y);
+    range.startCol = range.endCol = colFromX(m, x);
+    return range;
+}
+
+void extendSelection(SelectionRange& selection, const Metrics& m, int x, int y) {
+    selection.endLine = lineIndexFromY(m, y);
+    selection.endCol = colFromX(m, x);
+    selection.active =
+        selection.startLine != selection.endLine || selection.startCol != selection.endCol;
+}
+
+SelectionRange selectLine(const Metrics& m, int y, int cols) {
+    SelectionRange range;
+    range.startLine = range.endLine = lineIndexFromY(m, y);
+    range.startCol = 0;
+    range.endCol = cols;
+    range.active = true;
+    return range;
+}
+
+void readComposition(HWND hwnd, LPARAM flags, std::wstring& text, int& caret) {
+    HIMC imc = ImmGetContext(hwnd);
+    if (!imc) return;
+    if (flags & GCS_COMPSTR) {
+        const LONG bytes = ImmGetCompositionStringW(imc, GCS_COMPSTR, nullptr, 0);
+        if (bytes > 0) {
+            std::wstring value(static_cast<std::size_t>(bytes) / sizeof(wchar_t), L'\0');
+            ImmGetCompositionStringW(imc, GCS_COMPSTR, value.data(), bytes);
+            // IMM 报的字节数可能带上结尾的 '\0'
+            while (!value.empty() && value.back() == L'\0') value.pop_back();
+            text = std::move(value);
+        } else {
+            text.clear();
+        }
+        // GCS_CURSORPOS：低字是字符下标，高字是字节下标，只取低字
+        caret = static_cast<int>(ImmGetCompositionStringW(imc, GCS_CURSORPOS, nullptr, 0) & 0xFFFF);
+    }
+    // 提交后组字串就没了，立刻退回普通光标
+    if (flags & GCS_RESULTSTR) {
+        text.clear();
+        caret = 0;
+    }
+    ImmReleaseContext(hwnd, imc);
+}
+
 }  // namespace rshell::terminput

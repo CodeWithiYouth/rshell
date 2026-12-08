@@ -2491,6 +2491,17 @@ void termInputRegression() {
           "the two ends of the thumb travel map to the scrollback bounds");
     const int mid = terminput::scrollbarTargetOffset(v, 600, trackTop + thumbH / 2 + travel / 2);
     check(mid >= 0 && mid <= 100, "the middle of the track stays inside the scrollback range");
+
+    terminput::SelectionRange selection = terminput::beginSelection(v, 25, 10);
+    check(selection.startLine == 50 && selection.startCol == 2 && !selection.active,
+          "a press starts a zero-length selection at the hit cell");
+    terminput::extendSelection(selection, v, 100000, 30);
+    check(selection.endLine == 51 && selection.endCol == 79 && selection.active,
+          "dragging extends the selection to the clamped hit cell");
+    const terminput::SelectionRange line = terminput::selectLine(v, 30, 80);
+    check(line.startLine == 51 && line.endLine == 51 && line.startCol == 0 &&
+              line.endCol == 80 && line.active,
+          "double-click selects the whole line");
 }
 
 // 顶部会话标签条：容量与溢出导航的几何、命中下标、滚动夹紧

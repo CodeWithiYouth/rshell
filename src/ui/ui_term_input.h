@@ -45,6 +45,20 @@ std::size_t lineIndexFromY(const Metrics& m, int y);  // y -> 回滚行号（0 =
 int colFromX(const Metrics& m, int x);                // x -> 格列（夹在 0..cols-1）
 int scrollbarTargetOffset(const Metrics& m, int clientBottom, int y);  // 滚动条落点 -> 回滚行数
 
+// 鼠标拖选范围：行号相对回滚缓冲区，列已夹在网格内。active=false 表示只是点了一下。
+struct SelectionRange {
+    std::size_t startLine = 0, endLine = 0;
+    int startCol = 0, endCol = 0;
+    bool active = false;
+};
+SelectionRange beginSelection(const Metrics& m, int x, int y);
+void extendSelection(SelectionRange& selection, const Metrics& m, int x, int y);
+SelectionRange selectLine(const Metrics& m, int y, int cols);
+
+// 读输入法当前组字串与光标位置（flags 是 WM_IME_COMPOSITION 的 lParam）。
+// 组字串交给终端自绘，这里只把 IMM 的 UTF-16 内容抄出来。
+void readComposition(HWND hwnd, LPARAM flags, std::wstring& text, int& caret);
+
 // IME 锚点：把组字窗和候选列表摆到终端当前光标格上
 struct ImeAnchor {
     int cellW = 8, cellH = 18, padX = 0, padY = 0;

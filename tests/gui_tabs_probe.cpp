@@ -2699,6 +2699,32 @@ void connectionLogRegression() {
           "resetting the file channel clears the listing, selection, scroll and counters");
 }
 
+// 窗口缩放命中：四角优先于两边、单边、客户区中间、最大化时四边都够不着
+void chromeHitRegression() {
+    const RECT client{0, 0, 1000, 700};
+    const int border = 6;
+    check(chromeui::resizeHit(POINT{3, 3}, client, border, false) == HTTOPLEFT,
+          "the top-left corner wins over both of its edges");
+    check(chromeui::resizeHit(POINT{997, 3}, client, border, false) == HTTOPRIGHT,
+          "the top-right corner is its own hit");
+    check(chromeui::resizeHit(POINT{3, 697}, client, border, false) == HTBOTTOMLEFT,
+          "the bottom-left corner is its own hit");
+    check(chromeui::resizeHit(POINT{997, 697}, client, border, false) == HTBOTTOMRIGHT,
+          "the bottom-right corner is its own hit");
+    check(chromeui::resizeHit(POINT{2, 350}, client, border, false) == HTLEFT,
+          "the left edge on its own reports HTLEFT");
+    check(chromeui::resizeHit(POINT{998, 350}, client, border, false) == HTRIGHT,
+          "the right edge on its own reports HTRIGHT");
+    check(chromeui::resizeHit(POINT{500, 1}, client, border, false) == HTTOP,
+          "the top edge on its own reports HTTOP");
+    check(chromeui::resizeHit(POINT{500, 699}, client, border, false) == HTBOTTOM,
+          "the bottom edge on its own reports HTBOTTOM");
+    check(chromeui::resizeHit(POINT{500, 350}, client, border, false) == 0,
+          "the middle of the client area is not a resize edge");
+    check(chromeui::resizeHit(POINT{3, 3}, client, border, true) == 0,
+          "a maximized window has no resize edges at all");
+}
+
 // 顶部会话标签条：容量与溢出导航的几何、命中下标、滚动夹紧
 void sessionTabsRegression() {
     tabsui::State state;
@@ -5053,6 +5079,7 @@ int main(int argc, char** argv) {
         hostKeyRegression();
         layoutRegression();
         connectionLogRegression();
+        chromeHitRegression();
         sessionTabsRegression();
         tabNavRegression();
         fileChannelRegression();

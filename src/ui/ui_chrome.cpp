@@ -292,6 +292,23 @@ TitleLayout titleLayout(int clientWidth, int titleH) {
     return layout;
 }
 
+int resizeHit(POINT client, const RECT& clientRect, int border, bool zoomed) {
+    if (zoomed) return 0;
+    const bool left = client.x < border;
+    const bool right = client.x >= clientRect.right - border;
+    const bool top = client.y < border;
+    const bool bottom = client.y >= clientRect.bottom - border;
+    if (top && left) return HTTOPLEFT;
+    if (top && right) return HTTOPRIGHT;
+    if (bottom && left) return HTBOTTOMLEFT;
+    if (bottom && right) return HTBOTTOMRIGHT;
+    if (left) return HTLEFT;
+    if (right) return HTRIGHT;
+    if (top) return HTTOP;
+    if (bottom) return HTBOTTOM;
+    return 0;
+}
+
 std::wstring windowTitle(const std::string& session, const std::string& termTitle) {
     if (session.empty()) return L"rshell";
     std::wstring title = L"rshell - " + toWide(session);

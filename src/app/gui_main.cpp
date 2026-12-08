@@ -4451,14 +4451,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
                 if (IsZoomed(hwnd)) {
                     const UINT dpi = static_cast<UINT>(uiDpi() > 0 ? uiDpi() : 96);
-                    const int frameX = wincompat::systemMetric(SM_CXSIZEFRAME, dpi) +
-                                       wincompat::systemMetric(SM_CXPADDEDBORDER, dpi);
-                    const int frameY = wincompat::systemMetric(SM_CYSIZEFRAME, dpi) +
-                                       wincompat::systemMetric(SM_CXPADDEDBORDER, dpi);
-                    params->rgrc[0].left += frameX;
-                    params->rgrc[0].right -= frameX;
-                    params->rgrc[0].top += frameY;
-                    params->rgrc[0].bottom -= frameY;
+                    const wincompat::FrameInsets frame = wincompat::frameInsets(dpi);
+                    params->rgrc[0].left += frame.x;
+                    params->rgrc[0].right -= frame.x;
+                    params->rgrc[0].top += frame.y;
+                    params->rgrc[0].bottom -= frame.y;
                 }
             }
             return 0;
@@ -4475,23 +4472,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
 
             // 去掉非客户区后，缩放边缘要自己判定
-            if (!IsZoomed(hwnd)) {
-                const int border = dp(6);
-                RECT rc;
-                GetClientRect(hwnd, &rc);
-                const bool left = client.x < border;
-                const bool right = client.x >= rc.right - border;
-                const bool top = client.y < border;
-                const bool bottom = client.y >= rc.bottom - border;
-                if (top && left) return HTTOPLEFT;
-                if (top && right) return HTTOPRIGHT;
-                if (bottom && left) return HTBOTTOMLEFT;
-                if (bottom && right) return HTBOTTOMRIGHT;
-                if (left) return HTLEFT;
-                if (right) return HTRIGHT;
-                if (top) return HTTOP;
-                if (bottom) return HTBOTTOM;
-            }
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            const int edge = chromeui::resizeHit(client, rc, dp(6), IsZoomed(hwnd) != FALSE);
+            if (edge) return edge;
 
             if (client.y >= 0 && client.y < g_app.titleH) return HTCAPTION;
             return HTCLIENT;
@@ -4907,14 +4891,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             mi.cbSize = sizeof(mi);
             if (GetMonitorInfoW(monitor, &mi)) {
                 const UINT dpi = static_cast<UINT>(uiDpi() > 0 ? uiDpi() : 96);
-                const int frameX = wincompat::systemMetric(SM_CXSIZEFRAME, dpi) +
-                                   wincompat::systemMetric(SM_CXPADDEDBORDER, dpi);
-                const int frameY = wincompat::systemMetric(SM_CYSIZEFRAME, dpi) +
-                                   wincompat::systemMetric(SM_CXPADDEDBORDER, dpi);
-                info->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left - frameX;
-                info->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top - frameY;
-                info->ptMaxSize.x = (mi.rcWork.right - mi.rcWork.left) + frameX * 2;
-                info->ptMaxSize.y = (mi.rcWork.bottom - mi.rcWork.top) + frameY * 2;
+                const wincompat::FrameInsets frame = wincompat::frameInsets(dpi);
+                info->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left - frame.x;
+                info->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top - frame.y;
+                info->ptMaxSize.x = (mi.rcWork.right - mi.rcWork.left) + frame.x * 2;
+                info->ptMaxSize.y = (mi.rcWork.bottom - mi.rcWork.top) + frame.y * 2;
             }
             return 0;
         }

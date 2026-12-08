@@ -69,5 +69,18 @@ inline int systemMetric(int index, UINT dpi, const Api& functions = api()) {
     return MulDiv(GetSystemMetrics(index), static_cast<int>(dpi ? dpi : baseDpi), static_cast<int>(baseDpi));
 }
 
+// 无边框窗口的边框外扩量（横竖各一份）：最大化尺寸要按工作区 + 它算，
+// NCCALCSIZE 的客户区也要按它内缩，否则底部会空出一条桌面。
+struct FrameInsets {
+    int x = 0, y = 0;
+};
+
+inline FrameInsets frameInsets(UINT dpi, const Api& functions = api()) {
+    return FrameInsets{systemMetric(SM_CXSIZEFRAME, dpi, functions) +
+                           systemMetric(SM_CXPADDEDBORDER, dpi, functions),
+                       systemMetric(SM_CYSIZEFRAME, dpi, functions) +
+                           systemMetric(SM_CXPADDEDBORDER, dpi, functions)};
+}
+
 }  // namespace rshell::wincompat
 #endif

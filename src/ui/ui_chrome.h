@@ -92,6 +92,10 @@ TitleLayout titleLayout(int clientWidth, int titleH);  // 纯几何：右侧 4+1
 // 终端再带标题时末尾追加 " - 终端标题"。
 std::wstring windowTitle(const std::string& session, const std::string& termTitle);
 
+// 去掉非客户区之后，缩放边缘要自己判定：返回 HTTOPLEFT 之类的命中码。
+// 不在边上、或者已经最大化（四边都够不着）时返回 0。
+int resizeHit(POINT client, const RECT& clientRect, int border, bool zoomed);
+
 struct Fonts {
     HFONT ui = nullptr, uiBold = nullptr, title = nullptr, tiny = nullptr;
 };

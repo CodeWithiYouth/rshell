@@ -2694,6 +2694,146 @@ void hostKeyRegression() {
     hostkeyui::configure(hostkeyui::Host{});  // 还原成未配置状态
 }
 
+// 主窗口布局规划：各面板分多少地方、侧栏按钮清单、重连按钮与终端辅助条
+void layoutRegression() {
+    struct RestoreDpi {
+        const int saved = rshell::uiDpiSlot();
+        ~RestoreDpi() { rshell::uiDpiSlot() = saved; }
+    } restoreDpi;
+    rshell::setUiDpi(96);  // dp(x) == x：期望值全部用精确整数
+
+    layoutui::State s;
+    s.client = RECT{0, 0, 1200, 800};
+    s.uiTextH = 16;
+    s.hasPathEdit = true;
+    s.hasSearchEdit = true;
+    s.hasTerm = true;
+    s.hasSession = true;
+    s.shellRunning = true;
+    s.aiTabAlive = true;
+    s.idFsToggle = 901;
+    s.idFsAction = 902;
+    s.idFsUp = 903;
+    s.idFsRefresh = 904;
+    s.idReconnect = 905;
+
+    const layoutui::Plan base = layoutui::planLayout(s);
+    check(!base.tooSmall && base.titleH == 48 && base.statusH == 34,
+          "the title and status bars keep their fixed heights");
+    check(base.sidebarW == 300, "an un-dragged sidebar takes a quarter of the window");
+    check(base.contentTop == 48 + 36 + 14 && base.contentBottom == 800 - 34 - 14,
+          "the content area sits between the tab row and the status bar");
+    check(base.tabsRect.left == 14 && base.tabsRect.top == 48 &&
+              base.tabsRect.right == 1186 && base.tabsRect.bottom == 84,
+          "the tab strip spans the window below the title bar");
+
+    s.fsCollapsed = true;
+    const layoutui::Plan collapsed = layoutui::planLayout(s);
+    check(collapsed.sidebarW == 34 && collapsed.buttons.size() == 2 &&
+              collapsed.buttons[0].id == 901 && collapsed.buttons[1].id == 902,
+          "a collapsed sidebar keeps only the toggle and the action icon");
+    check(collapsed.buttons[1].rc.left == 14 + (34 - 26) / 2 &&
+              collapsed.buttons[1].rc.right - collapsed.buttons[1].rc.left == 26,
+          "the collapsed action icon is a centered 26px square");
+    check(IsRectEmpty(&collapsed.fsPathRect) && IsRectEmpty(&collapsed.fsSplitter),
+          "a collapsed sidebar has no path bar and no splitter");
+    s.fsCollapsed = false;
+
+    s.sidebarWanted = 1000;
+    s.client = RECT{0, 0, 1000, 800};
+    check(layoutui::planLayout(s).sidebarW == 500,
+          "a remembered sidebar width is capped by half the window");
+    s.sidebarWanted = 50;
+    s.client = RECT{0, 0, 200, 800};
+    check(layoutui::planLayout(s).sidebarW == 200,
+          "a remembered sidebar width is floored at 200");
+    s.sidebarWanted = 0;
+    s.client = RECT{0, 0, 1200, 800};
+
+    s.aiOpen = true;
+    s.aiDockWanted = 400;
+    const layoutui::Plan dock = layoutui::planLayout(s);
+    check(!dock.aiFullScreen && dock.aiWidth == 392,
+          "a docked AI panel is capped so the terminal keeps its room");
+    check(dock.aiRect.left == 1186 - 392 && dock.aiRect.right == 1186 &&
+              dock.aiRect.top == 98 && dock.aiRect.bottom == 752,
+          "the docked AI panel hugs the right padding inside the content area");
+    check(dock.aiSplitter.left == dock.aiRect.left - 12 &&
+              dock.aiSplitter.right == dock.aiRect.left + 2,
+          "the AI splitter straddles the gap left of the docked panel");
+
+    s.aiFull = true;
+    const layoutui::Plan full = layoutui::planLayout(s);
+    check(full.aiFullScreen && full.aiWidth == 0 && full.aiRect.left == 14 &&
+              full.aiRect.top == 98 && full.aiRect.right == 1186 &&
+              full.aiRect.bottom == 800,
+          "a fullscreen AI panel takes the content area down to the window edge");
+    s.aiOpen = false;  // aiFull 残留：面板已关，全屏旗标不该再生效
+    check(!layoutui::planLayout(s).aiFullScreen,
+          "a stale fullscreen flag cannot hide the panels when the AI panel is closed");
+    s.aiFull = false;
+    s.aiOpen = false;
+    s.aiDockWanted = 0;
+
+    s.client = RECT{0, 0, 1200, 150};
+    check(layoutui::planLayout(s).tooSmall,
+          "a client area shorter than the content minimum abandons the layout");
+    s.client = RECT{0, 0, 1200, 800};
+
+    check(base.buttons.size() == 4 && base.buttons[0].id == 902 &&
+              base.buttons[1].id == 903 && base.buttons[2].id == 904 &&
+              base.buttons[3].id == 901,
+          "an expanded sidebar lists action, up, refresh and toggle in order");
+    check(base.buttons[0].rc.top == 752 - 36 && base.buttons[0].rc.bottom == 752 &&
+              base.buttons[0].primary && !base.buttons[0].secondary,
+          "the main action button spans the sidebar bottom");
+    check(base.buttons[1].rc.left == 314 - 30 && base.buttons[1].rc.right == 314 &&
+              base.buttons[1].rc.top == 98 + 36,
+          "the up button sits at the right of the group header");
+    check(base.buttons[2].rc.right == 314 - 54 &&
+              base.buttons[3].rc.right == 314 - 54 - 22 - 4,
+          "refresh and toggle line up leftward from the tab strip edge");
+
+    s.shellRunning = false;
+    const layoutui::Plan reconnect = layoutui::planLayout(s);
+    check(reconnect.buttons.size() == 5 && reconnect.buttons[4].id == 905 &&
+              reconnect.buttons[4].rc.left == 1186 - 108 &&
+              reconnect.buttons[4].rc.right == 1186 &&
+              reconnect.buttons[4].rc.top == 98,
+          "a stopped session offers the reconnect button at the terminal's top right");
+    check(reconnect.termHeaderH == 38,
+          "the reconnect button reserves the terminal helper strip");
+    s.shellRunning = true;
+    check(base.termHeaderH == 0, "a running shell needs no helper strip");
+
+    s.searchOpen = true;
+    const layoutui::Plan searching = layoutui::planLayout(s);
+    check(searching.buttons.size() == 4 && searching.termHeaderH == 38,
+          "the search box also reserves the helper strip, without a reconnect button");
+    s.searchOpen = false;
+
+    const int termX = 14 * 2 + base.sidebarW;
+    check(base.termRect.left == termX && base.termRect.right == 1186 &&
+              base.termRect.top == 98 && base.termRect.bottom == 752,
+          "the terminal fills from the sidebar gap to the right padding");
+    check(base.searchBox.left == termX + 4 && base.searchClose.right == 1186 &&
+              base.searchPrev.right <= base.searchNext.left &&
+              base.searchNext.right <= base.searchClose.left,
+          "the search row runs from the terminal's left edge to its right edge");
+    check(base.fsSplitter.left == 14 + 300 && base.fsSplitter.right == termX &&
+              base.fsSplitter.bottom == 752,
+          "the sidebar splitter covers the gap beside the file panel");
+    check(base.listRect.left == 14 && base.listRect.right == 314 &&
+              base.listRect.top == 98 + 76 && base.listRect.bottom == 752 - 36 - 8,
+          "the file list fills the sidebar between the header and the action button");
+    check(base.pathEditRect.left == 14 + 7 &&
+              base.pathEditRect.bottom - base.pathEditRect.top == 18,
+          "the path edit is vertically centred in the path bar");
+    check(base.searchEditRect.bottom - base.searchEditRect.top == 16 &&
+              base.searchEditRect.right - base.searchEditRect.left == 670,
+          "the search edit fills the search box up to its minimum width");
+}
+
 void mainMenuRegression() {
     const auto items = buildMainMenu();
     check(items.size() == 8, "main menu keeps six groups, one separator and exit");
@@ -4715,6 +4855,7 @@ int main(int argc, char** argv) {
         termInputRegression();
         connectionPlanRegression();
         hostKeyRegression();
+        layoutRegression();
         sessionTabsRegression();
         fontSetRegression();
         proxyApplyRegression();

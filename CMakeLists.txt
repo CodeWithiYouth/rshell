@@ -289,6 +289,7 @@ if(WIN32)
         src/ui/ui_terminal_paint.cpp # 终端网格绘制：分段、字体切段、光标与组字串
         src/ui/ui_term_input.cpp    # 终端输入编码与命中几何
         src/ui/ui_hostkey.cpp       # 首次连接的主机指纹确认
+        src/ui/ui_layout.cpp        # 主窗口布局规划：各面板分多少地方
         src/ui/ui_session_tabs.cpp  # 顶部会话标签条：布局、命中与绘制
         src/ui/ui_transfers.cpp   # 传输面板：状态栏胶囊 + 逐项列表的几何、命中与绘制
         src/ui/ui_log.cpp         # ~/.rshell/gui.log 轻量日志
@@ -375,7 +376,7 @@ if(RSHELL_BUILD_TESTS)
             src/ui/ui_sessions.cpp src/ui/ui_remote_edit.cpp src/ui/ui_statusbar.cpp src/ui/ui_chrome.cpp src/ui/ui_vault.cpp src/ui/ui_placement.cpp
             src/ui/ui_update.cpp
             src/ui/ui_mcp_approval.cpp src/ui/ui_mcp_settings.cpp src/ui/ui_terminal_paint.cpp
-            src/ui/ui_term_input.cpp src/ui/ui_hostkey.cpp src/ui/ui_session_tabs.cpp
+            src/ui/ui_term_input.cpp src/ui/ui_hostkey.cpp src/ui/ui_session_tabs.cpp src/ui/ui_layout.cpp
             src/ui/ui_transfers.cpp src/ui/ui_log.cpp
             src/ai/ai_panel.cpp src/ai/ai_tab.cpp src/ai/ai_ssh_backend.cpp src/ai/md_render.cpp
             src/core/update_check.cpp ${RSHELL_AI_SOURCES})

@@ -63,6 +63,7 @@
 #include "ui_hostkey.h"   // 首次连接的主机指纹确认（工作线程同步回 UI 线程）
 #include "ui_fileicons.h"
 #include "ui_filelist.h"   // 远端文件列表：行几何、滚动边界、命中与整面板绘制
+#include "ui_layout.h"     // 主窗口布局规划：各面板分多少地方
 #include "ui_fonts.h"
 #include "ui_menu.h"
 #include "ui_log.h"
@@ -3226,55 +3227,49 @@ void layoutMain(HWND hwnd) {
     hideStatusHint();
     RECT rc;
     GetClientRect(hwnd, &rc);
-    const int pad = dp(14);
-    const int titleH = dp(48);
-    const int statusH = dp(34);
-    const int btnH = dp(36);
-    // 文件面板宽度：拖过分隔条就按记住的值，否则按窗口四分之一（230~340）
-    const int sidebarMax = std::max<int>(dp(240), std::min<int>(rc.right / 2, dp(560)));
-    const int sidebarW =
-        g_app.fsCollapsed
-            ? dp(34)  // 折叠成一条窄栏，只留展开按钮
-            : (g_app.sidebarWanted > 0
-                   ? std::clamp(g_app.sidebarWanted, dp(200), sidebarMax)
-                   : std::clamp<int>(rc.right / 4, dp(230), dp(340)));
-
-    g_app.titleH = titleH;
-    g_app.statusH = statusH;
 
     // 展开的传输列表贴在状态栏上方：内容区要给它让位，否则会被终端/文件列表挡住
     const int panelH = transfersui::panelHeight(g_app.transfers);
 
-    g_app.tabsRect = tabsui::stripRect(rc.right, titleH);
-    ensureActiveTabVisible(rc.right);
-    const int contentTop = titleH + dp(36) + pad;
-    const int contentBottom = rc.bottom - statusH - panelH - pad;
-    if (contentBottom - contentTop < dp(110)) return;
+    // 布局规划不认 App：把宿主状态抄一份交进去，拿回整套矩形与按钮清单
+    layoutui::State s;
+    s.client = rc;
+    s.fsCollapsed = g_app.fsCollapsed;
+    s.sidebarWanted = g_app.sidebarWanted;
+    s.aiDockWanted = g_app.aiDockWanted;
+    s.aiOpen = g_app.aiOpen;
+    s.aiFull = g_app.aiFull;
+    s.aiTabAlive = g_app.aiTab != nullptr;
+    s.transfersPanelH = panelH;
+    s.uiTextH = g_app.uiTextH;
+    s.hasPathEdit = g_app.fsPathEdit != nullptr;
+    s.hasSearchEdit = g_app.searchEdit != nullptr;
+    s.searchOpen = g_app.searchOpen;
+    s.shellRunning = g_app.shell->running();
+    s.connecting = g_app.connecting;
+    s.hasSession = selectedSession() != nullptr;
+    s.hasTerm = g_app.term != nullptr;
+    s.idFsToggle = ID_BTN_FS_TOGGLE;
+    s.idFsAction = ID_BTN_ACTION;
+    s.idFsUp = ID_BTN_FS_UP;
+    s.idFsRefresh = ID_BTN_FS_REFRESH;
+    s.idReconnect = IDM_RECONNECT;
 
-    // AI 面板：全局只有一份，停靠在内容区右侧，或全屏占据内容区
-    // 全屏只在「面板确实开着」时生效——aiFull 万一残留（面板已关），
-    // 也不能让终端和文件面板被永久隐藏。
-    const bool aiFullScreen = g_app.aiOpen && g_app.aiFull && g_app.aiTab != nullptr;
-    // 宽度：拖过分隔条就按记住的值；否则给终端留够位置（至少 ~60 列）
-    const int aiWanted = g_app.aiDockWanted > 0 ? g_app.aiDockWanted
-                                           : std::clamp<int>(rc.right / 3, dp(360), dp(560));
-    const int aiMax = std::max<int>(dp(280), rc.right - pad * 2 - sidebarW - dp(480));
-    const int aiWidth = (g_app.aiOpen && !aiFullScreen)
-                            ? std::clamp<int>(aiWanted, dp(280), std::max<int>(dp(280), aiMax))
-                            : 0;
-    RECT aiRect{};
-    if (g_app.aiOpen) {
-        aiRect = aiFullScreen
-                     ? RECT{pad, contentTop, rc.right - pad, rc.bottom}
-                     : RECT{rc.right - pad - aiWidth, contentTop, rc.right - pad, contentBottom};
-    }
-    g_app.layoutAiDockW = aiWidth;
+    const layoutui::Plan plan = layoutui::planLayout(s);
+
+    g_app.titleH = plan.titleH;
+    g_app.statusH = plan.statusH;
+    g_app.tabsRect = plan.tabsRect;
+    ensureActiveTabVisible(rc.right);
+    if (plan.tooSmall) return;
+
+    g_app.layoutAiDockW = plan.aiWidth;
     if (g_app.aiTab) {
-        g_app.aiTab->setBounds(aiRect);
+        g_app.aiTab->setBounds(plan.aiRect);
         g_app.aiTab->show(g_app.aiOpen);
     }
 
-    if (aiFullScreen) {
+    if (plan.aiFullScreen) {
         // 全屏模式：会话控件全部让位
         if (g_app.list) ShowWindow(g_app.list, SW_HIDE);
         if (g_app.term) ShowWindow(g_app.term, SW_HIDE);
@@ -3289,108 +3284,44 @@ void layoutMain(HWND hwnd) {
     if (g_app.status) ShowWindow(g_app.status, SW_SHOW);
     if (g_app.fsPathEdit) ShowWindow(g_app.fsPathEdit, g_app.fsCollapsed ? SW_HIDE : SW_SHOW);
 
-    // 侧栏：分组标题 + 文件列表 + 底部一个动作按钮（打开会话 / 断开）
-    const int headerH = dp(76);
-    const int listTop = contentTop + headerH;
-    const int buttonY = contentBottom - btnH;
-    const int listH = std::max(dp(48), buttonY - dp(8) - listTop);
-
-    g_app.listTop = listTop;
-    g_app.sidebarW = sidebarW;
-    g_app.contentTop = contentTop;
-    g_app.contentBottom = contentBottom;
-    // 路径条：标题行左侧（右边留给「上级目录」小按钮），点一下能输入路径
-    g_app.fsPathRect = g_app.fsCollapsed
-                           ? RECT{}
-                           : RECT{pad, contentTop + dp(36), pad + sidebarW - dp(36),
-                                  contentTop + dp(66)};
+    g_app.listTop = plan.listRect.top;
+    g_app.sidebarW = plan.sidebarW;
+    g_app.contentTop = plan.contentTop;
+    g_app.contentBottom = plan.contentBottom;
+    g_app.fsPathRect = plan.fsPathRect;
     if (g_app.fsPathEdit) {
-        const RECT& box = g_app.fsPathRect;
-        const int editH = std::min<int>(box.bottom - box.top - dp(4), g_app.uiTextH + dp(2));
-        MoveWindow(g_app.fsPathEdit, box.left + dp(7), box.top + (box.bottom - box.top - editH) / 2,
-                   box.right - box.left - dp(14), editH, TRUE);
+        MoveWindow(g_app.fsPathEdit, plan.pathEditRect.left, plan.pathEditRect.top,
+                   plan.pathEditRect.right - plan.pathEditRect.left,
+                   plan.pathEditRect.bottom - plan.pathEditRect.top, TRUE);
         SendMessageW(g_app.fsPathEdit, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.tinyFont), TRUE);
     }
 
-    if (g_app.list) MoveWindow(g_app.list, pad, listTop, sidebarW, listH, TRUE);
+    if (g_app.list)
+        MoveWindow(g_app.list, plan.listRect.left, plan.listRect.top,
+                   plan.listRect.right - plan.listRect.left,
+                   plan.listRect.bottom - plan.listRect.top, TRUE);
 
     g_app.buttons.clear();
-    if (g_app.fsCollapsed) {
-        // 折叠成窄栏：顶部展开按钮 + 文件夹图标 + 一个小的连接/断开按钮
-        g_app.buttons.push_back(
-            App::UiButton{ID_BTN_FS_TOGGLE,
-                          RECT{pad, contentTop, pad + sidebarW, contentTop + dp(30)},
-                          false, true});
-        const int iconSize = dp(26);
-        const int iconLeft = pad + (sidebarW - iconSize) / 2;
-        g_app.buttons.push_back(
-            App::UiButton{ID_BTN_ACTION,
-                          RECT{iconLeft, contentTop + dp(66), iconLeft + iconSize,
-                               contentTop + dp(66) + iconSize},
-                          true, false});
-    } else {
-        // 主按钮：未连接时打开会话列表，连上后是断开（id 不变，文字按连接状态在绘制时决定）
-        g_app.buttons.push_back(App::UiButton{
-            ID_BTN_ACTION, RECT{pad, buttonY, pad + sidebarW, buttonY + btnH}, true, false});
-        // 分组标题右侧的「上级目录」小按钮
-        const int upSize = dp(30);
-        g_app.buttons.push_back(
-            App::UiButton{ID_BTN_FS_UP,
-                          RECT{pad + sidebarW - upSize, contentTop + dp(36), pad + sidebarW,
-                               contentTop + dp(66)},
-                          false, true});
-        // 标题行：折叠按钮 + 刷新按钮（紧挨着 SFTP 标签左边）
-        const int refreshSize = dp(22);
-        const int refreshRight = pad + sidebarW - dp(54);
-        g_app.buttons.push_back(
-            App::UiButton{ID_BTN_FS_REFRESH,
-                          RECT{refreshRight - refreshSize, contentTop + dp(2), refreshRight,
-                               contentTop + dp(2) + refreshSize},
-                          false, true});
-        g_app.buttons.push_back(
-            App::UiButton{ID_BTN_FS_TOGGLE,
-                          RECT{refreshRight - refreshSize * 2 - dp(4), contentTop + dp(2),
-                               refreshRight - refreshSize - dp(4), contentTop + dp(2) + refreshSize},
-                          false, true});
-    }
+    for (const layoutui::ButtonSpec& spec : plan.buttons)
+        g_app.buttons.push_back(App::UiButton{spec.id, spec.rc, spec.primary, spec.secondary});
 
     if (g_app.term) {
-        const int termX = pad * 2 + sidebarW;
-        // 停靠模式下右侧让给 AI 面板
-        const int termRight = (g_app.aiOpen && !aiFullScreen) ? aiRect.left - dp(10)
-                                                             : rc.right - pad;
-        // 两条分隔条的命中区：文件面板右侧的空隙、终端与 AI 面板之间的空隙
-        g_app.fsSplitter = g_app.fsCollapsed
-                               ? RECT{}
-                               : RECT{pad + sidebarW, contentTop, termX, contentBottom};
-        g_app.aiSplitter = (g_app.aiOpen && !aiFullScreen)
-                               ? RECT{termRight - dp(2), contentTop, aiRect.left + dp(2),
-                                      contentBottom}
-                               : RECT{};
-        const int termW = std::max(dp(120), termRight - termX);
-        g_app.searchBox = RECT{termX + dp(4), contentTop, termRight - dp(170), contentTop + dp(28)};
-        g_app.searchPrev = RECT{termRight - dp(88), contentTop, termRight - dp(60), contentTop + dp(28)};
-        g_app.searchNext = RECT{termRight - dp(58), contentTop, termRight - dp(30), contentTop + dp(28)};
-        g_app.searchClose = RECT{termRight - dp(28), contentTop, termRight, contentTop + dp(28)};
+        g_app.fsSplitter = plan.fsSplitter;
+        g_app.aiSplitter = plan.aiSplitter;
+        g_app.searchBox = plan.searchBox;
+        g_app.searchPrev = plan.searchPrev;
+        g_app.searchNext = plan.searchNext;
+        g_app.searchClose = plan.searchClose;
         if (g_app.searchEdit) {
-            const RECT& box = g_app.searchBox;
-            const int editH = std::min<int>(box.bottom - box.top - dp(4), g_app.uiTextH);
-            MoveWindow(g_app.searchEdit, box.left + dp(7), box.top + (box.bottom - box.top - editH) / 2,
-                       std::max(dp(20), static_cast<int>(box.right - box.left) - dp(14)), editH, TRUE);
+            MoveWindow(g_app.searchEdit, plan.searchEditRect.left, plan.searchEditRect.top,
+                       plan.searchEditRect.right - plan.searchEditRect.left,
+                       plan.searchEditRect.bottom - plan.searchEditRect.top, TRUE);
             SendMessageW(g_app.searchEdit, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.uiFont), TRUE);
         }
-        if (!g_app.searchOpen && !g_app.shell->running() && !g_app.connecting && selectedSession())
-            g_app.buttons.push_back(App::UiButton{IDM_RECONNECT,
-                RECT{termRight - dp(108), contentTop, termRight, contentTop + dp(28)}, false, true});
-        // 终端上方的旧标题栏已删（标签栏已有会话名）；
-        // 只有搜索框或重连按钮需要时才留出这条辅助条
-        const bool needTermHeader =
-            g_app.searchOpen ||
-            (!g_app.shell->running() && !g_app.connecting && selectedSession());
-        g_app.termHeaderH = needTermHeader ? dp(38) : 0;
-        const int termTop = contentTop + g_app.termHeaderH;
-        MoveWindow(g_app.term, termX, termTop, termW,
-                   std::max(dp(80), contentBottom - termTop), TRUE);
+        g_app.termHeaderH = plan.termHeaderH;
+        MoveWindow(g_app.term, plan.termRect.left, plan.termRect.top,
+                   plan.termRect.right - plan.termRect.left,
+                   plan.termRect.bottom - plan.termRect.top, TRUE);
     }
     // 按钮/标题栏都是自绘的，布局变了要重画
     InvalidateRect(hwnd, nullptr, TRUE);

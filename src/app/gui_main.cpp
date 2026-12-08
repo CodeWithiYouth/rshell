@@ -36,6 +36,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "connection_plan.h"  // 会话配置 + 内存口令 -> ConnectionOptions
 #include "credential_store.h"
 #include "ai_panel.h"
 #include "ai_ssh_backend.h"
@@ -59,6 +60,7 @@
 #include "ui_dnd.h"          // 远端文件拖出：OLE 拖动源与事件翻译
 #include "ui_gdi.h"
 #include "ui_gdiplus.h"
+#include "ui_hostkey.h"   // 首次连接的主机指纹确认（工作线程同步回 UI 线程）
 #include "ui_fileicons.h"
 #include "ui_filelist.h"   // 远端文件列表：行几何、滚动边界、命中与整面板绘制
 #include "ui_fonts.h"
@@ -110,7 +112,7 @@ enum : UINT {
     WM_CONNECT_FAIL = WM_APP + 4,
     WM_FS_EVENT = WM_APP + 5,     // lParam = FsEvent*（UI 线程负责释放）
     WM_FS_STATS = WM_APP + 6,     // lParam = RemoteStats*（UI 线程负责释放）
-    WM_ASK_HOSTKEY = WM_APP + 7,  // lParam = HostKeyRequest*（工作线程同步等待）
+    WM_ASK_HOSTKEY = WM_APP + 7,  // lParam = hostkeyui::Request*（工作线程同步等待）
     WM_FS_CONFLICT = WM_APP + 11,
     WM_SHELL_FLUSH = WM_APP + 12, // One pending notification per connection.
     WM_MCP_RESOLVE_HOST = WM_APP + 13,  // lParam = McpResolveRequest*（HTTP 线程同步等待）
@@ -1669,34 +1671,12 @@ void connectToSession(const Session& session, const std::wstring& password,
     g_app.pendingShellClose.reset();
 
     ConnectionOptions options;
-    options.host = session.host;
-    options.port = session.port > 0 ? session.port : 22;
-    options.user = session.user;
-    options.keyPath = session.keyPath;
-    // toUtf8 会产生一份 UTF-8 明文，用完立刻抹掉（options 里那份由
-    // ConnectionOptions 的析构函数负责）
-    std::string utf8Password = toUtf8(password);
-    options.password = utf8Password;
-    wipeString(utf8Password);
-    std::string utf8KeyPassphrase = toUtf8(keyPassphrase);
-    options.keyPassphrase = utf8KeyPassphrase;
-    wipeString(utf8KeyPassphrase);
-    options.timeoutSec = 20;
-    options.allowDefaultKeys = true;
-
-    if (session.keepAliveSec > 0)
-        options.keepAliveSec = std::clamp(session.keepAliveSec, 5, 3600);
-
     std::string proxyError;
-    if (!applySessionProxy(options, session, proxyError)) {
+    if (!buildConnectionOptions(session, password, keyPassphrase, options, proxyError)) {
         messageWarn(L"代理配置无效",
                     L"会话 “" + toWide(session.name) + L"” 的代理地址无法解析：" + toWide(proxyError));
         setStatus(L"代理配置无效", true);
         return;
-    }
-
-    if (options.user.empty()) {
-        if (const char* env = std::getenv("USERNAME")) options.user = env;
     }
 
     HWND mainWindow = g_app.main;
@@ -1870,43 +1850,20 @@ void runAutoReconnectAttempt() {
 
 // ---------------------------------------------------------------- 主机密钥确认
 //
-// 连接跑在工作线程，这里用 SendMessage 把确认请求同步到 UI 线程，
-// 这样弹出的是自绘对话框而不是系统 MessageBox。
+// 实现在 ui_hostkey.{h,cpp}：确认框的文案、按钮和「工作线程同步回 UI 线程」的
+// 投递都在那一层。这里只留旧名字给 mainProc 和连接回调，以及启动时交一次宿主。
 
-struct HostKeyRequest {
-    UINT_PTR connectionId = 0;
-    std::string host;
-    std::string keyType;
-    std::string fingerprint;
-    bool accepted = false;
-};
-
-bool runHostKeyDialog(const std::string& host, const std::string& keyType,
-                      const std::string& fingerprint) {
-    MessageSpec spec;
-    spec.kind = 1;
-    spec.title = L"确认主机密钥";
-    spec.text = L"该主机尚未记录在 known_hosts 中。请核对指纹，确认这是你要连接的主机：";
-    spec.detail = toWide(host) + L"\n" + toWide(keyType) + L"\n" + toWide(fingerprint);
-    spec.buttons = {L"取消", L"信任并连接"};
-    spec.defaultIndex = 0;  // 默认停在「取消」，避免误信任
-    return showMessage(spec) == 1;
+hostkeyui::Host hostKeyHost() {
+    hostkeyui::Host host;
+    host.mainWindow = []() { return g_app.main; };
+    host.closing = []() { return g_applicationClosing.load(); };
+    host.messageId = WM_ASK_HOSTKEY;
+    return host;
 }
 
 bool askHostKey(const std::string& host, const std::string& keyType,
                 const std::string& fingerprint, UINT_PTR connectionId) {
-    if (g_applicationClosing.load()) return false;
-    if (!g_app.main || !IsWindow(g_app.main)) return false;
-    if (GetCurrentThreadId() == GetWindowThreadProcessId(g_app.main, nullptr)) {
-        return runHostKeyDialog(host, keyType, fingerprint);
-    }
-    HostKeyRequest request;
-    request.connectionId = connectionId;
-    request.host = host;
-    request.keyType = keyType;
-    request.fingerprint = fingerprint;
-    SendMessageW(g_app.main, WM_ASK_HOSTKEY, 0, reinterpret_cast<LPARAM>(&request));
-    return request.accepted;
+    return hostkeyui::ask(host, keyType, fingerprint, connectionId);
 }
 
 // ---------------------------------------------------------------- 会话管理窗口
@@ -2745,30 +2702,15 @@ void openFileContextMenu(HWND hwnd, POINT screenPt) {
 
 // ---- 文件通道（独立 SSH 连接）的生命周期 ----
 
+// 选项拼装复用 connection_plan（和终端通道同一份）；文件通道只保留自己的两处差异：
+// 超时更短（15 秒），代理配置无效时只记日志、不弹框中止。
 ConnectionOptions makeRemoteOptions(const Session& session, const std::wstring& password,
                                     const std::wstring& keyPassphrase) {
     ConnectionOptions options;
-    options.host = session.host;
-    options.port = session.port > 0 ? session.port : 22;
-    options.user = session.user;
-    options.keyPath = session.keyPath;
-    std::string utf8Password = toUtf8(password);
-    options.password = utf8Password;
-    wipeString(utf8Password);
-    std::string utf8KeyPassphrase = toUtf8(keyPassphrase);
-    options.keyPassphrase = utf8KeyPassphrase;
-    wipeString(utf8KeyPassphrase);
+    std::string proxyError;
+    if (!buildConnectionOptions(session, password, keyPassphrase, options, proxyError))
+        guiLog("文件通道的代理配置无效：" + proxyError);
     options.timeoutSec = 15;
-    options.allowDefaultKeys = true;
-
-    if (!session.proxyUrl.empty()) {
-        std::string proxyError;
-        if (!applySessionProxy(options, session, proxyError))
-            guiLog("文件通道的代理配置无效：" + proxyError);
-    }
-    if (options.user.empty()) {
-        if (const char* env = std::getenv("USERNAME")) options.user = env;
-    }
     const UINT_PTR connectionId = g_app.fsConnectionId;
     options.confirmHostKey = [connectionId](const std::string& hostField, const std::string& fingerprint,
                                 const std::string& keyType) {
@@ -5506,11 +5448,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_ASK_HOSTKEY: {
-            auto* request = reinterpret_cast<HostKeyRequest*>(lp);
+            auto* request = reinterpret_cast<hostkeyui::Request*>(lp);
             if (request && !g_applicationClosing.load() &&
                 (!request->connectionId || findSessionState(request->connectionId, true, true))) {
                 request->accepted =
-                    runHostKeyDialog(request->host, request->keyType, request->fingerprint);
+                    hostkeyui::runDialog(request->host, request->keyType, request->fingerprint);
             }
             return 0;
         }
@@ -5790,6 +5732,7 @@ int runGui(HINSTANCE inst, int showCommand) {
     // 保险库那一层（ui_vault.h）在这里交一次宿主：它要指到的东西都活到进程结束
     // （g_app 里的保险库和会话清单、状态栏、主窗口重画），之后各处直接调 vaultui::xxx()。
     vaultui::configure(vaultHost());
+    hostkeyui::configure(hostKeyHost());  // 主机密钥确认：主窗口、是否正在退出与确认消息号
     updateui::configure(updateHost());  // 状态栏 / 重排 / 是否正在退出，都只读这里的 g_app
     mcpui::configure(mcpApprovalHost());  // 审批卡只要这两样：主窗口句柄、是否正在退出
     mcpui::configureServer(mcpSettingsHost());  // 服务开关：再加状态栏、落盘、会话解析

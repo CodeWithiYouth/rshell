@@ -2617,6 +2617,83 @@ void dndRegression() {
           "drag-out waits for a ready SFTP channel");
 }
 
+// 连接选项拼装：端口与保活夹取、用户名回退、代理解析、口令转 UTF-8
+void connectionPlanRegression() {
+    Session s;
+    s.name = "t"; s.host = "h"; s.user = "u";
+    ConnectionOptions o;
+    std::string err;
+    check(buildConnectionOptions(s, L"", L"", o, err) && err.empty(),
+          "a bare session builds options without error");
+    check(o.host == "h" && o.user == "u" && o.port == 22 && o.timeoutSec == 20 &&
+              o.allowDefaultKeys,
+          "host and user pass through, terminal defaults are set");
+    s.port = 0;
+    ConnectionOptions o2;
+    check(buildConnectionOptions(s, L"", L"", o2, err) && o2.port == 22,
+          "port 0 falls back to 22");
+    s.port = 2222;
+    ConnectionOptions o3;
+    check(buildConnectionOptions(s, L"", L"", o3, err) && o3.port == 2222,
+          "an explicit port is kept");
+    s.keepAliveSec = 3;
+    ConnectionOptions o4;
+    check(buildConnectionOptions(s, L"", L"", o4, err) && o4.keepAliveSec == 5,
+          "keepalive below the floor is clamped up to 5");
+    s.keepAliveSec = 99999;
+    ConnectionOptions o5;
+    check(buildConnectionOptions(s, L"", L"", o5, err) && o5.keepAliveSec == 3600,
+          "keepalive above the ceiling is clamped down to 3600");
+    s.keepAliveSec = 0;
+    ConnectionOptions o6;
+    check(buildConnectionOptions(s, L"", L"", o6, err) && o6.keepAliveSec == 0,
+          "keepalive 0 stays off");
+    s.keepAliveSec = 30;
+    s.user = "";
+    const char* saved = std::getenv("USERNAME");
+    const std::string savedUser = saved ? saved : "";
+    _putenv_s("USERNAME", "probe-user");
+    ConnectionOptions o7;
+    const bool okUser = buildConnectionOptions(s, L"", L"", o7, err);
+    _putenv_s("USERNAME", savedUser.c_str());
+    check(okUser && o7.user == "probe-user",
+          "an empty user falls back to the USERNAME environment");
+    s.proxyUrl = "::bad::";
+    ConnectionOptions o8;
+    check(!buildConnectionOptions(s, L"", L"", o8, err) && !err.empty(),
+          "an unparseable proxy fails the build with an error");
+    s.proxyUrl = "socks5://10.0.0.7:1080";
+    ConnectionOptions o9;
+    check(buildConnectionOptions(s, L"", L"", o9, err) &&
+              o9.proxy.kind == ProxyConfig::Kind::Socks5 &&
+              o9.proxy.host == "10.0.0.7" && o9.proxy.port == 1080,
+          "a socks5 proxy url lands in the connection options");
+    ConnectionOptions o10;
+    check(buildConnectionOptions(s, L"口令", L"密语", o10, err) &&
+              o10.password == "\xe5\x8f\xa3\xe4\xbb\xa4" &&
+              o10.keyPassphrase == "\xe5\xaf\x86\xe8\xaf\xad",
+          "passwords are stored as UTF-8");
+}
+
+// 主机密钥确认：请求体默认值与 ask() 的两道守卫（弹框路径要模态循环，不在这测）
+void hostKeyRegression() {
+    hostkeyui::Request req;
+    check(req.connectionId == 0 && !req.accepted && req.host.empty(),
+          "a host key request starts empty and unaccepted");
+    hostkeyui::Host host;
+    host.closing = []() { return true; };
+    hostkeyui::configure(host);
+    check(!hostkeyui::ask("h", "ssh-ed25519", "AA:BB", 7),
+          "ask() refuses while the application is closing");
+    hostkeyui::Host host2;
+    host2.closing = []() { return false; };
+    host2.mainWindow = []() { return (HWND)nullptr; };
+    hostkeyui::configure(host2);
+    check(!hostkeyui::ask("h", "ssh-ed25519", "AA:BB", 7),
+          "ask() refuses when there is no main window");
+    hostkeyui::configure(hostkeyui::Host{});  // 还原成未配置状态
+}
+
 void mainMenuRegression() {
     const auto items = buildMainMenu();
     check(items.size() == 8, "main menu keeps six groups, one separator and exit");
@@ -4636,6 +4713,8 @@ int main(int argc, char** argv) {
         fsCollapseRegression();
         pasteFocusRegression();
         termInputRegression();
+        connectionPlanRegression();
+        hostKeyRegression();
         sessionTabsRegression();
         fontSetRegression();
         proxyApplyRegression();

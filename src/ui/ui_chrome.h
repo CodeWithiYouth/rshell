@@ -88,6 +88,10 @@ struct TitleLayout {
 };
 TitleLayout titleLayout(int clientWidth, int titleH);  // 纯几何：右侧 4+1 块在哪
 
+// 窗口标题文案：无会话 = "rshell"；有会话 = "rshell - 会话名"；
+// 终端再带标题时末尾追加 " - 终端标题"。
+std::wstring windowTitle(const std::string& session, const std::string& termTitle);
+
 struct Fonts {
     HFONT ui = nullptr, uiBold = nullptr, title = nullptr, tiny = nullptr;
 };

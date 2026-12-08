@@ -2504,6 +2504,51 @@ void termInputRegression() {
           "double-click selects the whole line");
 }
 
+// 标签条导航与命中映射：循环回绕、加号/前后箭头命中与滚动夹取、活动任务计数、窗口标题文案
+void tabNavRegression() {
+    check(tabsui::cycleIndex(0, 1, 3) == 1 && tabsui::cycleIndex(2, 1, 3) == 0,
+          "cycling forward wraps from the last tab to the first");
+    check(tabsui::cycleIndex(0, -1, 3) == 2 && tabsui::cycleIndex(1, -1, 3) == 0,
+          "cycling backward wraps from the first tab to the last");
+    check(tabsui::cycleIndex(0, 1, 1) == 0 && tabsui::cycleIndex(0, 5, 3) == 2,
+          "a single tab stays put and extra wraps reduce modulo count");
+
+    tabsui::Layout layout;
+    layout.add = RECT{900, 0, 936, 36};
+    layout.previous = RECT{700, 0, 736, 36};
+    layout.next = RECT{740, 0, 776, 36};
+    layout.capacity = 4;
+    const auto add = tabsui::navHit(POINT{918, 18}, layout, 12, 5);
+    check(add.kind == tabsui::Nav::Add && add.firstVisible == 5,
+          "a click on the add button keeps the scroll origin");
+    const auto prev = tabsui::navHit(POINT{718, 18}, layout, 12, 5);
+    check(prev.kind == tabsui::Nav::Previous && prev.firstVisible == 4,
+          "the previous arrow steps the scroll origin back one");
+    check(tabsui::navHit(POINT{718, 18}, layout, 12, 0).firstVisible == 0,
+          "the previous arrow stops at the first page");
+    const auto next = tabsui::navHit(POINT{758, 18}, layout, 12, 5);
+    check(next.kind == tabsui::Nav::Next && next.firstVisible == 6,
+          "the next arrow steps the scroll origin forward one");
+    check(tabsui::navHit(POINT{758, 18}, layout, 12, 8).firstVisible == 8,
+          "the next arrow stops at the last full page");
+    check(tabsui::navHit(POINT{10, 18}, layout, 12, 5).kind == tabsui::Nav::None,
+          "a click outside the arrows hits nothing");
+
+    transfersui::Panel panel;
+    check(transfersui::activeCount(panel) == 0, "an empty panel has no active tasks");
+    transfersui::Task task;
+    task.state = transfersui::State::Active;
+    panel.tasks.push_back(task);
+    task.state = transfersui::State::Done;
+    panel.tasks.push_back(task);
+    check(transfersui::activeCount(panel) == 1, "only running tasks count as active");
+
+    check(chromeui::windowTitle("", {}) == L"rshell", "no session keeps the bare product name");
+    check(chromeui::windowTitle("work", {}) == L"rshell - work", "a session appends its name");
+    check(chromeui::windowTitle("work", "root@work") == L"rshell - work - root@work",
+          "a terminal title appends after the session name");
+}
+
 // 顶部会话标签条：容量与溢出导航的几何、命中下标、滚动夹紧
 void sessionTabsRegression() {
     tabsui::State state;
@@ -4857,6 +4902,7 @@ int main(int argc, char** argv) {
         hostKeyRegression();
         layoutRegression();
         sessionTabsRegression();
+        tabNavRegression();
         fontSetRegression();
         proxyApplyRegression();
         dndRegression();

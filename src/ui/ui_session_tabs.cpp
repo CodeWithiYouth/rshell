@@ -51,6 +51,25 @@ int ensureVisible(int firstVisible, int active, int count, int capacity) {
     return std::clamp(firstVisible, 0, std::max(0, count - capacity));
 }
 
+int cycleIndex(int active, int direction, int count) {
+    if (count <= 0) return 0;
+    return (active + direction + count) % count;
+}
+
+NavHit navHit(POINT pt, const Layout& layout, int count, int firstVisible) {
+    NavHit hit;
+    hit.firstVisible = firstVisible;
+    if (PtInRect(&layout.add, pt)) hit.kind = Nav::Add;
+    else if (PtInRect(&layout.previous, pt)) {
+        hit.kind = Nav::Previous;
+        hit.firstVisible = std::max(0, firstVisible - 1);
+    } else if (PtInRect(&layout.next, pt)) {
+        hit.kind = Nav::Next;
+        hit.firstVisible = std::min(std::max(0, count - layout.capacity), firstVisible + 1);
+    }
+    return hit;
+}
+
 void paint(HDC dc, const State& state) {
     if (!state.visible || state.visible->empty()) return;
     const Layout strip = layout(state);

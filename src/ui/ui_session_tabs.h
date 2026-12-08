@@ -53,6 +53,18 @@ int hit(const Layout& layout, int firstVisible, POINT pt, bool* close = nullptr)
 // 保证活动标签落在 [firstVisible, firstVisible + capacity) 内，返回夹紧后的起点。
 int ensureVisible(int firstVisible, int active, int count, int capacity);
 
+// 按方向循环切标签（回绕）：返回目标下标。
+int cycleIndex(int active, int direction, int count);
+
+// 标签条空白处的点击落在谁头上：加号 / 前一页 / 后一页 / 空。
+// firstVisible 带回夹取后的滚动起点（前后箭头一次只走一格）。
+enum class Nav { None, Add, Previous, Next };
+struct NavHit {
+    Nav kind = Nav::None;
+    int firstVisible = 0;
+};
+NavHit navHit(POINT pt, const Layout& layout, int count, int firstVisible);
+
 void paint(HDC dc, const State& state);
 
 }  // namespace rshell::tabsui

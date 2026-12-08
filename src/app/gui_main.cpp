@@ -4335,8 +4335,7 @@ void disposeSessionState(SessionState& state) {
 void closeSessionTab(std::size_t index) {
     if (index >= g_tabs.size()) return;
     auto& state = sessionAt(index);
-    const bool transferring = std::any_of(state.transfers.tasks.begin(), state.transfers.tasks.end(),
-        [](const transfersui::Task& task) { return transfersui::active(task); });
+    const bool transferring = transfersui::activeCount(state.transfers) > 0;
     if (transferring && !messageConfirm(L"关闭标签", L"该标签仍有文件正在传输，关闭会取消这些任务。", L"关闭标签", L"继续传输")) return;
     if (g_tabs.size() == 1) {
         const auto theme = g_app.termData.theme();
@@ -4358,8 +4357,8 @@ void closeSessionTab(std::size_t index) {
 
 void cycleSessionTab(int direction) {
     if (g_tabs.empty()) return;
-    const int count = static_cast<int>(g_tabs.size());
-    switchSessionTab(static_cast<std::size_t>((static_cast<int>(g_activeTab) + direction + count) % count));
+    switchSessionTab(static_cast<std::size_t>(tabsui::cycleIndex(
+        static_cast<int>(g_activeTab), direction, static_cast<int>(g_tabs.size()))));
 }
 
 bool handleSessionTabClick(POINT pt) {
@@ -4373,10 +4372,9 @@ bool handleSessionTabClick(POINT pt) {
     }
     RECT client{}; GetClientRect(g_app.main, &client);
     const auto layout = sessionTabsLayout(client.right);
-    if (PtInRect(&layout.add, pt)) { newSessionTab(); openSessionManager(); }
-    else if (PtInRect(&layout.previous, pt)) g_app.firstVisibleTab = std::max(0, g_app.firstVisibleTab - 1);
-    else if (PtInRect(&layout.next, pt))
-        g_app.firstVisibleTab = std::min(std::max(0, static_cast<int>(g_tabs.size()) - layout.capacity), g_app.firstVisibleTab + 1);
+    const auto nav = tabsui::navHit(pt, layout, static_cast<int>(g_tabs.size()), g_app.firstVisibleTab);
+    if (nav.kind == tabsui::Nav::Add) { newSessionTab(); openSessionManager(); }
+    else if (nav.kind != tabsui::Nav::None) g_app.firstVisibleTab = nav.firstVisible;
     InvalidateRect(g_app.main, nullptr, FALSE);
     return true;
 }
@@ -4412,8 +4410,8 @@ void applyShellOutput(const std::string& data) {
     }
     InvalidateRect(g_app.term, nullptr, FALSE);
     if (!g_app.termData.title().empty()) {
-        SetWindowTextW(g_app.main, (L"rshell - " + toWide(g_app.currentSession) + L" - " +
-                                   toWide(g_app.termData.title())).c_str());
+        SetWindowTextW(g_app.main,
+                       chromeui::windowTitle(g_app.currentSession, g_app.termData.title()).c_str());
     }
 }
 
@@ -5241,7 +5239,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
 
             setStatus(status);
-            if (foregroundSession()) SetWindowTextW(hwnd, (L"rshell - " + toWide(g_app.currentSession)).c_str());
+            if (foregroundSession())
+                SetWindowTextW(hwnd, chromeui::windowTitle(g_app.currentSession, {}).c_str());
             if (foregroundSession()) SetFocus(g_app.term);
             updateButtons();
             InvalidateRect(g_app.term, nullptr, FALSE);

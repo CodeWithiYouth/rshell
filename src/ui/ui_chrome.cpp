@@ -292,6 +292,13 @@ TitleLayout titleLayout(int clientWidth, int titleH) {
     return layout;
 }
 
+std::wstring windowTitle(const std::string& session, const std::string& termTitle) {
+    if (session.empty()) return L"rshell";
+    std::wstring title = L"rshell - " + toWide(session);
+    if (!termTitle.empty()) title += L" - " + toWide(termTitle);
+    return title;
+}
+
 // 标题栏：logo + 应用名 + 当前会话 + 连接状态药丸 + 菜单/最小化/最大化/关闭
 TitleLayout paintTitleBar(HDC dc, const RECT& client, const TitleState& state) {
     const int h = state.titleH;

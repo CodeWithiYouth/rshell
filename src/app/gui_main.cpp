@@ -56,6 +56,7 @@
 #include "update_check.h"
 #include "ui_chrome.h"     // 标题栏、侧栏按钮与 UI 动画状态机
 #include "ui_dialog.h"
+#include "ui_dnd.h"          // 远端文件拖出：OLE 拖动源与事件翻译
 #include "ui_gdi.h"
 #include "ui_gdiplus.h"
 #include "ui_fileicons.h"
@@ -2634,135 +2635,23 @@ bool renderIconSheet(const std::wstring& outPath) {
 
 // ---------------------------------------------------------------- 拖入 / 拖出
 //
-// 拖入：文件面板接受 WM_DROPFILES，直接上传到当前目录。
-// 拖出：交给 dnd::VirtualFileData（虚拟文件：松手后资源管理器才来要数据），
-//       这里只负责把事件转成 UI 线程的 FsEvent，以及准备每次拖动的取消开关。
+// OLE 拖动源、取消开关和事件翻译在 ui_dnd.{h,cpp}；这里只把当前选中项和宿主
+// 能力交过去。拖入（WM_DROPFILES）直接上传，仍在文件面板那边。
 
-namespace {
-
-// 把拖放层的事件投递到 UI 线程（可能在资源管理器的复制线程上调用）
-void postDndEvent(HWND mainWindow, UINT_PTR connectionId, const dnd::Event& event) {
-    if (!mainWindow) return;
-    auto* message = new FsEvent();
-    switch (event.kind) {
-        case dnd::EventKind::Started:
-            message->kind = FsEventKind::Started;
-            message->message = toUtf8(event.name);  // Started 用文件名
-            break;
-        case dnd::EventKind::Progress:
-            message->kind = FsEventKind::Progress;
-            break;
-        case dnd::EventKind::Done:
-            message->kind = FsEventKind::Done;
-            message->message = toUtf8(event.name);
-            break;
-        case dnd::EventKind::Cancelled:
-            message->kind = FsEventKind::Cancelled;
-            break;
-        case dnd::EventKind::Failed:
-            message->kind = FsEventKind::Error;
-            message->message = event.message;
-            break;
-    }
-    message->path = event.key;
-    message->bytes = event.done;
-    message->total = event.total;
-    message->cancel = event.cancel;
-    postPayload(mainWindow, WM_FS_EVENT, connectionId, message);
+dndui::Host dndHost() {
+    dndui::Host host;
+    host.mainWindow = []() { return g_app.main; };
+    host.fsEventMessage = WM_FS_EVENT;
+    host.status = [](const std::wstring& text) { setStatus(text); };
+    return host;
 }
 
-// 拖动源：Esc 取消、松手放下；光标用系统默认样式（拖影由目标自己画）
-class DropSource : public IDropSource {
-public:
-    HRESULT QueryInterface(REFIID id, void** out) override {
-        if (!out) return E_INVALIDARG;
-        *out = nullptr;
-        if (id == IID_IUnknown || id == IID_IDropSource) {
-            *out = static_cast<IDropSource*>(this);
-            AddRef();
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-    ULONG AddRef() override { return static_cast<ULONG>(++ref_); }
-    ULONG Release() override {
-        const LONG left = --ref_;
-        if (left == 0) delete this;
-        return static_cast<ULONG>(left);
-    }
-    HRESULT QueryContinueDrag(BOOL escape, DWORD keys) override {
-        if (escape) return DRAGDROP_S_CANCEL;
-        if (!(keys & (MK_LBUTTON | MK_RBUTTON))) return DRAGDROP_S_DROP;
-        return S_OK;
-    }
-    HRESULT GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
-
-private:
-    ~DropSource() = default;
-    LONG ref_ = 1;
-};
-
-}  // namespace
-
-// 拖出：只声明「要拖哪个远端文件」，下载发生在松手之后（由资源管理器驱动）。
 void beginDragOut(HWND hwnd) {
-    const RemoteEntry* selected = selectedFileEntry();
-    if (!selected || selected->isDir() || !g_app.fsReady) return;
-    // 拷贝一份：DoDragDrop 期间可能收到新的目录列表把 fsEntries 换掉
-    const RemoteEntry entry = *selected;
-
-    std::vector<dnd::VirtualFile> files;
-    dnd::VirtualFile file;
-    file.key = entry.path;
-    file.name = toWide(entry.name);
-    file.size = entry.size;
-    file.cancel = std::make_shared<std::atomic<bool>>(false);
-    files.push_back(std::move(file));
-
-    const auto fs = g_app.fs;
-    dnd::ReaderFactory factory = [fs](const std::string& key, std::string* error) {
-        dnd::Reader reader;
-        auto source = fs->openReader(key, error);
-        if (!source) return reader;
-        reader.size = [source, fs]() { return source->size(); };
-        reader.read = [source, fs](char* buffer, std::size_t capacity, std::string* readError) {
-            return source->read(buffer, capacity, readError);
-        };
-        reader.close = [source, fs]() { source->close(); };
-        return reader;
-    };
-
-    const HWND mainWindow = g_app.main;
-    const UINT_PTR connectionId = g_app.fsConnectionId;
-    auto* data = new dnd::VirtualFileData(std::move(files), std::move(factory),
-        [mainWindow, connectionId](const dnd::Event& event) { postDndEvent(mainWindow, connectionId, event); });
-    // 「下载不卡 UI」的关键：先声明允许目标后台取数，放置目标才会自己起线程读流
-    // 并立刻从 Drop 返回；DoDragDrop 一返回，UI 线程马上回到消息循环，后面的
-    // 下载全在后台线程（我们的预取线程 + 目标的复制线程）上跑。
-    data->SetAsyncMode(TRUE);
-    auto* source = new DropSource();
-    DWORD effect = DROPEFFECT_NONE;
-    const HRESULT hr = DoDragDrop(data, source, DROPEFFECT_COPY, &effect);
-    // 必须在 Release 之前问：TRUE 表示目标已经把取数挪到后台线程，
-    // 此刻传输还没结束，进度以 FsEvent 为准。
-    BOOL inProgress = FALSE;
-    data->InOperation(&inProgress);
-    source->Release();
-    data->Release();
-
-    if (FAILED(hr) || effect == DROPEFFECT_NONE) {
-        setStatus(L"没有放到目标位置，" + toWide(entry.name) + L" 未下载");
-        return;
-    }
-    // 真正落到哪个目录由资源管理器决定；进度从松手那一刻开始在状态栏里走
-    if (inProgress == TRUE) {
-        setStatus(L"正在后台下载 " + toWide(entry.name) + L"，窗口可以继续操作…");
-    } else {
-        setStatus(L"正在把 " + toWide(entry.name) + L" 下载到拖放位置…");
-    }
     (void)hwnd;
+    const RemoteEntry* selected = selectedFileEntry();
+    if (!selected) return;
+    dndui::beginDragOut(*selected, g_app.fsReady, g_app.fs, g_app.fsConnectionId);
 }
-
 
 // 文件面板右键菜单：上传 ▸ / 续传 ▸ / 新建 ▸ / 下载 / 编辑 / 删除 / 复制路径 / 刷新 / 断开
 std::vector<popup::Item> buildFileContextMenu() {
@@ -5906,6 +5795,7 @@ int runGui(HINSTANCE inst, int showCommand) {
     mcpui::configureServer(mcpSettingsHost());  // 服务开关：再加状态栏、落盘、会话解析
     transfersui::configure(transfersHost());  // 传输面板：状态栏高度、会话标识、重排与状态栏文案
     edit::configure(editHost());  // 远端编辑：当前连接、状态栏、消息框、传输任务表与编辑器窗口
+    dndui::configure(dndHost());  // 拖出：主窗口、FsEvent 消息号与状态栏文案
 
     // 上次是最大化就还原最大化；启动参数明确要求最小化时仍然尊重启动参数
     if (restored && g_app.windowPlacement.maximized && showCommand != SW_SHOWMINIMIZED &&

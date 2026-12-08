@@ -2606,6 +2606,17 @@ void proxyApplyRegression() {
           "a session without a proxy leaves the connection direct");
 }
 
+// 拖出：目录和未就绪的文件通道不能启动 OLE 拖动
+void dndRegression() {
+    RemoteEntry folder;
+    folder.mode = LIBSSH2_SFTP_S_IFDIR;
+    check(!dndui::beginDragOut(folder, true, nullptr, 1), "directories are not dragged out");
+    RemoteEntry file;
+    file.mode = LIBSSH2_SFTP_S_IFREG;
+    check(!dndui::beginDragOut(file, false, nullptr, 1),
+          "drag-out waits for a ready SFTP channel");
+}
+
 void mainMenuRegression() {
     const auto items = buildMainMenu();
     check(items.size() == 8, "main menu keeps six groups, one separator and exit");
@@ -4600,6 +4611,7 @@ int main(int argc, char** argv) {
         // 传输面板同理：状态栏高度、会话标识、重排和状态栏文案
         transfersui::configure(transfersHost());
         edit::configure(editHost());
+        dndui::configure(dndHost());
         tweenRegression();
         stateRegression();
         shellOutputBufferRegression();
@@ -4627,6 +4639,7 @@ int main(int argc, char** argv) {
         sessionTabsRegression();
         fontSetRegression();
         proxyApplyRegression();
+        dndRegression();
         aiPanelPaintBench();
         {
             struct RestoreAiConfig {

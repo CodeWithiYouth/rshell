@@ -196,11 +196,13 @@ class LocalSFTPServer(paramiko.SFTPServerInterface):
 class TestSSHServer(paramiko.ServerInterface):
     """固定用户名/口令；公钥认证接受任意密钥（仅限本机测试）。"""
 
-    def __init__(self, root, user, password, allow_public_key=True):
+    def __init__(self, root, user, password, allow_public_key=True, no_sftp_file=None):
         self.root = root
         self.user = user
         self.password = password
         self.allow_public_key = allow_public_key
+        # 这个文件存在时拒绝 sftp 子系统：模拟「SSH 通、SFTP 起不来」
+        self.no_sftp_file = no_sftp_file
 
     def check_auth_password(self, username, password):
         if username == self.user and password == self.password:
@@ -221,6 +223,8 @@ class TestSSHServer(paramiko.ServerInterface):
         return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
     def check_channel_subsystem_request(self, channel, name):
+        if name == "sftp" and self.no_sftp_file and os.path.exists(self.no_sftp_file):
+            return False
         # 交给 paramiko 默认实现：它会根据 set_subsystem_handler 启动 SFTP 线程
         return super().check_channel_subsystem_request(channel, name)
 
@@ -500,7 +504,7 @@ class TestSSHServer(paramiko.ServerInterface):
             channel.close()
 
 
-def _handle_client(sock, root, user, password, host_key, strict_kex=True):
+def _handle_client(sock, root, user, password, host_key, strict_kex=True, no_sftp_file=None):
     transport = paramiko.Transport(sock, strict_kex=strict_kex)
     # paramiko 服务端按自身偏好选 KEX，而 libssh2 按客户端偏好选，两边可能不一致
     # （会在 KEX 中途报 MessageOrderError）。这里只提供一种双方都支持的算法。
@@ -512,7 +516,9 @@ def _handle_client(sock, root, user, password, host_key, strict_kex=True):
     )
     try:
         transport.add_server_key(host_key)
-        transport.start_server(server=TestSSHServer(root, user, password))
+        transport.start_server(
+            server=TestSSHServer(root, user, password, no_sftp_file=no_sftp_file)
+        )
         while transport.is_active():
             time.sleep(0.2)
     except Exception:  # noqa: BLE001 - 客户端断开属正常情况
@@ -530,6 +536,7 @@ def start_server(
     host_key_path=None,
     strict_kex=True,
     outage_file=None,
+    no_sftp_file=None,
 ):
     """启动服务器线程，返回 (host, port, stop_event, thread)。port=0 表示随机端口。"""
     os.makedirs(root, exist_ok=True)
@@ -576,7 +583,7 @@ def start_server(
             client.settimeout(None)  # accept 出的连接会继承监听 socket 的 0.5s 超时
             threading.Thread(
                 target=_handle_client,
-                args=(client, root, user, password, host_key, strict_kex),
+                args=(client, root, user, password, host_key, strict_kex, no_sftp_file),
                 daemon=True,
             ).start()
         try:

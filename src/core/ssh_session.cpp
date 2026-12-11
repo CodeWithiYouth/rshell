@@ -331,6 +331,18 @@ void SshSession::enableTransportKeepAlive() {
 #endif
 }
 
+bool SshSession::sendKeepAlive() {
+    if (!session_ || options_.keepAliveSec <= 0) return true;
+    // 阻塞模式下对端已经死了时，发送会一直等到 TCP 重传超时；这里压到 2 秒。
+    // 超时只说明这次没发出去（对端可能只是慢），真正的断线由 socketClosed() 判。
+    const long previous = libssh2_session_get_timeout(session_);
+    libssh2_session_set_timeout(session_, 2000);
+    int secondsToNext = 0;
+    const int rc = libssh2_keepalive_send(session_, &secondsToNext);
+    libssh2_session_set_timeout(session_, previous);
+    return rc != LIBSSH2_ERROR_TIMEOUT && !sshTransportError(rc);
+}
+
 bool SshSession::socketClosed() const {
     if (sock_ == LIBSSH2_INVALID_SOCKET) return true;
 #ifndef _WIN32
@@ -395,6 +407,15 @@ void SshSession::connect() {
 
     verifyHostKey();
     authenticate();
+
+    // SSH 层保活：按间隔发 keepalive（want_reply=1），穿过 NAT/防火墙的空闲超时，
+    // 并尽早发现半开连接。终端和文件通道共用这一份配置，发送由各自的循环负责。
+    // 只能等握手和认证都结束之后再开：libssh2 每次等 socket 都会自己补发一次
+    // keepalive（session.c 的 _libssh2_wait_socket），握手途中发出去就是一个
+    // KEX 阶段的 SSH_MSG_GLOBAL_REQUEST，开了严格 KEX 的服务器
+    // （OpenSSH 新版、paramiko strict_kex）会判为包序错误直接断开。
+    if (options_.keepAliveSec > 0)
+        libssh2_keepalive_config(session_, 1, static_cast<unsigned int>(options_.keepAliveSec));
 }
 
 void SshSession::guardEmptyHost() const {

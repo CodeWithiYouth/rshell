@@ -22,6 +22,7 @@
 
 #include "protected_secret.h"
 #include "operation_cancel.h"
+#include "reconnect.h"
 #include "ssh_session.h"
 
 namespace rshell {
@@ -114,6 +115,8 @@ public:
     void setCallbacks(RemoteFsCallbacks callbacks);
     // 采样周期（秒），0 表示不采样
     void setSampleInterval(int seconds) { sampleInterval_ = seconds; }
+    // SFTP 子系统起不来时的重开节奏（毫秒）；默认取 ReconnectPolicy
+    void setSftpRetryDelayMs(int ms) { sftpRetryDelayMs_ = ms; }
 
     // 建立独立连接；之前若在运行会先停掉
     void start(const ConnectionOptions& options);
@@ -215,6 +218,8 @@ private:
     void workerLoop();
     std::string connectChannel();
     void closeChannel();
+    // SSH 那条还活着、只是 SFTP 子系统没起来：在同一个会话上重开 SFTP
+    bool reopenSftp();
     bool transportLost() const;
     void executeTask(Task task);
     // Called only at a quiescent SFTP boundary, on the connection's worker.
@@ -237,6 +242,9 @@ private:
     bool transportLost_ = false;
     std::uint64_t channelGeneration_ = 0; // 远端句柄只属于创建它的连接
     std::chrono::steady_clock::time_point nextSample_{};
+    // SFTP 子系统下次重开的时刻；SFTP 就绪时是空值
+    std::chrono::steady_clock::time_point sftpRetryAt_{};
+    int sftpRetryDelayMs_ = ReconnectPolicy::sftpRetryDelayMs;
 
     std::unique_ptr<SshSession> session_;
     std::unique_ptr<SftpClient> sftp_;

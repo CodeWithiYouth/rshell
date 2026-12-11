@@ -228,7 +228,34 @@ void networkRegression(char** argv) {
               "retired connection does not poison a subsequent connection");
         fs.stop();
     }
-    std::cout << "PASS: healthy/stalled upload and download cancellation, idle timeout and AI command stop\n";
+    // SSH 通、SFTP 起不来：文件通道不停在失败上，按慢节奏自己重开
+    {
+        RemoteFs fs; fs.setSampleInterval(0);
+        fs.setSftpRetryDelayMs(300);
+        std::atomic<int> reconnecting{0};
+        RemoteFsCallbacks callbacks;
+        callbacks.onEvent = [&](const FsEvent& event) {
+            if (event.kind == FsEventKind::Reconnecting) ++reconnecting;
+        };
+        fs.setCallbacks(std::move(callbacks));
+        const auto denied = fixture / "no-sftp";
+        std::ofstream marker(denied, std::ios::binary);  // 服务器据此拒绝 sftp 子系统
+        marker.close();
+        fs.start(connect);
+        waitFor([&] { return reconnecting.load() > 0 && !fs.sftpReady(); },
+                "SFTP subsystem failure reports reconnecting");
+        check(fs.running() && fs.ready(), "the file worker stays alive while SFTP is down");
+        std::string content; bool truncated = false; std::string error;
+        check(!fs.readFileSync("/small.txt", 1024, content, truncated, error),
+              "file operations fail while SFTP is down");
+        std::filesystem::remove(denied);
+        waitFor([&] { return fs.sftpReady(); }, "SFTP subsystem reopens on its own");
+        check(fs.readFileSync("/small.txt", 1024, content, truncated, error) &&
+                  content == "still-connected",
+              "the reopened subsystem serves file operations");
+        fs.stop();
+    }
+    std::cout << "PASS: healthy/stalled upload and download cancellation, idle timeout, AI command stop and SFTP reopen\n";
 }
 }  // namespace
 

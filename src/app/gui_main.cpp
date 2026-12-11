@@ -2923,11 +2923,19 @@ void handleFsEvent(const FsEvent& event) {
             g_app.fsReady = false;
             g_app.fsFailed = false;
             g_app.fsRecoveryPending = true;
+            // 原因留在详情里：状态栏只放一句，SFTP 起不来的具体说法在悬停详情里看
+            g_app.fsError = event.message;
             g_app.stats = RemoteStats();
-            setStatus(L"文件连接中断，任务等待重连…");
+            guiLog("文件通道：" + (event.message.empty() ? std::string("连接中断") : event.message));
+            setStatus(event.message.empty()
+                          ? L"文件连接中断，任务等待重连…"
+                          : toWide(event.message) + L"，正在自动重连…");
             if (g_app.aiTab && foregroundSession()) g_app.aiTab->refreshHost();
             break;
         case FsEventKind::Ready:
+            guiLog(event.message.empty()
+                       ? (g_app.fsRecoveryPending ? "文件通道已恢复" : "文件通道就绪")
+                       : "文件通道：" + event.message);
             g_app.fsReady = event.message.empty();
             g_app.fsFailed = !event.message.empty();
             g_app.fsHome = event.path;  // 路径框里的 ~ 展开用
@@ -2947,6 +2955,8 @@ void handleFsEvent(const FsEvent& event) {
             }
             break;
         case FsEventKind::Failed:
+            guiLog("文件通道失败：" +
+                   (event.message.empty() ? std::string("未知错误") : event.message));
             g_app.fsLoading = false;
             g_app.fsReady = false;
             g_app.fsFailed = true;

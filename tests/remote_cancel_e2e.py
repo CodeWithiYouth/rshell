@@ -97,7 +97,9 @@ def main():
         server.LocalHandle.write = delayed_write
         server.LocalSFTPServer.list_folder = delayed_list
         server.TestSSHServer._run_exec = command
-        host, port, stop, thread = server.start_server(str(root))
+        host, port, stop, thread = server.start_server(
+            str(root), no_sftp_file=str(root / "no-sftp")
+        )
         try:
             result = subprocess.run(
                 [executable, host, str(port), "tester", "testpass", str(root)],

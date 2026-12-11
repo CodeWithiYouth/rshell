@@ -3223,6 +3223,10 @@ void testReconnectPolicy() {
     CHECK(ReconnectPolicy::retryableError("连接失败：连接 1.2.3.4:22 失败：连接超时"));
     CHECK(ReconnectPolicy::retryableError("网络读取失败（-9）"));
     CHECK(ReconnectPolicy::retryableError(""));
+
+    // SFTP 子系统起不来时不按退避连撞，走一条固定的慢节奏
+    CHECK_EQ(ReconnectPolicy::sftpRetryDelayMs, 30000);
+    CHECK(ReconnectPolicy::sftpRetryDelayMs > ReconnectPolicy::delayMs(ReconnectPolicy::maxAttempts - 1));
 }
 
 void testProxyUrl() {

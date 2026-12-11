@@ -45,11 +45,8 @@ void SshShell::start(const ConnectionOptions& options, const std::string& term, 
     libssh2_session_set_blocking(raw, 0);
     session_->enableTransportKeepAlive();
 
-    // SSH 层保活：按间隔发 keepalive@openssh.com（want_reply=1），
-    // 用来穿过 NAT/防火墙的空闲超时，并尽早发现半开连接
+    // SSH 层保活的间隔配置在 SshSession::connect() 里，这里只留一个开关给读线程用
     keepAliveSec_ = options.keepAliveSec > 0 ? options.keepAliveSec : 0;
-    if (keepAliveSec_ > 0)
-        libssh2_keepalive_config(raw, 1, static_cast<unsigned int>(keepAliveSec_));
 
     connected_ = true;
     running_ = true;
@@ -131,16 +128,9 @@ void SshShell::readerLoop() {
             break;
         }
         if (!active) {
-            if (keepAliveSec_ > 0 && session_) {
-                LIBSSH2_SESSION* raw = session_->raw();
-                if (raw) {
-                    int secondsToNext = 0;
-                    const int rc = libssh2_keepalive_send(raw, &secondsToNext);
-                    if (sshTransportError(rc)) {
-                        reason = "SSH 保活失败（" + std::to_string(rc) + "）";
-                        break;
-                    }
-                }
+            if (keepAliveSec_ > 0 && session_ && !session_->sendKeepAlive()) {
+                reason = "SSH 保活失败";
+                break;
             }
             std::unique_lock<std::mutex> lock(mutex_);
             wake_.wait_for(lock, std::chrono::milliseconds(8), [&]() {

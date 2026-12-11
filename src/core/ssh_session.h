@@ -24,7 +24,7 @@ struct ConnectionOptions {
     bool verifyHostKey = true;     // 使用 known_hosts 校验
     bool strictHostKey = false;    // 未知主机直接拒绝（不询问）
     int timeoutSec = 20;
-    // SSH 层保活间隔（秒），0 表示不发；只对交互终端会话生效
+    // SSH 层保活间隔（秒），0 表示不发；终端和文件通道都按这个间隔发
     int keepAliveSec = 0;
     // 为空表示直连；配置后会先连代理再交给 libssh2
     ProxyConfig proxy;
@@ -63,6 +63,9 @@ public:    explicit SshSession(ConnectionOptions options);
     void connect();
     void disconnect();
     void enableTransportKeepAlive();
+    // SSH 层保活：按 options().keepAliveSec 发一次 keepalive（want_reply=1）。
+    // 只能在会话所属线程、会话处于静止点时调；返回 false 表示传输已断。
+    bool sendKeepAlive();
     bool socketClosed() const;
 
     // 执行远端命令，转发 stdout/stderr，stdin 非终端时透传其内容。

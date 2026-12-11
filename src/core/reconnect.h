@@ -12,6 +12,9 @@ struct ReconnectPolicy {
     // 网络切换可能超过几秒；短退避后最多每 16 秒尝试一次。
     static constexpr int maxAttempts = 6;
     static constexpr int baseDelayMs = 1000;
+    // SSH 那条还活着、只是 SFTP 子系统起不来：不按退避连撞，
+    // 每 30 秒在同一个会话上重开一次，直到成功或用户断开。
+    static constexpr int sftpRetryDelayMs = 30000;
 
     // attempt 从 0 开始：1 / 2 / 4 / 8 / 16 / 16 秒
     static int delayMs(int attempt) {

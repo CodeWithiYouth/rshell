@@ -195,6 +195,7 @@ void RemoteFs::start(const ConnectionOptions& options) {
     ready_ = false;
     sftpReady_ = false;
     recovering_ = true;
+    sftpRetryAt_ = {};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         homePath_.clear();
@@ -911,6 +912,32 @@ void RemoteFs::closeChannel() {
     transportLost_ = false;
 }
 
+// SSH 那条还活着、只是 SFTP 子系统没起来：在同一个会话上重开 SFTP。
+// 返回 true 表示这次起来了；false 表示还没好（会话本身断了交给断线分支）。
+bool RemoteFs::reopenSftp() {
+    if (!session_ || !running_.load()) return false;
+    std::unique_ptr<SftpClient> client = std::make_unique<SftpClient>(*session_);
+    try {
+        client->open();
+    } catch (const std::exception&) {
+        return false;
+    }
+    if (transportLost() || client->interrupted()) return false;
+    std::string home;
+    try {
+        home = client->homeDir();
+    } catch (...) {
+        home.clear();
+    }
+    sftp_ = std::move(client);
+    sftpReady_ = true;
+    if (!home.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        homePath_ = std::move(home);
+    }
+    return true;
+}
+
 void RemoteFs::workerLoop() {
     OperationCancelScope lifetime([this]() { return !running_.load(); });
     const auto report = [this](FsEventKind kind, const std::string& message,
@@ -955,7 +982,14 @@ void RemoteFs::workerLoop() {
                 attempts = 0;
                 retrying = false;
                 nextSample_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-                report(FsEventKind::Ready, sftpError, homePath());
+                // SSH 活着、SFTP 没起来：把原因报出去，然后按慢节奏自己再试，
+                // 不停在「文件失败」上等用户点按钮。
+                sftpRetryAt_ = sftpError.empty()
+                                   ? std::chrono::steady_clock::time_point{}
+                                   : std::chrono::steady_clock::now() +
+                                         std::chrono::milliseconds(sftpRetryDelayMs_);
+                report(sftpError.empty() ? FsEventKind::Ready : FsEventKind::Reconnecting,
+                       sftpError, homePath());
             } catch (const std::exception& ex) {
                 closeChannel();
                 failure = ex.what();
@@ -975,6 +1009,12 @@ void RemoteFs::workerLoop() {
                 transportLost_ = true;
                 continue;
             }
+            // SSH 层保活：SFTP 那条会话可能长时间零请求，按间隔发一次，
+            // 穿过 NAT/防火墙的空闲超时，也尽早暴露半开连接。
+            if (!session_->sendKeepAlive()) {
+                transportLost_ = true;
+                continue;
+            }
             if (!tasks_.empty()) {
                 task = std::move(tasks_.front());
                 tasks_.pop_front();
@@ -984,6 +1024,13 @@ void RemoteFs::workerLoop() {
             }
         }
         if (task) executeTask(std::move(task));
+        // SFTP 子系统没起来：SSH 那条还活着，按慢节奏在同一个会话上重开
+        if (ready_.load() && !sftpReady_.load() && !transportLost() &&
+            std::chrono::steady_clock::now() >= sftpRetryAt_) {
+            sftpRetryAt_ = std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(sftpRetryDelayMs_);
+            if (reopenSftp()) report(FsEventKind::Ready, {}, homePath());
+        }
         if (!transportLost()) sampleIfDue();
     }
 

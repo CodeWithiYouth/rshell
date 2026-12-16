@@ -197,6 +197,14 @@ public:
     // 建目录（含上级），目录已存在也算成功。只走 SFTP，不碰 libssh2 会话，
     // 所以可以在后台线程里和界面同时用（会话历史保存要用）。
     bool mkdirSync(const std::string& path, std::string& error, const CancelCheck& shouldCancel = {});
+    // SFTP 单文件传输（同步）：本机 ↔ 远端。走 SFTP 数据通道，内容不经过模型。
+    // bytes 回填实际传输字节数；上传中断且已发出写请求时 error 提示结果未知。
+    bool uploadFileSync(const std::string& localPath, const std::string& remotePath,
+                        std::uint64_t& bytes, std::string& error, int timeoutMs,
+                        const CancelCheck& shouldCancel = {});
+    bool downloadFileSync(const std::string& remotePath, const std::string& localPath,
+                          std::uint64_t& bytes, std::string& error, int timeoutMs,
+                          const CancelCheck& shouldCancel = {});
     // 连接时解析出的家目录（SFTP realpath），不可用时为空
     std::string homePath() const;
 

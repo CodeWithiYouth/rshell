@@ -474,7 +474,8 @@ ToolKind ToolRegistry::kindOf(const std::string& name) const {
 
 bool ToolRegistry::known(const std::string& name) const {
     return name == "run_command" || name == "read_file" || name == "list_dir" ||
-           name == "write_file" || name == "name_session" || name == "web_search";
+           name == "write_file" || name == "transfer_file" || name == "name_session" ||
+           name == "web_search";
 }
 
 namespace {
@@ -565,6 +566,34 @@ ToolRequestInfo ToolRegistry::describe(const std::string& name, const std::strin
         }
         info.summary = "联网搜索：" + firstLine(text, 80);
         info.detail = text;
+    } else if (name == "transfer_file") {
+        const std::string direction = toLower(trim(args.optStringOr("direction")));
+        const std::string local = args.optStringOr("local_path");
+        const std::string remote = args.optStringOr("remote_path");
+        if (direction != "upload" && direction != "download") {
+            info.valid = false;
+            info.problem = "direction 必须是 upload 或 download";
+            return info;
+        }
+        if (local.empty() || remote.empty()) {
+            info.valid = false;
+            info.problem = "缺少 local_path 或 remote_path";
+            return info;
+        }
+        if (direction == "upload") {
+            info.summary = onHost + "上传 " + local + " → " + remote;
+            info.detail = local + " → " + remote;
+            // 上传到系统目录/密钥等敏感路径属于高风险写入
+            for (const std::string& pattern : policy_.highRiskWritePaths) {
+                if (globMatch(pattern, remote)) {
+                    info.highRisk = true;
+                    break;
+                }
+            }
+        } else {
+            info.summary = onHost + "下载 " + remote + " → " + local;
+            info.detail = remote + " → " + local;
+        }
     } else {  // list_dir
         info.summary = onHost + "列出目录 " + pathText;
         info.detail = pathText;
@@ -597,6 +626,7 @@ ToolResult ToolRegistry::execute(const std::string& name, const std::string& arg
         if (name == "read_file") return readFile(args);
         if (name == "write_file") return writeFile(args);
         if (name == "list_dir") return listDir(args);
+        if (name == "transfer_file") return transferFile(args);
         if (name == "name_session") return nameSession(args);
         if (name == "web_search") return webSearch(args);
     } catch (const std::exception& e) {
@@ -795,6 +825,61 @@ ToolResult ToolRegistry::listDir(const Json& args) {
     result.brief = std::to_string(entries.size()) + " 项" + (truncated ? " · 截断" : "");
     result.display = "已列出 " + target + "（" + std::to_string(entries.size()) + " 项" +
                      (truncated ? "，已截断" : "") + "）";
+    return result;
+}
+
+ToolResult ToolRegistry::transferFile(const Json& args) {
+    const std::string direction = toLower(trim(args.optStringOr("direction")));
+    const std::string localPath = args.optStringOr("local_path");
+    const std::string remotePath = args.optStringOr("remote_path");
+
+    if (direction != "upload" && direction != "download") {
+        ToolResult result;
+        result.ok = false;
+        result.json = makeError("direction 必须是 upload 或 download").dump();
+        result.display = "参数错误";
+        return result;
+    }
+    if (localPath.empty() || remotePath.empty()) {
+        ToolResult result;
+        result.ok = false;
+        result.json = makeError("缺少 local_path 或 remote_path 参数").dump();
+        result.display = "参数不完整";
+        return result;
+    }
+
+    const int timeoutSec = std::clamp(args.optInt("timeout_sec", 120), 5, 600);
+
+    std::uint64_t bytes = 0;
+    std::string error;
+    const bool ok = direction == "upload"
+                        ? backend_.uploadFile(localPath, remotePath, bytes, error, timeoutSec,
+                                              hostArg(args))
+                        : backend_.downloadFile(remotePath, localPath, bytes, error, timeoutSec,
+                                                hostArg(args));
+
+    const std::string source = direction == "upload" ? localPath : remotePath;
+    const std::string target = direction == "upload" ? remotePath : localPath;
+
+    if (!ok) {
+        ToolResult result;
+        result.ok = false;
+        result.json = makeError(error.empty() ? "传输失败" : error).dump();
+        result.display = (direction == "upload" ? "上传失败：" : "下载失败：") + source + " → " + target;
+        return result;
+    }
+
+    Json payload = Json::object();
+    payload["direction"] = Json::string(direction);
+    payload["local_path"] = Json::string(localPath);
+    payload["remote_path"] = Json::string(remotePath);
+    payload["bytes"] = Json::number(static_cast<double>(bytes));
+
+    ToolResult result;
+    result.json = payload.dump();
+    result.brief = formatBytes(bytes);
+    result.display = (direction == "upload" ? "已上传 " : "已下载 ") + source + " → " + target +
+                     "（" + formatBytes(bytes) + "）";
     return result;
 }
 

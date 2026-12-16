@@ -68,4 +68,22 @@ bool SshToolBackend::makeDir(const std::string& path, std::string& error) {
     return fs_.mkdirSync(path, error, currentOperationCancellation());
 }
 
+bool SshToolBackend::uploadFile(const std::string& localPath, const std::string& remotePath,
+                                std::uint64_t& bytes, std::string& error, int timeoutSec,
+                                const std::string& host) {
+    (void)host;  // 绑定在单条连接上
+    const int timeoutMs = std::clamp(timeoutSec, 1, 600) * 1000;
+    return fs_.uploadFileSync(localPath, remotePath, bytes, error, timeoutMs,
+                              currentOperationCancellation());
+}
+
+bool SshToolBackend::downloadFile(const std::string& remotePath, const std::string& localPath,
+                                  std::uint64_t& bytes, std::string& error, int timeoutSec,
+                                  const std::string& host) {
+    (void)host;
+    const int timeoutMs = std::clamp(timeoutSec, 1, 600) * 1000;
+    return fs_.downloadFileSync(remotePath, localPath, bytes, error, timeoutMs,
+                                currentOperationCancellation());
+}
+
 }  // namespace rshell::ai

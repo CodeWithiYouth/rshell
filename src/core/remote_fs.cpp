@@ -1458,6 +1458,119 @@ bool RemoteFs::writeFileSync(const std::string& path, const std::string& content
     return true;
 }
 
+bool RemoteFs::uploadFileSync(const std::string& localPath, const std::string& remotePath,
+                              std::uint64_t& bytes, std::string& error, int timeoutMs,
+                              const CancelCheck& shouldCancel) {
+    error.clear();
+    bytes = 0;
+    if (!running_.load()) {
+        error = "远端连接尚未建立";
+        return false;
+    }
+
+    struct State {
+        bool ok = false;
+        bool writeStarted = false;
+        std::uint64_t bytes = 0;
+        std::string error;
+    };
+    auto state = std::make_shared<State>();
+
+    const bool finished = runSync(
+        [this, state, localPath, remotePath, shouldCancel]() {
+            if (!sftp_) {
+                state->error = "SFTP 尚未就绪";
+                return;
+            }
+            try {
+                TransferOptions options;
+                options.showProgress = false;
+                options.onYield = [this]() { serviceInteractions(); };
+                // upload/download 内部会再套一层 OperationCancelScope(options.cancelled)，
+                // 回调里若再调 operationCancelled() 会重新进入这层 scope 而自我递归。
+                // 先捕获 runSync 已装好的取消检查（任务期限/连接停止），回调里用它。
+                const CancelCheck outerCancel = operationCancelCheck;
+                options.cancelled = [shouldCancel, outerCancel]() {
+                    return (shouldCancel && shouldCancel()) || (outerCancel && outerCancel());
+                };
+                const TransferResult result =
+                    sftp_->upload(localPath, remotePath, options, &state->writeStarted);
+                state->bytes = result.bytes;
+                state->ok = true;
+            } catch (const std::exception& ex) {
+                // 已发出写请求后断线：远端可能已写入一部分，结果未知。
+                state->error = (state->writeStarted && transportLost())
+                                   ? "连接中断，上传结果未知。请先检查远端文件，勿直接重试。"
+                                   : ex.what();
+            }
+        },
+        std::max(timeoutMs, 1000), shouldCancel);
+
+    if (!finished) {
+        error = shouldCancel && shouldCancel() ? "任务已停止" : "等待远端响应超时";
+        return false;
+    }
+    if (!state->ok) {
+        error = state->error.empty() ? "上传失败" : state->error;
+        return false;
+    }
+    bytes = state->bytes;
+    return true;
+}
+
+bool RemoteFs::downloadFileSync(const std::string& remotePath, const std::string& localPath,
+                                std::uint64_t& bytes, std::string& error, int timeoutMs,
+                                const CancelCheck& shouldCancel) {
+    error.clear();
+    bytes = 0;
+    if (!running_.load()) {
+        error = "远端连接尚未建立";
+        return false;
+    }
+
+    struct State {
+        bool ok = false;
+        std::uint64_t bytes = 0;
+        std::string error;
+    };
+    auto state = std::make_shared<State>();
+
+    const bool finished = runSync(
+        [this, state, remotePath, localPath, shouldCancel]() {
+            if (!sftp_) {
+                state->error = "SFTP 尚未就绪";
+                return;
+            }
+            try {
+                TransferOptions options;
+                options.showProgress = false;
+                options.onYield = [this]() { serviceInteractions(); };
+                // 同 uploadFileSync：先捕获 runSync 的取消检查，避免回调自我递归。
+                const CancelCheck outerCancel = operationCancelCheck;
+                options.cancelled = [shouldCancel, outerCancel]() {
+                    return (shouldCancel && shouldCancel()) || (outerCancel && outerCancel());
+                };
+                const TransferResult result = sftp_->download(remotePath, localPath, options);
+                state->bytes = result.bytes;
+                state->ok = true;
+            } catch (const std::exception& ex) {
+                state->error = ex.what();
+            }
+        },
+        std::max(timeoutMs, 1000), shouldCancel);
+
+    if (!finished) {
+        error = shouldCancel && shouldCancel() ? "任务已停止" : "等待远端响应超时";
+        return false;
+    }
+    if (!state->ok) {
+        error = state->error.empty() ? "下载失败" : state->error;
+        return false;
+    }
+    bytes = state->bytes;
+    return true;
+}
+
 bool RemoteFs::listDirSync(const std::string& path, std::vector<RemoteEntry>& out,
                            std::string& error, const CancelCheck& shouldCancel) {
     error.clear();

@@ -30,6 +30,12 @@ public:
                  std::string& error, const std::string& host) override;
     std::string homeDir() override;
     bool makeDir(const std::string& path, std::string& error) override;
+    bool uploadFile(const std::string& localPath, const std::string& remotePath,
+                    std::uint64_t& bytes, std::string& error, int timeoutSec,
+                    const std::string& host) override;
+    bool downloadFile(const std::string& remotePath, const std::string& localPath,
+                      std::uint64_t& bytes, std::string& error, int timeoutSec,
+                      const std::string& host) override;
 
 private:
     RemoteFs& fs_;

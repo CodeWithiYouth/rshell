@@ -66,6 +66,32 @@ public:
         (void)error;
         return false;
     }
+
+    // SFTP 单文件传输：本机 ↔ 远端。走 SFTP 数据通道，内容不经过模型，
+    // 适合二进制与大文件。默认不支持（返回 false），由具体后端实现。
+    // timeoutSec 是这次传输的等待上限；bytes 回填实际传输字节数。
+    virtual bool uploadFile(const std::string& localPath, const std::string& remotePath,
+                            std::uint64_t& bytes, std::string& error, int timeoutSec,
+                            const std::string& host = {}) {
+        (void)localPath;
+        (void)remotePath;
+        (void)bytes;
+        (void)error;
+        (void)timeoutSec;
+        (void)host;
+        return false;
+    }
+    virtual bool downloadFile(const std::string& remotePath, const std::string& localPath,
+                              std::uint64_t& bytes, std::string& error, int timeoutSec,
+                              const std::string& host = {}) {
+        (void)remotePath;
+        (void)localPath;
+        (void)bytes;
+        (void)error;
+        (void)timeoutSec;
+        (void)host;
+        return false;
+    }
 };
 
 struct ToolPolicy {
@@ -151,6 +177,7 @@ private:
     ToolResult readFile(const Json& args);
     ToolResult writeFile(const Json& args);
     ToolResult listDir(const Json& args);
+    ToolResult transferFile(const Json& args);
     ToolResult nameSession(const Json& args);
     ToolResult webSearch(const Json& args);
 

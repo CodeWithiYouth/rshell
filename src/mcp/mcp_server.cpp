@@ -70,6 +70,22 @@ public:
         return binding.backend->listDir(path, out, error, {});
     }
 
+    bool uploadFile(const std::string& localPath, const std::string& remotePath,
+                    std::uint64_t& bytes, std::string& error, int timeoutSec,
+                    const std::string& host) override {
+        McpHostBinding binding;
+        if (!bind(host, binding, error)) return false;
+        return binding.backend->uploadFile(localPath, remotePath, bytes, error, timeoutSec, {});
+    }
+
+    bool downloadFile(const std::string& remotePath, const std::string& localPath,
+                      std::uint64_t& bytes, std::string& error, int timeoutSec,
+                      const std::string& host) override {
+        McpHostBinding binding;
+        if (!bind(host, binding, error)) return false;
+        return binding.backend->downloadFile(remotePath, localPath, bytes, error, timeoutSec, {});
+    }
+
     std::string homeDir() override {
         McpHostBinding binding;
         std::string error;
@@ -231,12 +247,31 @@ public:
             definitions.push_back(std::move(def));
         }
 
+        if (allowWrite_) {
+            mcp::ToolDef def;
+            def.name = "transfer_file";
+            def.description =
+                "在 rshell 本机与远端主机之间传输一个文件，走 SFTP 数据通道，"
+                "文件内容不经过模型，适合二进制与大文件。direction=upload 把本机文件传到远端，"
+                "direction=download 把远端文件取回本机。写操作，只有在 rshell 的 MCP 设置里"
+                "开启写权限后才可用；上传到系统目录、密钥等高风险路径时会在 rshell 里弹确认。";
+            def.inputSchema =
+                schema({{"direction", stringProperty("upload（本机→远端）或 download（远端→本机）")},
+                        {"local_path", stringProperty("rshell 所在机器上的文件绝对路径")},
+                        {"remote_path", stringProperty("远端主机上的文件绝对路径，或用 ~ 表示家目录")},
+                        {"timeout_sec", integerProperty("超时秒数，默认 120，最大 600")},
+                        {"host", stringProperty(kHostDescription)}},
+                       {"direction", "local_path", "remote_path"});
+            def.readOnly = false;
+            definitions.push_back(std::move(def));
+        }
+
         return definitions;
     }
 
     std::string call(const std::string& name, const Json& arguments, bool& isError) override {
         if (name != "list_dir" && name != "read_file" && name != "write_file" &&
-            name != "run_command") {
+            name != "run_command" && name != "transfer_file") {
             isError = true;
             Json error = Json::object();
             error["error"] = Json::string("未知工具：" + name);
@@ -324,7 +359,7 @@ private:
 
     bool allowed(const std::string& name) const {
         if (name == "list_dir" || name == "read_file") return true;
-        if (name == "write_file") return allowWrite_;
+        if (name == "write_file" || name == "transfer_file") return allowWrite_;
         if (name == "run_command") return allowCommand_;
         return false;
     }

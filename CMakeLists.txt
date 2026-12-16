@@ -417,6 +417,18 @@ if(RSHELL_BUILD_TESTS)
         add_executable(rshell_transfer_interaction_probe tests/transfer_interaction_probe.cpp
             src/core/remote_fs.cpp)
         target_link_libraries(rshell_transfer_interaction_probe PRIVATE rshell_core)
+
+        # 运行内存分布探针：按子系统逐项量 PrivateUsage / WorkingSet 增量。
+        # python tests/mem_e2e.py --exe <此目标路径>
+        add_executable(rshell_mem_probe tests/mem_probe.cpp
+            src/core/terminal.cpp src/core/ssh_shell.cpp src/core/remote_fs.cpp
+            src/ui/ui_gdi.cpp src/ui/ui_fonts.cpp src/ai/md_render.cpp src/ai/md.cpp)
+        target_link_libraries(rshell_mem_probe PRIVATE rshell_core psapi user32 gdi32 gdiplus)
+
+        # 参照底噪：最小 Win32 窗口进程自报各阶段 private commit，
+        # 用来判断 rshell-gui 的空闲底噪里有多少是 Win32 进程本身的开销。
+        add_executable(rshell_win32_floor WIN32 tests/win32_floor.cpp)
+        target_link_libraries(rshell_win32_floor PRIVATE psapi user32 gdi32 gdiplus d2d1 dwrite)
     endif()
 
     # 无 GUI 的交互式 shell 冒烟测试（配合 tests/sftp_test_server.py 使用）

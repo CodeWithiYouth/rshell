@@ -8,7 +8,10 @@
 // 覆盖：命令执行与退出码、写文件、读回、列目录、读路径黑名单、输出脱敏。
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <thread>
 
@@ -47,7 +50,7 @@ int main(int argc, char** argv) {
 
     int failures = 0;
     auto expect = [&failures](bool ok, const char* what) {
-        std::cout << (ok ? "  ok   " : "  FAIL ") << what << "\n";
+        std::cout << (ok ? "  ok   " : "  FAIL ") << what << std::endl;
         if (!ok) ++failures;
     };
 
@@ -143,6 +146,47 @@ int main(int argc, char** argv) {
     expect(!ai::readSessionFile(backend, historyDir, historyFile, restored, historyError) &&
                ai::serializeSession(restored.record) == exactJson,
            "oversized remote history does not replace the open conversation");
+
+    // 9) SFTP 文件传输：上传本机文件，再下载回来比对内容
+    {
+        namespace fsys = std::filesystem;
+        const auto tempDir = fsys::temp_directory_path() / "rshell-transfer-probe";
+        fsys::create_directories(tempDir);
+        const auto localSource = tempDir / "source.bin";
+        const auto localTarget = tempDir / "downloaded.bin";
+        std::string payload;
+        for (int i = 0; i < 500; ++i) payload += "transfer-payload-" + std::to_string(i) + "\n";
+        {
+            std::ofstream out(localSource, std::ios::binary);
+            out << payload;
+        }
+        fsys::remove(localTarget);
+
+        const std::string remotePath = "/ai-transfer-probe.bin";
+        ai::Json uploadArgs = ai::Json::object();
+        uploadArgs["direction"] = ai::Json::string("upload");
+        uploadArgs["local_path"] = ai::Json::string(pathToUtf8(localSource));
+        uploadArgs["remote_path"] = ai::Json::string(remotePath);
+        const ai::ToolResult up = registry.execute("transfer_file", uploadArgs.dump());
+        expect(up.ok, "upload local file over SFTP");
+
+        ai::Json downloadArgs = ai::Json::object();
+        downloadArgs["direction"] = ai::Json::string("download");
+        downloadArgs["remote_path"] = ai::Json::string(remotePath);
+        downloadArgs["local_path"] = ai::Json::string(pathToUtf8(localTarget));
+        const ai::ToolResult down = registry.execute("transfer_file", downloadArgs.dump());
+        expect(down.ok, "download remote file over SFTP");
+
+        std::ifstream in(localTarget, std::ios::binary);
+        const std::string downloaded((std::istreambuf_iterator<char>(in)),
+                                     std::istreambuf_iterator<char>());
+        expect(downloaded == payload, "downloaded content matches the uploaded file");
+
+        ai::Json cleanArgs = ai::Json::object();
+        cleanArgs["command"] = ai::Json::string("rm -f " + remotePath);
+        cleanArgs["intent"] = ai::Json::string("清理传输测试文件");
+        registry.execute("run_command", cleanArgs.dump());
+    }
 
     fs.stop();
     std::cout << (failures == 0 ? "PASS" : "FAIL") << "\n";

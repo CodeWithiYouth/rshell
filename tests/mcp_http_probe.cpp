@@ -38,6 +38,10 @@ struct FakeBackend : ai::ToolBackend {
     std::map<std::string, std::string> files{{"/etc/hostname", "router\n"}};
     int writes = 0;
     int commands = 0;
+    int uploads = 0;
+    int downloads = 0;
+    std::string lastUploadRemote;
+    std::string lastDownloadRemote;
 
     CommandResult runCommand(const std::string&, int, const std::string&) override {
         ++commands;
@@ -80,6 +84,36 @@ struct FakeBackend : ai::ToolBackend {
 
     std::string homeDir() override { return "/root"; }
     bool makeDir(const std::string&, std::string&) override { return true; }
+
+    bool uploadFile(const std::string& localPath, const std::string& remotePath,
+                    std::uint64_t& bytes, std::string& error, int timeoutSec,
+                    const std::string& host) override {
+        (void)localPath;
+        (void)error;
+        (void)timeoutSec;
+        (void)host;
+        lastUploadRemote = remotePath;
+        bytes = 11;
+        ++uploads;
+        return true;
+    }
+
+    bool downloadFile(const std::string& remotePath, const std::string& localPath,
+                      std::uint64_t& bytes, std::string& error, int timeoutSec,
+                      const std::string& host) override {
+        (void)localPath;
+        (void)timeoutSec;
+        (void)host;
+        const auto it = files.find(remotePath);
+        if (it == files.end()) {
+            error = "没有这个文件";
+            return false;
+        }
+        lastDownloadRemote = remotePath;
+        bytes = it->second.size();
+        ++downloads;
+        return true;
+    }
 };
 
 struct Response {
@@ -228,6 +262,8 @@ int main() {
           "write_file is hidden until explicitly enabled");
     check(list.body.find("\"run_command\"") == std::string::npos,
           "run_command is hidden until explicitly enabled");
+    check(list.body.find("\"transfer_file\"") == std::string::npos,
+          "transfer_file is hidden until write permission is enabled");
 
     Response read = httpRequest(port, "POST", "/mcp", token,
                                 callBody(3, "read_file", R"({"path":"/etc/hostname"})"));
@@ -242,6 +278,14 @@ int main() {
     check(resultIsError(denied.body, isError, text) && isError,
           "write_file is rejected while the permission is off");
     check(backend->writes == 0, "denied write never reaches the backend");
+
+    Response transferDenied = httpRequest(
+        port, "POST", "/mcp", token,
+        callBody(16, "transfer_file",
+                 R"({"direction":"upload","local_path":"/tmp/x","remote_path":"/tmp/y"})"));
+    check(resultIsError(transferDenied.body, isError, text) && isError,
+          "transfer_file is rejected while write permission is off");
+    check(backend->uploads == 0, "denied transfer never reaches the backend");
 
     Response missing = httpRequest(port, "POST", "/mcp", token,
                                    callBody(5, "read_file", R"({"path":"/nope"})"));
@@ -341,6 +385,48 @@ int main() {
     check(resultIsError(etcAllowed.body, isError, text) && !isError,
           "approved high-risk write succeeds");
     check(approvals == 5 && backend->writes == 2, "approved write reaches the backend");
+
+    // ---- transfer_file：写权限开启后可用，上传/下载走 SFTP 后端 ----
+    Response list3 = httpRequest(port2, "POST", "/mcp", token,
+                                 R"({"jsonrpc":"2.0","id":17,"method":"tools/list"})");
+    check(list3.body.find("\"transfer_file\"") != std::string::npos,
+          "transfer_file becomes visible with write permission");
+
+    Response upload = httpRequest(
+        port2, "POST", "/mcp", token,
+        callBody(18, "transfer_file",
+                 R"({"direction":"upload","local_path":"/tmp/local.txt","remote_path":"/tmp/remote.txt"})"));
+    check(resultIsError(upload.body, isError, text) && !isError, "transfer_file upload succeeds");
+    check(backend->uploads == 1 && backend->lastUploadRemote == "/tmp/remote.txt",
+          "upload reaches the backend");
+    check(text.find("bytes") != std::string::npos, "upload result reports byte count");
+
+    Response download = httpRequest(
+        port2, "POST", "/mcp", token,
+        callBody(19, "transfer_file",
+                 R"({"direction":"download","remote_path":"/etc/hostname","local_path":"/tmp/local.txt"})"));
+    check(resultIsError(download.body, isError, text) && !isError, "transfer_file download succeeds");
+    check(backend->downloads == 1 && backend->lastDownloadRemote == "/etc/hostname",
+          "download reaches the backend");
+
+    // 上传到 /etc 属于高风险写入，必须审批
+    approveHighRisk = false;
+    Response riskyUpload = httpRequest(
+        port2, "POST", "/mcp", token,
+        callBody(20, "transfer_file",
+                 R"({"direction":"upload","local_path":"/tmp/x","remote_path":"/etc/passwd"})"));
+    check(resultIsError(riskyUpload.body, isError, text) && isError,
+          "high-risk upload is denied when no one approves");
+    check(approvals == 6 && backend->uploads == 1, "denied high-risk upload never reaches the backend");
+
+    approveHighRisk = true;
+    Response riskyUploadAllowed = httpRequest(
+        port2, "POST", "/mcp", token,
+        callBody(21, "transfer_file",
+                 R"({"direction":"upload","local_path":"/tmp/x","remote_path":"/etc/passwd"})"));
+    check(resultIsError(riskyUploadAllowed.body, isError, text) && !isError,
+          "approved high-risk upload runs");
+    check(approvals == 7 && backend->uploads == 2, "approved high-risk upload is honored");
 
     server.stop();
     WSACleanup();

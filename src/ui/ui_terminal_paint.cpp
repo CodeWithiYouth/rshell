@@ -4,6 +4,7 @@
 #ifdef _WIN32
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include "ui_gdi.h"
@@ -28,6 +29,88 @@ HFONT fontFor(HDC dc, char32_t ch, bool bold) {
 constexpr std::uint32_t kHitCurrent = ui::warn;
 constexpr std::uint32_t kHitOther = 0x514326;
 constexpr std::uint32_t kHitTextOnCurrent = 0x10141D;
+
+// 计算相对亮度（WCAG 公式）
+double relativeLuminance(std::uint32_t color) {
+    const double r = ((color >> 16) & 0xFF) / 255.0;
+    const double g = ((color >> 8) & 0xFF) / 255.0;
+    const double b = (color & 0xFF) / 255.0;
+    const double rLin = r <= 0.03928 ? r / 12.92 : std::pow((r + 0.055) / 1.055, 2.4);
+    const double gLin = g <= 0.03928 ? g / 12.92 : std::pow((g + 0.055) / 1.055, 2.4);
+    const double bLin = b <= 0.03928 ? b / 12.92 : std::pow((b + 0.055) / 1.055, 2.4);
+    return 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
+}
+
+// 计算对比度比值（WCAG）
+double contrastRatio(std::uint32_t fg, std::uint32_t bg) {
+    const double l1 = relativeLuminance(fg);
+    const double l2 = relativeLuminance(bg);
+    const double lighter = std::max(l1, l2);
+    const double darker = std::min(l1, l2);
+    return (lighter + 0.05) / (darker + 0.05);
+}
+
+// 迭代降低亮度直到达到对比度（xterm.js 算法）
+std::uint32_t reduceLuminance(std::uint32_t fg, std::uint32_t bg, double targetRatio) {
+    int r = (fg >> 16) & 0xFF;
+    int g = (fg >> 8) & 0xFF;
+    int b = fg & 0xFF;
+    double cr = contrastRatio((r << 16) | (g << 8) | b, bg);
+    while (cr < targetRatio && (r > 0 || g > 0 || b > 0)) {
+        r -= std::max(0, static_cast<int>(std::ceil(r * 0.1)));
+        g -= std::max(0, static_cast<int>(std::ceil(g * 0.1)));
+        b -= std::max(0, static_cast<int>(std::ceil(b * 0.1)));
+        cr = contrastRatio((r << 16) | (g << 8) | b, bg);
+    }
+    return (r << 16) | (g << 8) | b;
+}
+
+// 迭代提高亮度直到达到对比度（xterm.js 算法）
+std::uint32_t increaseLuminance(std::uint32_t fg, std::uint32_t bg, double targetRatio) {
+    int r = (fg >> 16) & 0xFF;
+    int g = (fg >> 8) & 0xFF;
+    int b = fg & 0xFF;
+    double cr = contrastRatio((r << 16) | (g << 8) | b, bg);
+    while (cr < targetRatio && (r < 255 || g < 255 || b < 255)) {
+        r = std::min(255, r + static_cast<int>(std::ceil((255 - r) * 0.1)));
+        g = std::min(255, g + static_cast<int>(std::ceil((255 - g) * 0.1)));
+        b = std::min(255, b + static_cast<int>(std::ceil((255 - b) * 0.1)));
+        cr = contrastRatio((r << 16) | (g << 8) | b, bg);
+    }
+    return (r << 16) | (g << 8) | b;
+}
+
+// 智能对比度：xterm.js 算法，迭代调整亮度直到达到目标对比度
+std::uint32_t adjustForContrast(std::uint32_t fg, std::uint32_t bg) {
+    constexpr double kTargetRatio = 4.5;  // WCAG AA 标准
+    const double ratio = contrastRatio(fg, bg);
+    if (ratio >= kTargetRatio) return fg;  // 已满足，保持原色
+    
+    const double bgLum = relativeLuminance(bg);
+    const double fgLum = relativeLuminance(fg);
+    
+    if (fgLum < bgLum) {
+        // fg 比 bg 暗：先尝试减暗，不行再增亮
+        const std::uint32_t resultA = reduceLuminance(fg, bg, kTargetRatio);
+        const double ratioA = contrastRatio(resultA, bg);
+        if (ratioA < kTargetRatio) {
+            const std::uint32_t resultB = increaseLuminance(fg, bg, kTargetRatio);
+            const double ratioB = contrastRatio(resultB, bg);
+            return ratioA > ratioB ? resultA : resultB;
+        }
+        return resultA;
+    } else {
+        // fg 比 bg 亮：先尝试增亮，不行再减暗
+        const std::uint32_t resultA = increaseLuminance(fg, bg, kTargetRatio);
+        const double ratioA = contrastRatio(resultA, bg);
+        if (ratioA < kTargetRatio) {
+            const std::uint32_t resultB = reduceLuminance(fg, bg, kTargetRatio);
+            const double ratioB = contrastRatio(resultB, bg);
+            return ratioA > ratioB ? resultA : resultB;
+        }
+        return resultA;
+    }
+}
 
 void appendUtf16(std::wstring& out, char32_t ch) {
     if (ch < 0x10000) {
@@ -256,6 +339,9 @@ void drawGrid(HDC dc, const Frame& frame, int width, int height, bool focused, b
         while (col < cols && col < static_cast<int>(cells.size())) {
             const Cell& first = cells[static_cast<std::size_t>(col)];
             std::uint32_t fg = (first.flags & kFlagReverse) ? first.bg : first.fg;
+            // 自动对比度：根据背景亮度调整文字颜色
+            const std::uint32_t bg = (first.flags & kFlagReverse) ? first.fg : first.bg;
+            fg = adjustForContrast(fg, bg);
             if (searchColor(row, col))
                 fg = searchColor(row, col) == kHitCurrent ? kHitTextOnCurrent : ui::text;
             if (frame.selection.covers(lineIndex, col)) fg = term.theme().fg;
@@ -269,6 +355,8 @@ void drawGrid(HDC dc, const Frame& frame, int width, int height, bool focused, b
             while (end < cols && end < static_cast<int>(cells.size())) {
                 const Cell& c = cells[static_cast<std::size_t>(end)];
                 std::uint32_t cfg = (c.flags & kFlagReverse) ? c.bg : c.fg;
+                const std::uint32_t cellBg = (c.flags & kFlagReverse) ? c.fg : c.bg;
+                cfg = adjustForContrast(cfg, cellBg);
                 if (searchColor(row, end))
                     cfg = searchColor(row, end) == kHitCurrent ? kHitTextOnCurrent : ui::text;
                 if (frame.selection.covers(lineIndex, end)) cfg = term.theme().fg;

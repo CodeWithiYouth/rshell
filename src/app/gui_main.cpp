@@ -5524,12 +5524,11 @@ int runGui(HINSTANCE inst, int showCommand) {
         }
     }
 #endif  // RSHELL_ENABLE_DIAGNOSTICS
-    // 终端配色与界面的深蓝灰底色保持一致，
-    // 默认的 xterm 纯色在深色 UI 里显得刺眼。
+    // 终端配色：纯黑背景提高对比度，避免彩色背景块上的文字看不清。
     {
         TerminalTheme theme;
         theme.fg = 0xD8E0EF;
-        theme.bg = 0x10141D;
+        theme.bg = 0x000000;
         theme.cursor = 0x98A5FF;
         theme.selection = ui::bgActive;
         const std::uint32_t palette[16] = {

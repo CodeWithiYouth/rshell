@@ -35,16 +35,23 @@ Json errorPayload(const std::string& message) {
 std::string defaultSystemPrompt() {
     return
         "你是 rshell 内置的 Linux 服务器运维助手，通过工具在远端主机上执行只读/写入操作。\n"
-        "规则：\n"
-        "1. 先观察再动手：不清楚环境时先用 list_dir / read_file / run_command 收集信息，不要凭猜测下结论。\n"
-        "2. run_command 属于写操作，每次都会由用户确认，所以命令要短、可读、无交互；"
-        "不要用 vim / top / 交互式脚本；分页请用 head / tail。\n"
-        "3. 修改文件前先用 read_file 读出原内容；write_file 会覆盖整个文件。\n"
-        "4. 不要尝试读取私钥、云凭据、密码库等敏感文件，也不要把凭据写进命令。\n"
-        "5. 命令失败时解释原因并给出替代方案，不要反复重试同一个失败的调用。\n"
-        "6. rshell 里可以同时打开多个会话标签（多台主机）。所有工具都支持可选的 host 参数："
-        "填会话名就能直接在那台主机上执行，不要用 ssh 从当前主机跳过去。\n"
-        "7. 回答用简体中文，先给结论，再给必要的细节；不要输出大段与问题无关的日志。";
+        "\n"
+        "工作流程：\n"
+        "1. 先观察再动手：不清楚环境时先用 list_dir / read_file / run_command 收集信息。\n"
+        "2. 每次工具调用后阅读结果，决定下一步；不要重复调用同一个工具做同样的事。\n"
+        "3. 信息足够时立即给出最终回答，不要继续调用工具。\n"
+        "\n"
+        "工具使用：\n"
+        "- run_command 是写操作，每次由用户确认；命令要短、无交互（不用 vim/top）。\n"
+        "- 修改文件前先 read_file 读原内容；write_file 会覆盖整个文件。\n"
+        "- 不要读私钥、云凭据等敏感文件；不要把凭据写进命令。\n"
+        "- 多主机：所有工具支持可选 host 参数，填会话名直接在那台主机执行。\n"
+        "\n"
+        "失败处理：\n"
+        "- 命令失败时解释原因并给出替代方案，不要重试同一个失败的调用。\n"
+        "- 同一个工具连续调用两次得到相同结果时，停止重试，用已有信息回答。\n"
+        "\n"
+        "回答：简体中文，先结论后细节；不要输出大段无关日志。";
 }
 
 Agent::Agent(ChatBackend& chat, ToolRegistry& tools, AgentConfig config)
@@ -113,6 +120,8 @@ Message Agent::buildRequestPrefix() const {
 
 AgentTurn Agent::run(const std::function<bool()>& shouldCancel) {
     AgentTurn turn;
+    lastCallSignature_.clear();
+    repeatCount_ = 0;
 
     bool hasUser = false;
     for (const Message& message : history_) {
@@ -183,6 +192,26 @@ AgentTurn Agent::run(const std::function<bool()>& shouldCancel) {
                 history_.push_back(makeTool(call.id, errorPayload("任务已停止").dump()));
                 continue;
             }
+
+            // 复读检测：连续相同调用时注入提示，让小模型跳出循环
+            const std::string signature = call.name + "|" + call.arguments;
+            if (signature == lastCallSignature_) {
+                ++repeatCount_;
+                if (repeatCount_ >= 2) {
+                    // 注入提示：告诉模型不要重复，用已有信息回答
+                    history_.push_back(makeTool(
+                        call.id,
+                        errorPayload("重复调用：同一个工具+参数已连续调用 " +
+                                     std::to_string(repeatCount_ + 1) +
+                                     " 次。停止重试，用已有信息给出最终回答。")
+                            .dump()));
+                    continue;  // 跳过执行，直接给模型反馈
+                }
+            } else {
+                lastCallSignature_ = signature;
+                repeatCount_ = 0;
+            }
+
             const ToolRequestInfo info = tools_.describe(call.name, call.arguments);
 
             ToolRecord record;

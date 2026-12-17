@@ -111,6 +111,9 @@ private:
     AgentCallbacks callbacks_;
     ApprovalFn approval_;
     std::vector<Message> history_;
+    // 复读检测：记录上一次工具调用签名，连续相同调用时注入提示
+    std::string lastCallSignature_;
+    int repeatCount_ = 0;
 };
 
 // 默认系统提示：约束命令风格、禁止猜测、敏感操作先说明

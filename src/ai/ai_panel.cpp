@@ -53,6 +53,7 @@ constexpr int kHeaderH = 62;  // 两行：标题/操作 + 主机/状态
 constexpr int kComposerH = 74;
 constexpr int kBtnH = 32;
 constexpr int kSmallBtnW = 76;
+constexpr int kMaxToolBodyH = 300;  // 展开的工具卡片正文最大高度（像素）
 
 // 填充、描边、文字度量、省略号截断都在 ui_gdi.cpp：与主窗口同一份实现。
 // 面板只保留自己的两个尺度：行高兜底值，和「折行退到词尾」的退让幅度。
@@ -679,19 +680,65 @@ void ChatPanel::appendReasoning(const std::wstring& chunk) {
     if (stickBottom_) scrollToBottom();
 }
 
-void ChatPanel::addTool(const std::wstring& title, const std::wstring& detail, bool ok,
-                        const std::wstring& meta) {
+std::size_t ChatPanel::addTool(const std::wstring& title, const std::wstring& detail, bool ok,
+                               const std::wstring& meta, bool running) {
     ChatItem item;
     item.kind = ItemKind::Tool;
     item.title = title;
     item.body = detail;
     item.meta = meta;
     item.ok = ok;
+    item.running = running;
     item.expandable = !detail.empty();
     item.expanded = false;
     pushHistory(item);
     reasoningIndex_ = static_cast<std::size_t>(-1);  // 下一段思考另起一条
     if (stickBottom_) scrollToBottom();
+    return items_.size() - 1;
+}
+
+void ChatPanel::updateTool(std::size_t index, const std::wstring& title, const std::wstring& detail,
+                           bool ok, const std::wstring& meta) {
+    if (index >= items_.size() || items_[index].kind != ItemKind::Tool) return;
+    layoutDirty_ = true;
+    ChatItem& item = items_[index];
+    item.title = title;
+    item.body = detail;
+    item.meta = meta;
+    item.ok = ok;
+    item.running = false;  // 工具执行完成
+    item.expandable = !detail.empty();
+    if (stickBottom_) scrollToBottom();
+}
+
+bool ChatPanel::scrollToolBody(int delta) {
+    // 找到最后一个展开的工具卡片，计算其位置并检查鼠标是否在其上方
+    if (items_.empty() || heights_.empty()) return false;
+    
+    // 计算每个 item 的 y 位置（与 paint() 中的逻辑一致）
+    const int viewTop = bounds_.top + kHeaderH;
+    const int viewBottom = bounds_.bottom - kComposerH;
+    const int viewportHeight = viewBottom - viewTop;
+    int y = contentHeight_ <= viewportHeight ? viewTop
+                                             : viewBottom + scrollBack_ - contentHeight_;
+    
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+        const int h = heights_[i];
+        RECT rc{bounds_.left + kPad, y, bounds_.right - kPad, y + h};
+        
+        if (items_[i].kind == ItemKind::Tool && items_[i].expanded) {
+            // 检查鼠标是否在卡片范围内
+            if (PtInRect(&rc, mousePos_)) {
+                constexpr int kStep = 60;
+                const int scrollDelta = (delta * kStep) / WHEEL_DELTA;
+                items_[i].bodyScroll = std::max(0, items_[i].bodyScroll + scrollDelta);
+                layoutDirty_ = true;
+                return true;
+            }
+        }
+        y += h + kItemGap;
+    }
+    return false;
 }
 
 std::size_t ChatPanel::addApproval(const std::wstring& title, const std::wstring& detail,
@@ -791,7 +838,9 @@ int ChatPanel::itemHeight(HDC dc, const ChatItem& item, int width) const {    co
             const int lines = toolTitleLines(dc, item, width);
             const int header = bodyFont * lines + 12;
             if (!item.expanded) return header;
-            return header + wrappedHeight(dc, item.body, fonts_.mono, width - 20, true) + 12;
+            const int bodyH = std::min(wrappedHeight(dc, item.body, fonts_.mono, width - 20, true),
+                                       kMaxToolBodyH);
+            return header + bodyH + 12;
         }
 
         case ItemKind::Approval: {
@@ -1236,8 +1285,8 @@ void ChatPanel::drawItem(HDC dc, const ChatItem& item, const RECT& rc, std::size
             inner.right -= 10;
             inner.top += 6;
 
-            const std::wstring glyph = item.ok ? L"✓" : L"✕";
-            const std::uint32_t glyphColor = item.ok ? success : danger;
+            const std::wstring glyph = item.running ? L"⋯" : (item.ok ? L"✓" : L"✕");
+            const std::uint32_t glyphColor = item.running ? textDim : (item.ok ? success : danger);
             drawText(dc, glyph, RECT{inner.left, inner.top, inner.left + 16, inner.top + body},
                      glyphColor, fonts_.ui, DT_LEFT | DT_TOP | DT_SINGLELINE);
 
@@ -1276,14 +1325,22 @@ void ChatPanel::drawItem(HDC dc, const ChatItem& item, const RECT& rc, std::size
                          (titleLines == 2 ? (DT_WORDBREAK | DT_END_ELLIPSIS) : DT_SINGLELINE));
 
             if (item.expanded) {
-                RECT bodyRect{inner.left + 18, inner.top + body + 4, inner.right, rc.bottom - 6};
+                const int bodyWidth = inner.right - inner.left - 20;
+                const int bodyH = std::min(wrappedHeight(dc, item.body, fonts_.mono, bodyWidth, true),
+                                           kMaxToolBodyH);
+                RECT bodyRect{inner.left + 18, inner.top + body + 4, inner.right,
+                              inner.top + body + 4 + bodyH};
                 fillRect(dc, bodyRect, bgApp);
                 RECT padded = bodyRect;
                 padded.left += 8;
                 padded.right -= 8;
-                padded.top += 6;
+                padded.top += 6 - item.bodyScroll;  // 应用滚动偏移
+                // 裁剪到 bodyRect，防止滚动时内容溢出
+                const int saved = SaveDC(dc);
+                IntersectClipRect(dc, bodyRect.left, bodyRect.top, bodyRect.right, bodyRect.bottom);
                 drawText(dc, item.body, padded, textDim, fonts_.mono,
                          DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+                RestoreDC(dc, saved);
             }
             if (item.expandable) hits_.push_back({rc, Hit::Toggle, index});
             return;
@@ -1345,6 +1402,7 @@ void ChatPanel::drawItem(HDC dc, const ChatItem& item, const RECT& rc, std::size
 // ---------------------------------------------------------------- 交互
 
 bool ChatPanel::onMouseMove(POINT pt) {
+    mousePos_ = pt;
     if (selecting_) {
         const std::size_t beforeLine = selFocusLine_;
         const int beforeCh = selFocusCh_;
@@ -1497,6 +1555,9 @@ bool ChatPanel::onMouseUp(POINT pt) {
 }
 
 bool ChatPanel::onMouseWheel(int delta) {
+    // 先尝试滚动展开的工具卡片正文
+    if (scrollToolBody(delta)) return true;
+    
     const int maxScroll = std::max(0, contentHeight_ - viewportHeight_);
     if (maxScroll <= 0) return false;
     // delta > 0 = 滚轮向上 = 看更早的内容 = 离底部更远

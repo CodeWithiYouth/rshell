@@ -4325,7 +4325,10 @@ bool handleSessionTabClick(POINT pt) {
     RECT client{}; GetClientRect(g_app.main, &client);
     const auto layout = sessionTabsLayout(client.right);
     const auto nav = tabsui::navHit(pt, layout, static_cast<int>(g_tabs.size()), g_app.firstVisibleTab);
-    if (nav.kind == tabsui::Nav::Add) { newSessionTab(); openSessionManager(); }
+    if (nav.kind == tabsui::Nav::Add) {
+        // 打开会话管理器，用户选择会话并点击"连接"后才创建新标签
+        openSessionManager();
+    }
     else if (nav.kind != tabsui::Nav::None) g_app.firstVisibleTab = nav.firstVisible;
     InvalidateRect(g_app.main, nullptr, FALSE);
     return true;

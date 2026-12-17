@@ -680,9 +680,13 @@ ToolResult ToolRegistry::runCommand(const Json& args) {
     result.truncated = truncated;
     // 卡片右上角只放短标记；完整说明留在 display（展开时显示）
     result.brief = "退出码 " + std::to_string(raw.exitCode) + (truncated ? " · 截断" : "");
-    result.display = "命令退出码 " + std::to_string(raw.exitCode) +
-                     (truncated ? "（输出已截断）" : std::string()) +
-                     (redacted ? "（已隐藏 " + std::to_string(redacted) + " 处凭据）" : std::string());
+    // display 包含完整命令和输出，展开时显示
+    std::string display = "命令：\n" + text + "\n\n";
+    display += "退出码：" + std::to_string(raw.exitCode);
+    if (truncated) display += "（输出已截断）";
+    if (redacted) display += "（已隐藏 " + std::to_string(redacted) + " 处凭据）";
+    display += "\n\n输出：\n" + output;
+    result.display = display;
     return result;
 }
 

@@ -240,6 +240,9 @@ AgentTurn Agent::run(const std::function<bool()>& shouldCancel) {
                 }
             }
 
+            // 通知 UI：工具开始执行（显示"运行中"状态）
+            if (callbacks_.onToolStart) callbacks_.onToolStart(record);
+
             ToolResult outcome;
             if (!info.valid) {
                 outcome.ok = false;

@@ -56,6 +56,8 @@ struct AgentCallbacks {
     std::function<void(const std::string&)> onReasoning;
     // 审批前的通知（可选）：UI 可以先把卡片画出来，ApprovalFn 再阻塞等待点击
     std::function<void(const ApprovalRequest&)> onApprovalNeeded;
+    // 工具开始执行前的通知（可选）：UI 可以先把卡片画出来，显示"运行中"状态
+    std::function<void(const ToolRecord&)> onToolStart;
     std::function<void(const ToolRecord&)> onToolFinish;
 };
 

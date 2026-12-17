@@ -46,9 +46,11 @@ struct ChatItem {
     bool expanded = false;
     bool danger = false;    // 审批卡片标红（命中危险命令）
     bool ok = true;
+    bool running = false;   // 工具正在执行中
     bool awaitApproval = false;
     bool decided = false;
     bool approved = false;
+    int bodyScroll = 0;     // 展开卡片的内部滚动偏移（像素）
     // 助手消息的排版缓存：内容不变时只重放，流式时只重排变化的块
     mutable std::shared_ptr<md::LayoutCache> mdCache;
     // 思考过程的换行缓存：默认展开的长文本如果每帧重排整段，拖动窗口会卡死
@@ -138,8 +140,13 @@ public:
     void appendAssistant(std::size_t index, const std::wstring& chunk);
     void finishAssistant(std::size_t index, bool ok = true);
     void appendReasoning(const std::wstring& chunk);
-    void addTool(const std::wstring& title, const std::wstring& detail, bool ok,
-                 const std::wstring& meta);
+    // 返回卡片下标，用于后续 updateTool
+    std::size_t addTool(const std::wstring& title, const std::wstring& detail, bool ok,
+                        const std::wstring& meta, bool running = false);
+    void updateTool(std::size_t index, const std::wstring& title, const std::wstring& detail,
+                    bool ok, const std::wstring& meta);
+    // 滚动展开的工具卡片正文（delta > 0 向上滚）
+    bool scrollToolBody(int delta);
     // 返回卡片下标；用户点击后宿主会收到 onApproval
     std::size_t addApproval(const std::wstring& title, const std::wstring& detail, bool danger);
     void resolveApproval(std::size_t index, bool allowed);
@@ -254,6 +261,7 @@ private:
     bool stickBottom_ = true;  // 是否跟随新内容（用户主动往上滚后关闭）
     int contentHeight_ = 0;
     int viewportHeight_ = 0;
+    POINT mousePos_{0, 0};  // 当前鼠标位置（用于判断是否悬停在展开卡片上）
 
     RECT caretRect_{};
     RECT historyRect_{};  // 「历史」按钮，宿主据此定位弹出列表

@@ -304,6 +304,7 @@ struct AiTab::Impl {
     std::shared_ptr<ApprovalSlot> pending;
     std::shared_ptr<ApprovalSlot> approvalSlot;
     std::size_t approvalIndex = static_cast<std::size_t>(-1);
+    std::size_t toolIndex = static_cast<std::size_t>(-1);
 
     std::size_t assistantIndex = static_cast<std::size_t>(-1);
     bool reasoningOpen = false;
@@ -531,9 +532,14 @@ void AiTab::initialize(HWND) {
     callbacks.onReasoning = [this](const std::string& chunk) {
         if (!chunk.empty()) postEvent(EventKind::Reasoning, toWide(chunk));
     };
+    callbacks.onToolStart = [this](const ToolRecord& record) {
+        // 工具开始执行：添加卡片，显示"运行中"状态
+        postEvent(EventKind::ToolStart, toWide(record.summary), toWide(record.display),
+                  toWide(record.brief), true);
+    };
     callbacks.onToolFinish = [this](const ToolRecord& record) {
-        // title=摘要，meta=短标记，body=完整说明（展开时看）
-        postEvent(EventKind::Tool, toWide(record.summary), toWide(record.display),
+        // 工具执行完成：更新卡片状态和结果
+        postEvent(EventKind::ToolFinish, toWide(record.summary), toWide(record.display),
                   toWide(record.brief), record.ok && !record.denied);
     };
     impl_->agent.setCallbacks(std::move(callbacks));
@@ -1257,6 +1263,32 @@ void AiTab::handleEvent(Event& event) {
                 impl_->assistantIndex = none;
             }
             panel_.addTool(event.a, event.b, event.ok, event.c);
+            if (impl_->busy && !impl_->cancel.load()) panel_.setStatus(L"生成中…");
+            requestRepaint();
+            return;
+        }
+        case EventKind::ToolStart: {
+            revealAll();
+            if (impl_->assistantIndex != none) {
+                panel_.finishAssistant(impl_->assistantIndex, true);
+                impl_->assistantIndex = none;
+            }
+            // 添加卡片，显示"运行中"状态
+            const std::size_t index = panel_.addTool(event.a, event.b, true, event.c, true);
+            impl_->toolIndex = index;
+            if (impl_->busy && !impl_->cancel.load()) panel_.setStatus(L"执行中…");
+            requestRepaint();
+            return;
+        }
+        case EventKind::ToolFinish: {
+            // 更新已有的工具卡片：改变状态和结果
+            if (impl_->toolIndex != none) {
+                panel_.updateTool(impl_->toolIndex, event.a, event.b, event.ok, event.c);
+                impl_->toolIndex = none;
+            } else {
+                // 没有对应的 ToolStart，直接添加（兼容旧行为）
+                panel_.addTool(event.a, event.b, event.ok, event.c);
+            }
             if (impl_->busy && !impl_->cancel.load()) panel_.setStatus(L"生成中…");
             requestRepaint();
             return;

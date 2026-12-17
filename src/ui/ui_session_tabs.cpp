@@ -21,8 +21,9 @@ Layout layout(const State& state) {
     const int tabWidth = std::min(dp(200), (available - arrows) / std::max(1, count));
     for (int i = 0; i < count; ++i)
         result.items.push_back(RECT{pad + i * tabWidth, top, pad + (i + 1) * tabWidth - gap, bottom});
-    const int right = state.width - pad;
-    result.add = RECT{right - button, top, right, bottom};
+    // 添加按钮放在最后一个标签后面
+    const int lastTabRight = count > 0 ? result.items.back().right : pad;
+    result.add = RECT{lastTabRight + gap, top, lastTabRight + gap + button, bottom};
     if (overflow) {
         result.next = RECT{result.add.left - gap - button, top, result.add.left - gap, bottom};
         result.previous = RECT{result.next.left - gap - button, top, result.next.left - gap, bottom};
@@ -101,9 +102,15 @@ void paint(HDC dc, const State& state) {
         ui::drawText(dc, label, rect, enabled ? ui::text : ui::textFaint, state.boldFont,
                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     };
+    // 添加按钮用强调色背景，更醒目
+    if (!IsRectEmpty(&strip.add)) {
+        const bool hover = PtInRect(&strip.add, state.mouse);
+        ui::fillRoundRect(dc, strip.add, dp(5), hover ? ui::accent : ui::bgActive);
+        ui::drawText(dc, L"＋", strip.add, ui::text, state.boldFont,
+                     DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
     button(strip.previous, L"‹", state.firstVisible > 0);
     button(strip.next, L"›", state.firstVisible + strip.capacity < state.count);
-    button(strip.add, L"＋", true);
 }
 
 }  // namespace rshell::tabsui

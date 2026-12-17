@@ -160,6 +160,8 @@ private:
         Text,
         Reasoning,
         Tool,
+        ToolStart,   // 工具开始执行（显示"运行中"）
+        ToolFinish,  // 工具执行完成（更新结果）
         Approval,
         TurnDone,
         SessionLoaded,  // 自动接上最近一次对话（payload = SessionReadPayload）

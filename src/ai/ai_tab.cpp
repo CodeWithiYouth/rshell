@@ -470,6 +470,8 @@ void AiTab::initialize(HWND) {
         // 兜底：类背景刷设成深色，即使 WM_CTLCOLOREDIT 没来背景也是深的
         static HBRUSH darkBrush = CreateSolidBrush(toColorRef(rshell::ui::bgApp));
         SetClassLongPtrW(inputEdit_, GCLP_HBRBACKGROUND, (LONG_PTR)darkBrush);
+        // EM_SETBKGNDCOLOR（WM_USER+67）直接设背景色，和 ui_dialog 的 styleEdit 同款
+        SendMessageW(inputEdit_, WM_USER + 67, 0, static_cast<LPARAM>(toColorRef(rshell::ui::bgApp)));
         layoutInputEdit();
     }
 #endif
@@ -2121,6 +2123,20 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_SHOWWINDOW:
             if (!wParam) finishOpenAnimation();
             return DefWindowProcW(window_, message, wParam, lParam);
+
+#ifdef RSHELL_INPUT_EDIT
+        // WM_CTLCOLOREDIT 发给父窗口（不是 EDIT 自己），必须在这里给 EDIT 上色
+        case WM_CTLCOLOREDIT: {
+            if (inputEdit_ && reinterpret_cast<HWND>(lParam) == inputEdit_) {
+                HDC dc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(dc, toColorRef(rshell::ui::text));
+                SetBkColor(dc, toColorRef(rshell::ui::bgApp));
+                static HBRUSH brush = CreateSolidBrush(toColorRef(rshell::ui::bgApp));
+                return reinterpret_cast<LRESULT>(brush);
+            }
+            return DefWindowProcW(window_, message, wParam, lParam);
+        }
+#endif
 
         case WM_COMMAND: {
 #ifdef RSHELL_INPUT_EDIT

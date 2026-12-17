@@ -58,6 +58,9 @@ param(
     # 启用 GUI 离屏渲染、图标预览和演示入口（发布构建默认关闭）。
     [switch]$Diagnostics,
 
+    # AI 面板输入框改用标准 EDIT 控件（A/B 体积对比用）。
+    [switch]$InputEdit,
+
     # 兼容模式下强制使用 Visual Studio 安装的 v143 工具集，忽略 build_tmp\msvc143。
     [switch]$PreferInstalledToolset
 )
@@ -274,6 +277,7 @@ $commonArgs = @(
     "-DRSHELL_WINCNG_ECDSA=$ecdhValue"
     "-DRSHELL_CRYPTO_BACKEND=WinCNG"
     "-DRSHELL_ENABLE_DIAGNOSTICS=$($Diagnostics.IsPresent.ToString().ToUpperInvariant())"
+    "-DRSHELL_INPUT_EDIT=$($InputEdit.IsPresent.ToString().ToUpperInvariant())"
 )
 if ($Test) { $commonArgs += '-DRSHELL_BUILD_TESTS=ON' }
 

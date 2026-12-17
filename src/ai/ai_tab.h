@@ -188,6 +188,14 @@ private:
     void scheduleRepaint();         // 合并到下一帧，按上帧耗时自适应间隔
     void paint(HDC dc, const RECT* dirty = nullptr);
     void positionIme();
+#ifdef RSHELL_INPUT_EDIT
+    // 标准 EDIT 控件输入框（RSHELL_INPUT_EDIT=ON 时启用，A/B 对比用）
+    void layoutInputEdit();
+    void updateInputEditVisibility();
+    void submitFromEdit();
+    static LRESULT CALLBACK inputEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                          UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
+#endif
     void postEvent(EventKind kind, std::wstring a, std::wstring b = {}, std::wstring c = {},
                    bool ok = true, std::shared_ptr<void> payload = nullptr,
                    std::uint64_t epoch = 0);
@@ -224,6 +232,9 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;   // 隐藏 Client/Agent/工具链，避免头文件依赖
     HWND window_ = nullptr;
+#ifdef RSHELL_INPUT_EDIT
+    HWND inputEdit_ = nullptr;  // 输入框 EDIT 子窗口（RSHELL_INPUT_EDIT=ON）
+#endif
     HFONT bodyFont_ = nullptr;  // 比主界面大一号的正文字体（析构时删）
     HFONT boldFont_ = nullptr;
     ChatPanel panel_;

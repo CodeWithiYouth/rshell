@@ -92,6 +92,8 @@ public:
     // 消息区 / 输入区 / 最后一个气泡的矩形（客户区坐标，给局部重绘用）
     RECT viewRect() const;
     RECT composerRect() const;
+    // 输入框文字区（去掉内边距和右侧按钮）：EDIT 控件版本用它定位子窗口
+    RECT inputRect() const;
     RECT lastItemRect() const;
     // 内容是否超过一屏（超过且贴底时，新行会让整段上移）
     // 诊断 / 回归测试：所有思考条目累计切了多少行。
@@ -127,6 +129,8 @@ public:
     // 「历史」按钮只在能读到远端历史时出现（面板自己不知道连没连上）
     void setHistoryAvailable(bool available) { historyAvailable_ = available; }
     void setInputEnabled(bool enabled);
+    // true 时 drawComposer 不再自绘输入文字/光标（由外部 EDIT 控件代劳）
+    void setInputExternal(bool external);
     // 停靠 / 全屏：只影响头部按钮文字
     void setFullScreen(bool full);
     bool fullScreen() const { return fullScreen_; }
@@ -285,6 +289,7 @@ private:
     std::size_t preeditCaret_ = 0;  // 组字串内部的光标（拼音回改时用）
     bool inputFocused_ = false;
     bool inputEnabled_ = true;
+    bool inputExternal_ = false;  // 输入框由外部 EDIT 控件代劳
     bool busy_ = false;
     std::wstring status_;
     std::wstring model_;

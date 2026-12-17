@@ -281,6 +281,8 @@ void ChatPanel::setHostLabel(std::wstring label, bool clickable) {
 
 void ChatPanel::setInputEnabled(bool enabled) { inputEnabled_ = enabled; }
 
+void ChatPanel::setInputExternal(bool external) { inputExternal_ = external; }
+
 void ChatPanel::setFullScreen(bool full) { fullScreen_ = full; }
 
 std::size_t ChatPanel::reasoningLinesCut() const {
@@ -1143,14 +1145,11 @@ void ChatPanel::drawComposer(HDC dc) {
     RECT button{composer.right - kPad - btnW, composer.top + 20, composer.right - kPad,
                 composer.top + 20 + kBtnH};
 
-    RECT box{composer.left + kPad, composer.top + 18, button.left - 10,
-             composer.top + 18 + kBtnH};
+    const RECT editRect = inputRect();
+    RECT box{editRect.left - 10, editRect.top, editRect.right + 10, editRect.bottom};
     fillRoundRect(dc, box, 6, bgApp, borderSoft);
 
-    RECT editRect = box;
-    editRect.left += 10;
-    editRect.right -= 10;
-
+    if (!inputExternal_) {
     // 输入过长时向左滚动，保证光标（以及组字串）可见
     const std::wstring before = input_.substr(0, caret_);
     const int caretX = textWidth(dc, before, fonts_.ui);
@@ -1208,6 +1207,7 @@ void ChatPanel::drawComposer(HDC dc) {
         if (inputFocused_ && (!preedit_.empty() || (GetTickCount64() / 500) % 2 == 0))
             fillRect(dc, caretRect_, text);
     }
+    }  // !inputExternal_：外部 EDIT 控件自己画文字和光标
 
     if (busy_) {
         drawButton(dc, button, L"停止", danger, 0xFFFFFF, hover_ == Hit::Cancel);
@@ -1849,6 +1849,19 @@ RECT ChatPanel::viewRect() const {
 
 RECT ChatPanel::composerRect() const {
     return RECT{bounds_.left, bounds_.bottom - kComposerH, bounds_.right, bounds_.bottom};
+}
+
+RECT ChatPanel::inputRect() const {
+    const RECT composer = composerRect();
+    const int btnW = 72;
+    RECT button{composer.right - kPad - btnW, composer.top + 20, composer.right - kPad,
+                composer.top + 20 + kBtnH};
+    RECT box{composer.left + kPad, composer.top + 18, button.left - 10,
+             composer.top + 18 + kBtnH};
+    RECT editRect = box;
+    editRect.left += 10;
+    editRect.right -= 10;
+    return editRect;
 }
 
 // 最后一个气泡的「从它顶部到消息区底部」：流式追加只会往下长，

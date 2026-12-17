@@ -450,6 +450,30 @@ void AiTab::initialize(HWND) {
     fonts.caption = context_.captionFont;
     panel_.setFonts(fonts);
 
+#ifdef RSHELL_INPUT_EDIT
+    // 标准 EDIT 控件代替自绘输入框：面板只画外框和按钮，文字/光标/IME 全交给 EDIT
+    inputEdit_ = CreateWindowExW(0, L"EDIT", L"",
+                                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10,
+                                 window_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (inputEdit_) {
+        panel_.setInputExternal(true);  // 创建失败就回退自绘，输入框不会变成空的
+        HFONT font = bodyFont_ ? bodyFont_ : context_.uiFont;
+        if (font)
+            SendMessageW(inputEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        static const wchar_t kPlaceholder[] = L"描述你的问题，Enter 发送";
+        // 单行 EDIT 的占位文字用 cue banner（EM_SETPLACEHOLDERTEXT 这个 SDK 没有）
+        SendMessageW(inputEdit_, EM_SETCUEBANNER, FALSE,
+                     reinterpret_cast<LPARAM>(kPlaceholder));
+        const BOOL subbed =
+            SetWindowSubclass(inputEdit_, inputEditProc, 0, reinterpret_cast<DWORD_PTR>(this));
+        (void)subbed;
+        // 兜底：类背景刷设成深色，即使 WM_CTLCOLOREDIT 没来背景也是深的
+        static HBRUSH darkBrush = CreateSolidBrush(toColorRef(rshell::ui::bgApp));
+        SetClassLongPtrW(inputEdit_, GCLP_HBRBACKGROUND, (LONG_PTR)darkBrush);
+        layoutInputEdit();
+    }
+#endif
+
     PanelActions actions;
     actions.onSend = [this](const std::wstring& text) { sendMessage(text); };
     actions.onCancel = [this]() { cancelTurn(); };
@@ -591,6 +615,9 @@ void AiTab::setBounds(const RECT& bounds) {
     RECT client{};
     GetClientRect(window_, &client);
     panel_.setBounds(client);
+#ifdef RSHELL_INPUT_EDIT
+    layoutInputEdit();
+#endif
     if (settingsOpen_) layoutSettings();
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -920,6 +947,10 @@ std::string AiTab::buildSystemPrompt() {
 }
 
 void AiTab::sendMessage(const std::wstring& text) {
+#ifdef RSHELL_INPUT_EDIT
+    // 发送按钮路径：面板已清掉 input_，EDIT 里的文字也要同步清掉
+    if (inputEdit_ && !text.empty()) SetWindowTextW(inputEdit_, L"");
+#endif
     if (impl_->busy || text.empty()) return;
     if (impl_->apiKey.empty() && vaultLocked() && context_.ensureVaultUnlocked) {
         if (context_.ensureVaultUnlocked() && context_.vault) loadApiKey(*context_.vault, impl_->apiKey);
@@ -977,6 +1008,10 @@ void AiTab::sendMessage(const std::wstring& text) {
     impl_->cancel = false;
     impl_->assistantIndex = static_cast<std::size_t>(-1);
     panel_.setBusy(true);
+#ifdef RSHELL_INPUT_EDIT
+    // 自绘版 busy 时拒绝输入，EDIT 版用只读对齐这个行为
+    if (inputEdit_) SendMessageW(inputEdit_, EM_SETREADONLY, 1, 0);
+#endif
     panel_.setStatus(L"生成中…");
 
     if (impl_->worker.joinable()) impl_->worker.join();
@@ -1087,6 +1122,64 @@ void AiTab::positionIme() {
 
     ImmReleaseContext(window_, context);
 }
+
+#ifdef RSHELL_INPUT_EDIT
+
+// 输入框 EDIT 跟随面板布局：面板尺寸一变就重新定位
+void AiTab::layoutInputEdit() {
+    if (!inputEdit_) return;
+    const RECT rc = panel_.inputRect();
+    MoveWindow(inputEdit_, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, TRUE);
+}
+
+// 设置页展开时 EDIT 会压在设置视图上面（子窗口永远盖在父窗口 GDI 之上），必须藏起来
+void AiTab::updateInputEditVisibility() {
+    if (inputEdit_) ShowWindow(inputEdit_, settingsOpen_ ? SW_HIDE : SW_SHOW);
+}
+
+// Enter 发送：和面板 onKeyDown 的 VK_RETURN 同逻辑（Shift+Enter 不发送）
+void AiTab::submitFromEdit() {
+    if (!inputEdit_) return;
+    wchar_t buffer[8192];
+    const int n = GetWindowTextW(inputEdit_, buffer, 8192);
+    std::wstring text(buffer, n > 0 ? static_cast<std::size_t>(n) : 0);
+    if (text.empty() || impl_->busy) return;
+    SetWindowTextW(inputEdit_, L"");  // EN_CHANGE 会把面板 input_ 同步成空
+    sendMessage(text);
+}
+
+LRESULT CALLBACK AiTab::inputEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                      UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    auto* tab = reinterpret_cast<AiTab*>(dwRefData);
+    switch (msg) {
+        case WM_KEYDOWN:
+            if (wParam == VK_RETURN && !(GetKeyState(VK_SHIFT) & 0x8000)) {
+                tab->submitFromEdit();
+                return 0;
+            }
+            return DefSubclassProc(hwnd, msg, wParam, lParam);
+        case WM_SETFOCUS:
+            tab->panel_.focusInput();
+            return DefSubclassProc(hwnd, msg, wParam, lParam);
+        case WM_KILLFOCUS:
+            tab->panel_.blurInput();
+            return DefSubclassProc(hwnd, msg, wParam, lParam);
+        case WM_CTLCOLOREDIT: {
+            // 背景与面板输入框一致（bgApp），文字用主文字色，看起来像自绘的一样
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, toColorRef(rshell::ui::text));
+            SetBkColor(dc, toColorRef(rshell::ui::bgApp));
+            static HBRUSH brush = CreateSolidBrush(toColorRef(rshell::ui::bgApp));
+            return reinterpret_cast<LRESULT>(brush);
+        }
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hwnd, inputEditProc, uIdSubclass);
+            return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+#endif  // RSHELL_INPUT_EDIT
 
 void AiTab::requestRepaint() {
     impl_->dirtyFull = true;
@@ -1323,6 +1416,9 @@ void AiTab::handleEvent(Event& event) {
             impl_->busy = false;
             turnHostId = 0;  // 这一轮结束，下次重新按当前标签取主机
             panel_.setBusy(false);
+#ifdef RSHELL_INPUT_EDIT
+            if (inputEdit_) SendMessageW(inputEdit_, EM_SETREADONLY, 0, 0);
+#endif
             panel_.setStatus(event.a);
             if (!event.ok && !event.a.empty())
                 panel_.addNotice(event.b.empty() ? event.a : event.b, event.a != L"已停止");
@@ -1681,6 +1777,9 @@ void AiTab::startSettings(bool unlockOnly) {
         return;
     }
 
+#ifdef RSHELL_INPUT_EDIT
+    updateInputEditVisibility();  // 设置页盖住输入区，EDIT 藏起来
+#endif
     createSettingsControls();
     impl_->draftProvider = impl_->settings.provider;
     impl_->draftSearchProvider = impl_->settings.searchProvider;
@@ -1968,6 +2067,9 @@ void AiTab::finishSettings(bool save) {
     }
 
     settingsOpen_ = false;
+#ifdef RSHELL_INPUT_EDIT
+    updateInputEditVisibility();  // 回到对话视图，EDIT 重新露出来
+#endif
     ShowWindow(impl_->providerCombo, SW_HIDE);
     ShowWindow(impl_->searchCombo, SW_HIDE);
     ShowWindow(impl_->editBase, SW_HIDE);
@@ -2008,6 +2110,9 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             RECT client{};
             GetClientRect(window_, &client);
             panel_.setBounds(client);
+#ifdef RSHELL_INPUT_EDIT
+            layoutInputEdit();
+#endif
             if (settingsOpen_) layoutSettings();
             InvalidateRect(window_, nullptr, FALSE);
             return 0;
@@ -2018,6 +2123,18 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             return DefWindowProcW(window_, message, wParam, lParam);
 
         case WM_COMMAND: {
+#ifdef RSHELL_INPUT_EDIT
+            // EDIT 内容变化：同步给面板，发送按钮的可用状态跟着变
+            if (inputEdit_ && reinterpret_cast<HWND>(lParam) == inputEdit_ &&
+                HIWORD(wParam) == EN_CHANGE) {
+                wchar_t buffer[8192];
+                const int n = GetWindowTextW(inputEdit_, buffer, 8192);
+                panel_.setInput(std::wstring(buffer, n > 0 ? static_cast<std::size_t>(n) : 0));
+                const RECT area = panel_.composerRect();
+                InvalidateRect(window_, &area, FALSE);
+                return 0;
+            }
+#endif
             if (settingsOpen_ && HIWORD(wParam) == CBN_SELCHANGE) {
                 const HWND control = reinterpret_cast<HWND>(lParam);
                 if (control == impl_->providerCombo) {
@@ -2138,6 +2255,10 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
 
         case WM_SETFOCUS:
             panel_.focusInput();
+#ifdef RSHELL_INPUT_EDIT
+            // 外部 EDIT 版本：键盘焦点直接给 EDIT，IME/按键都由它处理
+            if (inputEdit_ && !settingsOpen_) SetFocus(inputEdit_);
+#endif
             // 立刻重绘一次拿到光标位置：输入法合成窗要按它定位
             InvalidateRect(window_, nullptr, FALSE);
             UpdateWindow(window_);
@@ -2315,6 +2436,14 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             // 合成期间按键归输入法，别让面板把拼音当命令键处理
             if (settingsOpen_ || impl_->imeComposing)
                 return DefWindowProcW(window_, message, wParam, lParam);
+#ifdef RSHELL_INPUT_EDIT
+            // 父窗口拿到焦点时（比如点了对话区），把按键转给 EDIT 处理
+            if (inputEdit_) {
+                SetFocus(inputEdit_);
+                SendMessageW(inputEdit_, WM_KEYDOWN, wParam, lParam);
+                return 0;
+            }
+#endif
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             if (panel_.onKeyDown(static_cast<UINT>(wParam), shift, ctrl)) {
@@ -2327,6 +2456,12 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_CHAR: {
             if (settingsOpen_ || impl_->imeComposing)
                 return DefWindowProcW(window_, message, wParam, lParam);
+#ifdef RSHELL_INPUT_EDIT
+            if (inputEdit_) {
+                SendMessageW(inputEdit_, WM_CHAR, wParam, lParam);
+                return 0;
+            }
+#endif
             const wchar_t ch = static_cast<wchar_t>(wParam);
             if (panel_.onChar(ch)) InvalidateRect(window_, nullptr, FALSE);
             return 0;

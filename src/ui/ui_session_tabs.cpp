@@ -21,12 +21,18 @@ Layout layout(const State& state) {
     const int tabWidth = std::min(dp(200), (available - arrows) / std::max(1, count));
     for (int i = 0; i < count; ++i)
         result.items.push_back(RECT{pad + i * tabWidth, top, pad + (i + 1) * tabWidth - gap, bottom});
-    // 添加按钮放在最后一个标签后面
-    const int lastTabRight = count > 0 ? result.items.back().right : pad;
-    result.add = RECT{lastTabRight + gap, top, lastTabRight + gap + button, bottom};
     if (overflow) {
+        // 溢出时箭头夹在标签和添加按钮之间：标签 < previous < next < add
+        const int right = state.width - pad;
+        result.add = RECT{right - button, top, right, bottom};
         result.next = RECT{result.add.left - gap - button, top, result.add.left - gap, bottom};
         result.previous = RECT{result.next.left - gap - button, top, result.next.left - gap, bottom};
+    } else {
+        // 添加按钮紧跟最后一个标签，并夹紧在右边距内
+        int x = pad;
+        if (count > 0) x = static_cast<int>(result.items.back().right) + gap;
+        x = std::min(x, state.width - pad - button);
+        result.add = RECT{x, top, x + button, bottom};
     }
     return result;
 }

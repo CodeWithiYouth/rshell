@@ -54,6 +54,16 @@ public:
         std::wstring text;
         HFONT font = nullptr;   // 该行主要使用的字体（代码块是 mono）
         bool hardBreak = true;  // true = 这里确实是换行（复制时补 \n）
+        // 字体分段：[start, end) 用 font 绘制，x 相对排版左上角。
+        // 同一行混排粗体/行内代码时各段字体和 x 都不同，选区高亮与
+        // 命中测试必须按段测量，否则宽度和位置都会错位。
+        struct Segment {
+            std::size_t start = 0;
+            std::size_t end = 0;
+            int x = 0;
+            HFONT font = nullptr;
+        };
+        std::vector<Segment> segments;
     };
     const std::vector<VisualLine>& visualLines() const { return visualLines_; }
 

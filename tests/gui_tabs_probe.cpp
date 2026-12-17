@@ -4046,6 +4046,31 @@ void markdownCacheRegression() {
     url.build(dc, 120, L"https://example.com/" + std::wstring(140, L'a'), style);
     check(url.visualLines().size() >= 2, "a long token still hard-breaks");
 
+    // 混排字体行：粗体 + 行内代码在同一行 → segments 按段记录字体和 x，
+    // 选区高亮与命中测试按段测量，否则宽度和位置都会错位
+    md::LayoutCache mixed;
+    mixed.build(dc, 380, L"先看 **docker** 和 `logs` 再压缩日志。", style);
+    bool foundMixed = false;
+    for (const auto& line : mixed.visualLines()) {
+        if (line.text.find(L"docker") == std::wstring::npos) continue;
+        foundMixed = true;
+        check(line.segments.size() >= 3, "a mixed line records one segment per run");
+        std::size_t covered = 0;
+        bool tiled = true;
+        bool hasBold = false;
+        bool hasMono = false;
+        for (const auto& seg : line.segments) {
+            if (seg.start != covered) tiled = false;
+            covered = seg.end;
+            if (seg.font == style.bold) hasBold = true;
+            if (seg.font == style.mono) hasMono = true;
+        }
+        check(tiled && covered == line.text.size(), "segments tile the whole line");
+        check(hasBold && hasMono, "bold and code segments keep their own fonts");
+        check(line.segments.front().x == line.x, "the first segment starts at the line origin");
+    }
+    check(foundMixed, "the mixed line is present");
+
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
@@ -4122,6 +4147,42 @@ void textSelectionRegression() {
     panel.onMouseUp(dragTo);
     check(panel.hasSelection() && !panel.selectedText().empty(),
           "dragging across messages selects text");
+
+    // 混排字体行（普通 + 行内代码）：行宽必须等于按段测量的宽度和，
+    // 否则高亮和命中测试会与真实字形错位
+    {
+        SIZE s1{}, s2{}, s3{};
+        const HGDIOBJ f = SelectObject(dc, fonts.ui);
+        GetTextExtentPoint32W(dc, L"先看 ", 3, &s1);
+        SelectObject(dc, fonts.mono);
+        GetTextExtentPoint32W(dc, L"/var/lib/docker", 15, &s2);
+        SelectObject(dc, fonts.ui);
+        GetTextExtentPoint32W(dc, L"，再压缩日志。", 7, &s3);
+        SelectObject(dc, f);
+        const int expected = s1.cx + s2.cx + s3.cx;
+        bool found = false;
+        for (std::size_t i = 1; i < panel.selectableLineCount(); ++i) {
+            const RECT line = panel.selectLineRect(i);
+            int diff = (line.right - line.left) - expected;
+            if (diff < 0) diff = -diff;
+            if (diff <= 2) {
+                found = true;
+                panel.selectLineRange(i, 0, i, 999);
+                check(panel.selectedText() == L"先看 /var/lib/docker，再压缩日志。",
+                      "the mixed line selects its visible text");
+                break;
+            }
+        }
+        if (!found) {
+            std::wcout << L"expected=" << expected << L" lines=" << panel.selectableLineCount()
+                       << L"\n";
+            for (std::size_t i = 1; i < panel.selectableLineCount(); ++i) {
+                const RECT line = panel.selectLineRect(i);
+                std::wcout << L"  line " << i << L" width=" << (line.right - line.left) << L"\n";
+            }
+        }
+        check(found, "the mixed-font line width matches per-segment measurement");
+    }
 
     std::wstring previous;
     const bool hadText = clipboardText(previous);

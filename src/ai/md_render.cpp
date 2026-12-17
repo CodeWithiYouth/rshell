@@ -414,7 +414,8 @@ void LayoutCache::rebuildDerived() {
             codeBlocks_.push_back(std::move(code));
         }
 
-        // 同一视觉行可能由多个 Text 命令拼成（加粗/代码片段），按 y 合并
+        // 同一视觉行可能由多个 Text 命令拼成（加粗/代码片段），按 y 合并；
+        // 每段记录自己的字体和 x，选区按段测量才不会错位。
         int lastY = 0;
         bool hasLast = false;
         std::size_t firstLineOfBlock = visualLines_.size();
@@ -422,7 +423,10 @@ void LayoutCache::rebuildDerived() {
             if (command.kind != Command::Kind::Text || command.text.empty()) continue;
             const int lineY = blockTop + command.y;
             if (hasLast && lineY == lastY) {
-                visualLines_.back().text += command.text;
+                VisualLine& line = visualLines_.back();
+                line.segments.push_back({line.text.size(), line.text.size() + command.text.size(),
+                                         command.x, command.font});
+                line.text += command.text;
                 continue;
             }
             VisualLine line;
@@ -431,6 +435,7 @@ void LayoutCache::rebuildDerived() {
             line.text = command.text;
             line.font = command.font;
             line.hardBreak = true;
+            line.segments.push_back({0, command.text.size(), command.x, command.font});
             visualLines_.push_back(std::move(line));
             lastY = lineY;
             hasLast = true;

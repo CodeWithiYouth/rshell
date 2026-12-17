@@ -227,14 +227,28 @@ private:
         int left = 0;
         HFONT font = nullptr;
         std::wstring text;
+        // 字体分段：[start, end) 用 font 绘制，x 相对 left。
+        // 同一行混排粗体/行内代码时各段字体和 x 都不同，必须按段测量。
+        struct Segment {
+            std::size_t start = 0;
+            std::size_t end = 0;
+            int x = 0;
+            HFONT font = nullptr;
+        };
+        std::vector<Segment> segments;
         // 每个字符结束处的 x（相对 left）。只在真的要命中/高亮时才计算，
         // 否则每帧给几百行算一遍 GDI 宽度，流式会被拖慢。
         mutable std::vector<int> dx;
+        // 每个字符起始处的 x（相对 left）；分段处不等于上一段的结束处。
+        mutable std::vector<int> lx;
         mutable bool dxReady = false;
         bool hardBreak = true;
     };
     HDC measureDc();
     void ensureLineDx(const SelectLine& line) const;
+    // 用 font 测量 [start, end)，把每个字符的左/右边缘写进 line.lx/line.dx
+    void measureRun(HDC dc, const std::wstring& text, std::size_t start, std::size_t end,
+                    HFONT font, int segX, const SelectLine& line) const;
     std::vector<SelectLine> selectLines_;
     std::size_t selAnchorLine_ = 0;
     std::size_t selFocusLine_ = 0;

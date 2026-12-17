@@ -315,25 +315,52 @@ HDC ChatPanel::measureDc() {
     return measureDc_;
 }
 
+// 用 font 测量 [start, end)，把每个字符的左/右边缘写进 line.lx/line.dx
+// （相对 line.left，segX 是该段相对 line.left 的偏移）。
+void ChatPanel::measureRun(HDC dc, const std::wstring& text, std::size_t start, std::size_t end,
+                           HFONT font, int segX, const SelectLine& line) const {
+    const int count = static_cast<int>(end - start);
+    if (count <= 0) return;
+    if (!font) {
+        for (int i = 0; i < count; ++i) {
+            line.lx[start + i] = segX + i * 8;
+            line.dx[start + i] = segX + (i + 1) * 8;
+        }
+        return;
+    }
+    HGDIOBJ old = SelectObject(dc, font);
+    std::vector<int> dx(count, 0);
+    SIZE size{};
+    const BOOL ok = GetTextExtentExPointW(dc, text.data() + start, count, 1 << 30, nullptr,
+                                          dx.data(), &size);
+    SelectObject(dc, old);
+    if (ok && size.cx > 0) {
+        for (int i = 0; i < count; ++i) {
+            line.lx[start + i] = segX + (i > 0 ? dx[i - 1] : 0);
+            line.dx[start + i] = segX + dx[i];
+        }
+    } else {
+        const int step = std::max(1, static_cast<int>(size.cx) / count);
+        for (int i = 0; i < count; ++i) {
+            line.lx[start + i] = segX + i * step;
+            line.dx[start + i] = segX + (i + 1) * step;
+        }
+    }
+}
+
 void ChatPanel::ensureLineDx(const SelectLine& line) const {
     if (line.dxReady) return;
     line.dx.assign(line.text.size(), 0);
-    if (!line.text.empty() && line.font) {
+    line.lx.assign(line.text.size(), 0);
+    if (!line.text.empty()) {
         HDC dc = const_cast<ChatPanel*>(this)->measureDc();
-        HGDIOBJ old = SelectObject(dc, line.font);
-        SIZE size{};
-        std::vector<int> dx(line.text.size(), 0);
-        const BOOL ok = GetTextExtentExPointW(dc, line.text.data(),
-                                              static_cast<int>(line.text.size()), 1 << 30,
-                                              nullptr, dx.data(), &size);
-        SelectObject(dc, old);
-        if (ok && size.cx > 0) {
-            line.dx = std::move(dx);
+        if (line.segments.empty()) {
+            measureRun(dc, line.text, 0, line.text.size(), line.font, 0, line);
         } else {
-            const int per = std::max(1, static_cast<int>(line.text.size()));
-            const int step = std::max(1, static_cast<int>(size.cx) / per);
-            for (std::size_t i = 0; i < line.text.size(); ++i)
-                line.dx[i] = step * static_cast<int>(i + 1);
+            for (const auto& seg : line.segments) {
+                const HFONT font = seg.font ? seg.font : line.font;
+                measureRun(dc, line.text, seg.start, seg.end, font, seg.x, line);
+            }
         }
     }
     line.dxReady = true;
@@ -343,15 +370,20 @@ void ChatPanel::collectSelectLines(HDC dc, const ChatItem& item, const RECT& rc,
                                    std::size_t index) {
     const int cap = lineHeight(dc, fonts_.caption);
 
-    auto addLine = [&](int left, int top, const std::wstring& text, HFONT font, bool hardBreak) {
+    auto addLine = [&](int left, int top, const std::wstring& text, HFONT font, bool hardBreak,
+                       std::vector<SelectLine::Segment> segments = {}) {
         SelectLine line;
         line.item = index;
         line.top = top;
-        line.bottom = top + lineHeight(dc, font ? font : fonts_.ui);
+        // 混排时取各段字体中最高的行高，保证高亮盖得住所有字形
+        int height = lineHeight(dc, font ? font : fonts_.ui);
+        for (const auto& seg : segments) height = std::max(height, lineHeight(dc, seg.font));
+        line.bottom = top + height;
         line.left = left;
         line.font = font;
         line.text = text;
         line.hardBreak = hardBreak;
+        line.segments = std::move(segments);
         selectLines_.push_back(std::move(line));
     };
 
@@ -384,9 +416,15 @@ void ChatPanel::collectSelectLines(HDC dc, const ChatItem& item, const RECT& rc,
             if (!item.mdCache) item.mdCache = std::make_shared<md::LayoutCache>();
             const int bodyTop = rc.top + cap + 4;
             item.mdCache->build(dc, rc.right - rc.left, item.body, markdownStyle(dc));
-            for (const auto& line : item.mdCache->visualLines())
+            for (const auto& line : item.mdCache->visualLines()) {
+                // 段坐标换算成相对 line.left 的偏移（line.x 是首段的 x）
+                std::vector<SelectLine::Segment> segments;
+                segments.reserve(line.segments.size());
+                for (const auto& seg : line.segments)
+                    segments.push_back({seg.start, seg.end, seg.x - line.x, seg.font});
                 addLine(rc.left + line.x, bodyTop + line.y, line.text,
-                        line.font ? line.font : fonts_.ui, line.hardBreak);
+                        line.font ? line.font : fonts_.ui, line.hardBreak, std::move(segments));
+            }
             break;
         }
 
@@ -454,8 +492,10 @@ void ChatPanel::paintSelectionForItem(HDC dc, std::size_t index) {
         const int start = i == first ? std::clamp(firstCh, 0, length) : 0;
         const int end = i == last ? std::clamp(lastCh, 0, length) : length;
         ensureLineDx(line);
-        const int x1 = line.left + (start > 0 ? line.dx[start - 1] : 0);
-        const int x2 = line.left + (end > 0 ? line.dx[end - 1] : 0);
+        // 分段混排时段的起点不等于上一段的终点，用每字符的左边缘
+        const int x1 = start < length ? line.left + line.lx[start]
+                                      : line.left + (length > 0 ? line.dx[length - 1] : 0);
+        const int x2 = end > 0 ? line.left + line.dx[end - 1] : x1;
         RECT fill{x1, line.top + 2, std::max(x1 + 3, x2), line.bottom - 1};
         fillRect(dc, fill, color);
     }
@@ -480,7 +520,7 @@ bool ChatPanel::selectionPoint(POINT pt, std::size_t& lineIndex, int& ch) const 
     for (std::size_t i = 0; i < line.text.size(); ++i) {
         const int right = line.left + line.dx[i];
         if (pt.x < right) {
-            const int left = line.left + (i > 0 ? line.dx[i - 1] : 0);
+            const int left = line.left + line.lx[i];
             ch = (pt.x - left > (right - left) / 2) ? static_cast<int>(i + 1)
                                                     : static_cast<int>(i);
             return true;

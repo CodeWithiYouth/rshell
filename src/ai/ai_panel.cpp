@@ -1146,7 +1146,7 @@ void ChatPanel::drawComposer(HDC dc) {
                 composer.top + 20 + kBtnH};
 
     const RECT editRect = inputRect();
-    RECT box{editRect.left - 10, editRect.top, editRect.right + 10, editRect.bottom};
+    RECT box{editRect.left - 10, editRect.top - 3, editRect.right + 10, editRect.bottom + 3};
     fillRoundRect(dc, box, 6, bgApp, borderSoft);
 
     if (!inputExternal_) {
@@ -1861,6 +1861,8 @@ RECT ChatPanel::inputRect() const {
     RECT editRect = box;
     editRect.left += 10;
     editRect.right -= 10;
+    editRect.top += 3;   // 上下也留内边距，EDIT 与外框四周均匀对齐
+    editRect.bottom -= 3;
     return editRect;
 }
 

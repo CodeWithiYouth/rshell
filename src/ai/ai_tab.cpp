@@ -2508,6 +2508,9 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
 }
 
 void AiTab::paint(HDC dc, const RECT* dirty) {
+#ifdef RSHELL_INPUT_EDIT
+    layoutInputEdit();  // 每帧对齐 EDIT 与外框，避免错位
+#endif
     if (!settingsOpen_) {
         panel_.paint(dc, dirty);
         return;

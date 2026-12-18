@@ -9,7 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(RSHELL_BUILD_TESTS "Build rshell unit tests" ON)
 option(RSHELL_ENABLE_DIAGNOSTICS "Include GUI rendering previews and diagnostic commands" OFF)
 option(RSHELL_WINDOWS7_COMPAT "Target Windows 7 SP1 / Server 2008 R2 SP1 (requires MSVC v143 or older)" ON)
-option(RSHELL_INPUT_EDIT "Use a standard EDIT control for the AI panel input box (A/B size comparison)" OFF)
+option(RSHELL_INPUT_EDIT "Use a standard EDIT control for the AI panel input box" ON)
 
 # WinCNG 的 ECDH/ECDSA 依赖 BCryptDeriveKey 的 RAW_SECRET（Windows 10+）。
 # 只开放 curve25519/ECDH 的服务器必须打开它；Win7 兼容构建不能用。

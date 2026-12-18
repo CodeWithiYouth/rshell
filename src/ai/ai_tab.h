@@ -223,6 +223,8 @@ private:
     void autoLoadLatestSession();
     // 点「历史」：读列表 → 宿主弹窗 → 载入
     void showSessionHistory();
+    // 点工具条上的模型名：弹出模型列表快速切换（没缓存就去设置页）
+    void showModelPicker();
     // limit=1 自动接上正文，20 只读历史摘要；file 非空时只读所选正文。
     void startSessionRead(std::uintptr_t hostId, int limit, const std::string& file = {});
     void applySession(const std::string& file, const SessionRecord& record, bool announce);

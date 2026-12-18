@@ -24,6 +24,7 @@
 #include "ui_animation.h"
 #include "ui_gdi.h"
 #include "ui_fonts.h"
+#include "ui_menu.h"
 #include "ui_theme.h"
 #include "util.h"
 #include "vault.h"
@@ -365,6 +366,7 @@ struct AiTab::Impl {
     RECT fetchRect{};
     bool fetching = false;
     std::string fetchStatus;
+    std::vector<std::string> modelCache;  // 最近一次「获取模型」的结果，供工具条快速切换
     RECT saveRect{};
     RECT cancelRect{};
     RECT autoRect{};          // 自动审批勾选框
@@ -509,6 +511,7 @@ void AiTab::initialize(HWND) {
     actions.onHistory = [this]() { showSessionHistory(); };
     // 面板是全局的，换主机 = 换标签，标题上的主机名只做展示
     actions.onHost = []() {};
+    actions.onModel = [this]() { showModelPicker(); };
     actions.onToggleFullScreen = [this]() {
         if (context_.onToggleFullScreen) context_.onToggleFullScreen();
     };
@@ -1636,6 +1639,45 @@ void AiTab::showSessionHistory() {
     startSessionRead(hostId, 20);
 }
 
+// 点工具条上的模型名：用缓存的模型列表弹一个暗色菜单快速切换。
+// 还没获取过列表（缓存为空）就去设置页——那里有「获取模型」按钮和可编辑的模型框。
+void AiTab::showModelPicker() {
+    if (impl_->modelCache.empty()) {
+        startSettings(false);
+        return;
+    }
+    // 菜单锚在工具条模型 chip 的位置（composer 左下角）
+    const RECT composer = panel_.composerRect();
+    POINT pt{composer.left + 16, composer.bottom - 16};
+    ClientToScreen(window_, &pt);
+
+    std::vector<popup::Item> items;
+    items.reserve(impl_->modelCache.size());
+    for (std::size_t i = 0; i < impl_->modelCache.size(); ++i) {
+        popup::Item item;
+        item.id = static_cast<int>(i + 1);
+        item.text = toWide(impl_->modelCache[i]);
+        items.push_back(std::move(item));
+    }
+    const int id = popup::run(window_, pt, items);
+    if (id <= 0 || static_cast<std::size_t>(id - 1) >= impl_->modelCache.size()) return;
+
+    const std::string model = impl_->modelCache[id - 1];
+    if (model == impl_->settings.model) return;
+    AiSettings settings = impl_->settings;
+    settings.model = model;
+    std::string error;
+    if (!saveAiSettings(settings, &error)) {
+        panel_.addNotice(toWide(error), true);
+        return;
+    }
+    impl_->settings = settings;
+    panel_.setModelName(toWide(model));
+    impl_->client.setConfig(makeApiConfig(settings, impl_->apiKey, impl_->sessionId));
+    panel_.setStatus(L"已切换到 " + toWide(model));
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
 void AiTab::startSessionRead(std::uintptr_t hostId, int limit, const std::string& file) {
     const std::shared_ptr<ToolBackend> backend = hostStore(hostId);
     if (!backend) return;
@@ -2209,6 +2251,7 @@ LRESULT AiTab::handle(UINT message, WPARAM wParam, LPARAM lParam) {
                 impl_->fetchStatus =
                     payload->error.empty() ? "没有取到模型" : payload->error;
             } else {
+                impl_->modelCache = payload->ids;  // 缓存下来，工具条点模型名可直接切换
                 wchar_t current[512]{};
                 GetWindowTextW(impl_->modelCombo, current, 512);
                 SendMessageW(impl_->modelCombo, CB_RESETCONTENT, 0, 0);

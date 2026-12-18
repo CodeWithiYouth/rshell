@@ -1207,13 +1207,20 @@ void ChatPanel::drawComposer(HDC dc) {
     }
     }  // !inputExternal_：外部 EDIT 控件自己画文字和光标
 
-    // 底部工具条：模型名（左）+ 发送按钮（右），贴近参考布局
+    // 底部工具条：模型名（左，可点击换模型）+ 发送按钮（右），贴近参考布局
     const int btnW = 56, btnH = 28;
     RECT button{container.right - 10 - btnW, container.bottom - 8 - btnH,
                 container.right - 10, container.bottom - 8};
-    if (!model_.empty())
-        drawText(dc, model_, RECT{container.left + 10, button.top, button.left - 10, button.bottom},
-                 textDim, fonts_.caption, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (!model_.empty()) {
+        const int maxW = std::max(60, static_cast<int>(button.left - 10 - (container.left + 10)));
+        const int chipW = std::min(textWidth(dc, model_, fonts_.caption) + 18, maxW);
+        RECT chip{container.left + 10, button.top, container.left + 10 + chipW, button.bottom};
+        fillRoundRect(dc, chip, 5, hover_ == Hit::Model ? bgHover : bgCard, borderSoft);
+        drawText(dc, ellipsize(dc, model_, fonts_.caption, chipW - 14), chip,
+                 hover_ == Hit::Model ? accent : textDim, fonts_.caption,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        hits_.push_back({chip, Hit::Model, 0});
+    }
     if (busy_) {
         drawButton(dc, button, L"停止", danger, 0xFFFFFF, hover_ == Hit::Cancel);
         hits_.push_back({button, Hit::Cancel, 0});
@@ -1563,6 +1570,9 @@ bool ChatPanel::onMouseUp(POINT pt) {
                 return true;
             case Hit::Host:
                 if (actions_.onHost) actions_.onHost();
+                return true;
+            case Hit::Model:
+                if (actions_.onModel) actions_.onModel();
                 return true;
             case Hit::Full:
                 if (actions_.onToggleFullScreen) actions_.onToggleFullScreen();

@@ -80,6 +80,8 @@ struct PanelActions {
     std::function<void()> onClose;
     // 审批结果：index 是 addApproval 返回的下标
     std::function<void(std::size_t index, bool allowed)> onApproval;
+    // 点击工具条上的模型名：宿主弹出模型选择（或打开设置）
+    std::function<void()> onModel;
 };
 
 class ChatPanel {
@@ -186,7 +188,7 @@ public:
     void setInput(std::wstring text);
 
 private:
-    enum class Hit { None, Send, Cancel, Settings, Clear, History, Allow, Deny, Toggle, Host, Full, WelcomeSettings, Close, CopyCode };
+    enum class Hit { None, Send, Cancel, Settings, Clear, History, Allow, Deny, Toggle, Host, Full, WelcomeSettings, Close, CopyCode, Model };
 
     struct HitRect {
         RECT rect{};

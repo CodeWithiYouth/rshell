@@ -50,7 +50,7 @@ using namespace rshell::ui;
 constexpr int kItemGap = 10;
 constexpr int kPad = 14;
 constexpr int kHeaderH = 62;  // 两行：标题/操作 + 主机/状态
-constexpr int kComposerH = 74;
+constexpr int kComposerH = 96;  // 输入区 + 底部工具条（模型名/发送）
 constexpr int kBtnH = 32;
 constexpr int kSmallBtnW = 76;
 constexpr int kMaxToolBodyH = 300;  // 展开的工具卡片正文最大高度（像素）
@@ -1141,13 +1141,11 @@ void ChatPanel::drawComposer(HDC dc) {
     RECT line{composer.left, composer.top, composer.right, composer.top + 1};
     fillRect(dc, line, borderSoft);
 
-    const int btnW = 72;
-    RECT button{composer.right - kPad - btnW, composer.top + 20, composer.right - kPad,
-                composer.top + 20 + kBtnH};
+    RECT container{composer.left + kPad, composer.top + 10, composer.right - kPad,
+                   composer.bottom - 10};
+    fillRoundRect(dc, container, 8, bgApp, borderSoft);
 
     const RECT editRect = inputRect();
-    RECT box{editRect.left - 10, editRect.top - 3, editRect.right + 10, editRect.bottom + 3};
-    fillRoundRect(dc, box, 6, bgApp, borderSoft);
 
     if (!inputExternal_) {
     // 输入过长时向左滚动，保证光标（以及组字串）可见
@@ -1209,12 +1207,19 @@ void ChatPanel::drawComposer(HDC dc) {
     }
     }  // !inputExternal_：外部 EDIT 控件自己画文字和光标
 
+    // 底部工具条：模型名（左）+ 发送按钮（右），贴近参考布局
+    const int btnW = 56, btnH = 28;
+    RECT button{container.right - 10 - btnW, container.bottom - 8 - btnH,
+                container.right - 10, container.bottom - 8};
+    if (!model_.empty())
+        drawText(dc, model_, RECT{container.left + 10, button.top, button.left - 10, button.bottom},
+                 textDim, fonts_.caption, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     if (busy_) {
         drawButton(dc, button, L"停止", danger, 0xFFFFFF, hover_ == Hit::Cancel);
         hits_.push_back({button, Hit::Cancel, 0});
     } else {
         const bool enabled = inputEnabled_ && !input_.empty();
-        drawButton(dc, button, L"发送", enabled ? action : bgCard,
+        drawButton(dc, button, L"↑", enabled ? action : bgCard,
                    enabled ? 0xFFFFFF : textFaint, hover_ == Hit::Send && enabled);
         if (enabled) hits_.push_back({button, Hit::Send, 0});
     }
@@ -1853,17 +1858,10 @@ RECT ChatPanel::composerRect() const {
 
 RECT ChatPanel::inputRect() const {
     const RECT composer = composerRect();
-    const int btnW = 72;
-    RECT button{composer.right - kPad - btnW, composer.top + 20, composer.right - kPad,
-                composer.top + 20 + kBtnH};
-    RECT box{composer.left + kPad, composer.top + 18, button.left - 10,
-             composer.top + 18 + kBtnH};
-    RECT editRect = box;
-    editRect.left += 10;
-    editRect.right -= 10;
-    editRect.top += 3;   // 上下也留内边距，EDIT 与外框四周均匀对齐
-    editRect.bottom -= 3;
-    return editRect;
+    RECT container{composer.left + kPad, composer.top + 10, composer.right - kPad,
+                   composer.bottom - 10};
+    // 输入区在容器上半部分，底部留给工具条（模型名 + 发送按钮）
+    return RECT{container.left + 8, container.top + 6, container.right - 8, container.top + 38};
 }
 
 // 最后一个气泡的「从它顶部到消息区底部」：流式追加只会往下长，
